@@ -112,8 +112,8 @@ def test_a_task_one_of_whose_artefacts_the_intake_does_not_take_leaves_no_blob_q
     calls = post_answering(monkeypatch)
     sent = []
     runner = _runner(lambda *arguments: sent.append(arguments) or TX)
-    runner.storage().intake_max_bytes = 64
-    runner.input_data = "i" * 100
+    runner.storage().intake_max_bytes = 100
+    runner.input_data = "i" * 200
     with pytest.raises(StorageLimitError):
         runner.create_task("code")
     assert runner.storage().pending == {}
