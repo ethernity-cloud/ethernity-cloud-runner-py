@@ -1,5 +1,5 @@
 from datetime import datetime
-import random
+import secrets
 import time
 from typing import Any
 from eth_account import Account
@@ -33,8 +33,16 @@ def format_date(dt: datetime = datetime.now()) -> str:
     return dt.strftime("%d/%m/%Y %H:%M:%S")
 
 
-def generate_random_hex_of_size(size: int) -> str:
-    return "".join(random.choice("0123456789abcdef") for _ in range(size))
+# The bytes of a task's client challenge. The trustedzone derives the task
+# wallet's key from the challenge and its own enclave challenge, which the
+# result publishes: sha256(sha256(client_challenge + enclave_challenge)).
+CLIENT_CHALLENGE_BYTES = 32
+
+
+def generate_client_challenge() -> str:
+    """A task's client challenge: CLIENT_CHALLENGE_BYTES bytes from the
+    operating system's CSPRNG (secrets.token_hex), as lowercase hex."""
+    return secrets.token_hex(CLIENT_CHALLENGE_BYTES)
 
 
 def is_null_or_empty(value: str) -> bool:
