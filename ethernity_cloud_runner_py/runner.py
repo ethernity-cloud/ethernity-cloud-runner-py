@@ -46,7 +46,7 @@ import hashlib
 from .ipfs import IPFSClient, INTAKE_NETWORKS, PUBLIC_INTAKE, StorageLimitError
 from .utils import (
     format_date,
-    generate_random_hex_of_size,
+    generate_client_challenge,
     is_address,
     is_null_or_empty,
     normalize_node_address,
@@ -54,7 +54,6 @@ from .utils import (
     generate_wallet,
 )
 import logging
-import random
 LAST_BLOCKS = 20
 TRUSTEDZONE_VERSION = "v3"
 # How long check_order_for_task waits for a node to place an order on the DO
@@ -1284,7 +1283,7 @@ class EthernityCloudRunner:
         count read is tried as the reads before a request are
         (_read_before_request)."""
         storage = self.storage()
-        self.challenge_hash = generate_random_hex_of_size(20).encode("utf-8")
+        self.challenge_hash = generate_client_challenge().encode("utf-8")
         blobs = self._task_blobs = object()
         try:
             image_metadata = self.get_v3_image_metadata(self.challenge_hash)
