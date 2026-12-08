@@ -216,6 +216,18 @@ class ECNetwork:
             NETWORK_FEE=5
             ENCLAVE_FEE=10
 
+        class TESTNET_POX10_UNSAFE(TESTNET_POX10):
+            # The -unsafe network of TESTNET_POX10, bloxberg_testnet_pox10_unsafe:
+            # its chain, PoX, token and V1 image registry, with the
+            # trustedzones that run without a CAS (hardware SGX platforms the
+            # CAS cannot attest) and register a certificate they sign
+            # themselves from their measurement. TRUSTEDZONES names them: the
+            # runner runs no other trustedzone on this network and runs them on
+            # no other (EthernityCloudRunner._resolve_trustedzone).
+            INTEGRATION_TEST_IMAGE='etny-pynithy-testnet-pox10-unsafe'
+            TRUSTEDZONE_IMAGE='etny-pynithy-testnet-pox10-unsafe'
+            TRUSTEDZONES=('etny-pynithy-testnet-pox10-unsafe', 'etny-nodenithy-testnet-pox10-unsafe')
+
     class POLYGON:
         class MAINNET:
             IMAGE_REGISTRY_CONTRACT_ADDRESS='0x689f3806874d3c8A973f419a4eB24e6fBA7E830F'
@@ -332,6 +344,16 @@ class ECNetwork:
             REWARD_TYPE=1
             NETWORK_FEE=5
             ENCLAVE_FEE=10
+
+        class AMOY_POX10_UNSAFE(AMOY_POX10):
+            # The -unsafe network of AMOY_POX10, polygon_amoy_pox10_unsafe: its
+            # chain, PoX, token and V1 image registry, with the trustedzones
+            # that run without a CAS and register a certificate they sign
+            # themselves from their measurement, which TRUSTEDZONES names, as
+            # BLOXBERG TESTNET_POX10_UNSAFE.
+            INTEGRATION_TEST_IMAGE='ecld-pynithy-amoy-pox10-unsafe'
+            TRUSTEDZONE_IMAGE='ecld-pynithy-amoy-pox10-unsafe'
+            TRUSTEDZONES=('ecld-pynithy-amoy-pox10-unsafe', 'ecld-nodenithy-amoy-pox10-unsafe')
 
     class IOTEX:
         class TESTNET:

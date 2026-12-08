@@ -125,13 +125,15 @@ def test_the_amoy_copy_holds_the_amoy_chain_and_token_and_polygon_mainnets_other
 
 
 def test_no_other_entry_names_a_contract_or_an_image_of_the_copies():
+    """Their -unsafe networks (test_pox10_unsafe_networks.py) aside, which have their contracts."""
     own = {BLOXBERG_POX10_POX, BLOXBERG_POX10_REGISTRY, BLOXBERG_POX10_HEARTBEAT, AMOY_POX10_POX,
            AMOY_POX10_REGISTRY, AMOY_POX10_HEARTBEAT, "etny-pynithy-testnet-pox10", "ecld-pynithy-amoy-pox10"}
+    copies = (BLOXBERG_POX10, AMOY_POX10, ("BLOXBERG", "TESTNET_POX10_UNSAFE"), ("POLYGON", "AMOY_POX10_UNSAFE"))
     for network_name, network in vars(ECNetwork).items():
         if network_name.startswith("_"):
             continue
         for type_name, entry in vars(network).items():
-            if type_name.startswith("_") or (network_name, type_name) in (BLOXBERG_POX10, AMOY_POX10):
+            if type_name.startswith("_") or (network_name, type_name) in copies:
                 continue
             assert not own & {value for value in _fields(entry).values() if isinstance(value, str)}, (
                 f"{network_name} {type_name}")
@@ -184,10 +186,11 @@ def test_a_task_runs_on_the_networks_trustedzone_or_the_one_it_names(network, py
 
 
 @POX10_NETWORKS
-def test_a_pox_1_0_testnet_has_no_unsafe_network(network):
+def test_a_pox_1_0_testnet_runs_no_trustedzone_of_a_pox_2_0_unsafe_network(network):
     runner = EthernityCloudRunner(*network)
-    with pytest.raises(ValueError, match=f"{network[0]} {network[1]} has no -unsafe network"):
-        runner._resolve_trustedzone("etny-pynithy-testnet-unsafe")
+    for zone in ("etny-pynithy-testnet-unsafe", "ecld-pynithy-amoy-unsafe"):
+        with pytest.raises(ValueError, match=f"^{network[0]} {network[1]} runs only its trustedzones "):
+            runner._resolve_trustedzone(zone)
 
 
 # ---- the trustedzones of a PoX 1.0 network run there and nowhere else ----
@@ -204,14 +207,18 @@ def _entry_of(network):
 
 
 def test_the_pox_1_0_networks_are_the_entries_that_name_their_trustedzones():
+    """With their -unsafe networks, whose trustedzones test_pox10_unsafe_networks.py holds."""
     named = {network: _entry_of(network).TRUSTEDZONES
              for network in _entries() if hasattr(_entry_of(network), "TRUSTEDZONES")}
-    assert named == {BLOXBERG_POX10: BLOXBERG_POX10_ZONES, AMOY_POX10: AMOY_POX10_ZONES}
+    assert {network: named[network] for network in (BLOXBERG_POX10, AMOY_POX10)} == {
+        BLOXBERG_POX10: BLOXBERG_POX10_ZONES, AMOY_POX10: AMOY_POX10_ZONES}
+    assert set(named) == {BLOXBERG_POX10, AMOY_POX10, ("BLOXBERG", "TESTNET_POX10_UNSAFE"),
+                          ("POLYGON", "AMOY_POX10_UNSAFE")}
     for zone in BLOXBERG_POX10_ZONES:
         assert trustedzone_network(zone) == BLOXBERG_POX10
     for zone in AMOY_POX10_ZONES:
         assert trustedzone_network(zone) == AMOY_POX10
-    for zone in ("etny-pynithy", "etny-pynithy-testnet", "ecld-pynithy-amoy", "etny-pynithy-testnet-pox10-unsafe"):
+    for zone in ("etny-pynithy", "etny-pynithy-testnet", "ecld-pynithy-amoy", "etny-pynithy-testnet-unsafe"):
         assert trustedzone_network(zone) is None
 
 
@@ -219,7 +226,7 @@ def test_the_pox_1_0_networks_are_the_entries_that_name_their_trustedzones():
                          + [(zone, AMOY_POX10) for zone in AMOY_POX10_ZONES])
 def test_a_pox_1_0_trustedzone_is_refused_on_every_other_network(zone, home):
     others = [network for network in _entries() if network != home]
-    assert len(others) == 12
+    assert len(others) == 14
     for network in others:
         runner = EthernityCloudRunner(*network)
         with pytest.raises(ValueError) as refusal:

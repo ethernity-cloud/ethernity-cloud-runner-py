@@ -15,8 +15,8 @@ from ethernity_cloud_runner_py.runner import EthernityCloudRunner
 
 # The network names and, under each, its types, in the order ECNetwork defines them.
 NETWORKS = {
-    "BLOXBERG": ["TESTNET", "TESTNET_UNSAFE", "MAINNET", "TESTNET_POX10"],
-    "POLYGON": ["MAINNET", "AMOY", "AMOY_UNSAFE", "AMOY_POX10"],
+    "BLOXBERG": ["TESTNET", "TESTNET_UNSAFE", "MAINNET", "TESTNET_POX10", "TESTNET_POX10_UNSAFE"],
+    "POLYGON": ["MAINNET", "AMOY", "AMOY_UNSAFE", "AMOY_POX10", "AMOY_POX10_UNSAFE"],
     "IOTEX": ["TESTNET"],
     "ETHEREUM": ["SEPOLIA", "SEPOLIA_UNSAFE"],
     "LITVM": ["LITEFORGE", "LITEFORGE_UNSAFE"],
@@ -157,16 +157,26 @@ def _with_images(entry, image):
     return {**entry, "INTEGRATION_TEST_IMAGE": image, "TRUSTEDZONE_IMAGE": image}
 
 
+def _with_trustedzones(entry, pynithy, nodenithy):
+    """`entry` with `pynithy` as its integration test image and its trustedzone,
+    and the two as its TRUSTEDZONES."""
+    return {**_with_images(entry, pynithy), "TRUSTEDZONES": (pynithy, nodenithy)}
+
+
 # Every field of every entry.
 TABLE = {
     ("BLOXBERG", "TESTNET"): BLOXBERG_TESTNET,
     ("BLOXBERG", "TESTNET_UNSAFE"): _with_images(BLOXBERG_TESTNET, "etny-pynithy-testnet-unsafe"),
     ("BLOXBERG", "MAINNET"): BLOXBERG_MAINNET,
     ("BLOXBERG", "TESTNET_POX10"): BLOXBERG_TESTNET_POX10,
+    ("BLOXBERG", "TESTNET_POX10_UNSAFE"): _with_trustedzones(
+        BLOXBERG_TESTNET_POX10, "etny-pynithy-testnet-pox10-unsafe", "etny-nodenithy-testnet-pox10-unsafe"),
     ("POLYGON", "MAINNET"): POLYGON_MAINNET,
     ("POLYGON", "AMOY"): POLYGON_AMOY,
     ("POLYGON", "AMOY_UNSAFE"): _with_images(POLYGON_AMOY, "ecld-pynithy-amoy-unsafe"),
     ("POLYGON", "AMOY_POX10"): POLYGON_AMOY_POX10,
+    ("POLYGON", "AMOY_POX10_UNSAFE"): _with_trustedzones(
+        POLYGON_AMOY_POX10, "ecld-pynithy-amoy-pox10-unsafe", "ecld-nodenithy-amoy-pox10-unsafe"),
     ("IOTEX", "TESTNET"): IOTEX_TESTNET,
     ("ETHEREUM", "SEPOLIA"): ETHEREUM_SEPOLIA,
     ("ETHEREUM", "SEPOLIA_UNSAFE"): _with_images(ETHEREUM_SEPOLIA, "ecld-pynithy-ethereum-sepolia-unsafe"),
@@ -185,6 +195,7 @@ ESR_TABLE = {
     "address_bloxberg_testnet": BLOXBERG_TESTNET_ESR,
     "address_bloxberg_testnet_unsafe": BLOXBERG_TESTNET_ESR,
     "address_bloxberg_testnet_pox10": BLOXBERG_TESTNET_ESR,
+    "address_bloxberg_testnet_pox10_unsafe": BLOXBERG_TESTNET_ESR,
     "address_litvm_liteforge": LITVM_ESR,
     "address_litvm_liteforge_unsafe": LITVM_ESR,
     "address_ethereum_sepolia": SEPOLIA_ESR,
@@ -205,10 +216,13 @@ DERIVED = {
     ("BLOXBERG", "TESTNET_UNSAFE"): ("bloxberg_testnet_unsafe", False, True, True, True, BLOXBERG_TESTNET_ESR),
     ("BLOXBERG", "MAINNET"): ("bloxberg_mainnet", True, False, False, False, BLOXBERG_ESR),
     ("BLOXBERG", "TESTNET_POX10"): ("bloxberg_testnet_pox10", False, False, False, False, BLOXBERG_TESTNET_ESR),
+    ("BLOXBERG", "TESTNET_POX10_UNSAFE"): ("bloxberg_testnet_pox10_unsafe", False, True, False, False,
+                                           BLOXBERG_TESTNET_ESR),
     ("POLYGON", "MAINNET"): ("polygon_mainnet", True, False, True, False, None),
     ("POLYGON", "AMOY"): ("polygon_amoy", False, False, True, True, AMOY_ESR),
     ("POLYGON", "AMOY_UNSAFE"): ("polygon_amoy_unsafe", False, True, True, True, AMOY_ESR),
     ("POLYGON", "AMOY_POX10"): ("polygon_amoy_pox10", False, False, True, True, None),
+    ("POLYGON", "AMOY_POX10_UNSAFE"): ("polygon_amoy_pox10_unsafe", False, True, True, True, None),
     ("IOTEX", "TESTNET"): ("iotex_testnet", False, False, True, True, None),
     ("ETHEREUM", "SEPOLIA"): ("ethereum_sepolia", False, False, True, True, SEPOLIA_ESR),
     ("ETHEREUM", "SEPOLIA_UNSAFE"): ("ethereum_sepolia_unsafe", False, True, True, True, SEPOLIA_ESR),
@@ -254,22 +268,23 @@ def _holding(field):
             if hasattr(getattr(getattr(ECNetwork, network_name), kind), field)]
 
 
-def test_the_fields_the_pox_1_0_testnets_alone_hold():
-    assert _holding("TOKEN_FAUCET") == [("BLOXBERG", "TESTNET_POX10")]
+def test_the_fields_the_pox_1_0_testnets_and_their_unsafe_networks_alone_hold():
+    assert _holding("TOKEN_FAUCET") == [("BLOXBERG", "TESTNET_POX10"), ("BLOXBERG", "TESTNET_POX10_UNSAFE")]
     assert ECNetwork.BLOXBERG.TESTNET_POX10.TOKEN_FAUCET is False
-    assert _holding("TRUSTEDZONES") == [("BLOXBERG", "TESTNET_POX10"), ("POLYGON", "AMOY_POX10")]
+    assert ECNetwork.BLOXBERG.TESTNET_POX10_UNSAFE.TOKEN_FAUCET is False
+    assert _holding("TRUSTEDZONES") == [("BLOXBERG", "TESTNET_POX10"), ("BLOXBERG", "TESTNET_POX10_UNSAFE"),
+                                        ("POLYGON", "AMOY_POX10"), ("POLYGON", "AMOY_POX10_UNSAFE")]
 
 
 def test_the_networks_of_the_amoy_token_alone_hold_the_balance_below_which_its_faucet_gives():
-    """The three Polygon Amoy networks share the tECLD token 0x9927809B..., whose faucet() gives only to a
+    """The four Polygon Amoy networks share the tECLD token 0x9927809B..., whose faucet() gives only to a
     wallet holding less than 100."""
+    amoy = (ECNetwork.POLYGON.AMOY, ECNetwork.POLYGON.AMOY_UNSAFE, ECNetwork.POLYGON.AMOY_POX10,
+            ECNetwork.POLYGON.AMOY_POX10_UNSAFE)
     assert _holding("TOKEN_FAUCET_BELOW") == [("POLYGON", "AMOY"), ("POLYGON", "AMOY_UNSAFE"),
-                                              ("POLYGON", "AMOY_POX10")]
-    assert {ECNetwork.POLYGON.AMOY.TOKEN_FAUCET_BELOW, ECNetwork.POLYGON.AMOY_UNSAFE.TOKEN_FAUCET_BELOW,
-            ECNetwork.POLYGON.AMOY_POX10.TOKEN_FAUCET_BELOW} == {100}
-    assert {_entry.TOKEN_ADDRESS for _entry in (ECNetwork.POLYGON.AMOY, ECNetwork.POLYGON.AMOY_UNSAFE,
-                                                ECNetwork.POLYGON.AMOY_POX10)} == {
-        "0x9927809B61122B2af3f3b3A3303875e0687b8eE3"}
+                                              ("POLYGON", "AMOY_POX10"), ("POLYGON", "AMOY_POX10_UNSAFE")]
+    assert {_entry.TOKEN_FAUCET_BELOW for _entry in amoy} == {100}
+    assert {_entry.TOKEN_ADDRESS for _entry in amoy} == {"0x9927809B61122B2af3f3b3A3303875e0687b8eE3"}
 
 
 def test_the_esr_address_table():
