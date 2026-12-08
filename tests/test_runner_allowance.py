@@ -75,7 +75,7 @@ def test_the_bloxberg_mainnet_protocol_is_its_token():
 def test_the_bloxberg_pox_1_0_entries_are_the_ones_whose_protocol_is_its_token():
     same = [(network_name, type_name) for network_name, type_name, entry in _networks()
             if entry.PROTOCOL_ADDRESS.lower() == entry.TOKEN_ADDRESS.lower()]
-    assert same == [("BLOXBERG", "MAINNET"), ("BLOXBERG", "TESTNET_POX10")]
+    assert same == [("BLOXBERG", "MAINNET"), ("BLOXBERG", "TESTNET_POX10"), ("BLOXBERG", "TESTNET_POX10_UNSAFE")]
 
 
 @pytest.mark.parametrize("network_name, network_type", SEPARATE_PROTOCOL_NETWORKS)

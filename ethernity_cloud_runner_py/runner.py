@@ -710,11 +710,12 @@ class EthernityCloudRunner:
     def _resolve_trustedzone(self, trustedzone_enclave: Optional[str]) -> str:
         """The trustedzone a task runs on: `trustedzone_enclave` when given,
         else the network's. A trustedzone an entry names in its TRUSTEDZONES
-        (those of the testnet PoX 1.0 networks) runs on that network alone,
-        and such a network runs no other. An -unsafe trustedzone runs without
-        a CAS, and runs only on an -unsafe network, which runs no other. A
-        trustedzone the network does not run raises ValueError; run() and
-        run_session() ask before any read or transaction."""
+        (those of the testnet PoX 1.0 networks and of their -unsafe networks)
+        runs on that network alone, and such a network runs no other. An
+        -unsafe trustedzone runs without a CAS, and runs only on an -unsafe
+        network, which runs no other. A trustedzone the network does not run
+        raises ValueError; run() and run_session() ask before any read or
+        transaction."""
         if self.local_mode:
             return "local"
         trustedzone = trustedzone_enclave or self.network_config.TRUSTEDZONE_IMAGE
@@ -723,6 +724,11 @@ class EthernityCloudRunner:
             raise ValueError(
                 f"{trustedzone} is a trustedzone of the {home[0]} {home[1]} network and runs on no other: "
                 f"run it there, not on {self.network_name} {self.network_type}")
+        own = getattr(self.network_config, "TRUSTEDZONES", None)
+        if own is not None and trustedzone not in own:
+            raise ValueError(
+                f"{self.network_name} {self.network_type} runs only its trustedzones ({', '.join(own)}), "
+                f"and {trustedzone} is not one of them")
         unsafe_zone = trustedzone.endswith(UNSAFE_TRUSTEDZONE_SUFFIX)
         if unsafe_zone and not self.is_unsafe():
             twin = f"{self.network_type}{UNSAFE_NETWORK_SUFFIX}"
@@ -738,11 +744,6 @@ class EthernityCloudRunner:
                 f"{self.network_name} {self.network_type} runs only -unsafe trustedzones, "
                 f"and {trustedzone} is provisioned by a CAS: run it on the "
                 f"{self.network_name} {self.network_type[:-len(UNSAFE_NETWORK_SUFFIX)]} network")
-        own = getattr(self.network_config, "TRUSTEDZONES", None)
-        if own is not None and trustedzone not in own:
-            raise ValueError(
-                f"{self.network_name} {self.network_type} runs only its trustedzones ({', '.join(own)}), "
-                f"and {trustedzone} is not one of them")
         return trustedzone
     def get_enclave_details(self) -> bool:
         """Fetch enclave details from the registry."""
@@ -1734,8 +1735,9 @@ class EthernityCloudRunner:
         e.g. etny-nodenithy-testnet for a nodenithy dApp. Default: the
         network's (TRUSTEDZONE_IMAGE). A securelock published without a CAS
         runs on the -unsafe network (BLOXBERG TESTNET_UNSAFE, LITVM
-        LITEFORGE_UNSAFE, ETHEREUM SEPOLIA_UNSAFE, POLYGON AMOY_UNSAFE) against
-        an -unsafe trustedzone, and only there.
+        LITEFORGE_UNSAFE, ETHEREUM SEPOLIA_UNSAFE, POLYGON AMOY_UNSAFE, BLOXBERG
+        TESTNET_POX10_UNSAFE, POLYGON AMOY_POX10_UNSAFE) against an -unsafe
+        trustedzone of that network, and only there.
         max_retries: how many times to resubmit the task as a NEW DO request
         when it fails on the operator side (order timeout, unusable operator
         output, or an operator-fault task code, OPERATOR_FAULT_CODES). Failures
