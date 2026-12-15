@@ -20,10 +20,16 @@ LITVM_ENV = "POX_SMART_CONTRACT_LITVM"
 # The commit of pox-smart-contract-litvm whose spec/result-v5.json the result
 # tests read.
 RESULT_V5_COMMIT = "4ec996e6"
+# The commit of pox-smart-contract-litvm whose spec/ the suite-2 tests read:
+# the specification of the PoX 2.0 release that takes suite 2 alone.
+SPEC_COMMIT = "c4a7d918"
 MANIFEST = "MANIFEST.sha256"
 REPO = Path(__file__).resolve().parents[1]
 # The directory of the local copies of each commit's spec/ files.
-COPY_DIRS = {RESULT_V5_COMMIT: Path(__file__).resolve().parent / "spec"}
+COPY_DIRS = {
+    RESULT_V5_COMMIT: Path(__file__).resolve().parent / "spec",
+    SPEC_COMMIT: Path(__file__).resolve().parent / "spec" / SPEC_COMMIT,
+}
 LINE = re.compile(r"^([0-9a-f]{64})  (\S+)$")
 
 
