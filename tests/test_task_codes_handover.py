@@ -1,11 +1,10 @@
 """The task codes the trustedzone asserts at a handover or a termination
 (41, 42, 43) and the session notice 54 are named; parse_transaction_bytes
 recovers version, task code, checksum and challenge from a signed
-_addResultToOrder transaction carrying each of the seven result-v5.json
-example strings."""
-import json
-from pathlib import Path
-
+_addResultToOrder transaction carrying each of the seven example strings of
+pox-smart-contract-litvm spec/result-v5.json at RESULT_V5_COMMIT
+(tests/litvm_spec.py; the tests that read it skip where no checkout holds the
+commit)."""
 import pytest
 from eth_account import Account
 from web3 import Web3
@@ -18,12 +17,15 @@ from ethernity_cloud_runner_py.enums import (
 )
 from ethernity_cloud_runner_py.runner import EthernityCloudRunner
 from ethernity_cloud_runner_py.session import SESSION_ERROR_CODE_NAMES, SESSION_STATUS_NAMES
+from litvm_spec import RESULT_V5_COMMIT, spec_or_skip
 
-FIXTURE = json.loads(
-    (Path(__file__).resolve().parent / "spec" / "result-v5.json").read_text(encoding="utf-8"))
-EXAMPLES = FIXTURE["examples"]
 ORDER_ID = 7
 SIGNER = Account.from_key("0x" + "11" * 32)
+
+
+@pytest.fixture
+def result_v5():
+    return spec_or_skip("result-v5.json", RESULT_V5_COMMIT)
 
 
 def test_handover_and_termination_codes_are_named():
@@ -38,15 +40,15 @@ def test_handover_and_termination_codes_are_not_operator_faults():
     assert OPERATOR_FAULT_CODES == {37, 39, 40}
 
 
-def test_the_table_matches_the_fixture_constants():
-    constants = FIXTURE["constants"]
+def test_the_table_matches_the_fixture_constants(result_v5):
+    constants = result_v5["constants"]
     assert ECOrderTaskStatus[constants["serviceTransferredCode"]] == "SERVICE_TRANSFERRED"
     assert ECOrderTaskStatus[constants["serviceTransferForcedCode"]] == "SERVICE_TRANSFER_FORCED"
 
 
-def test_session_notice_54_and_the_session_statuses_are_named():
+def test_session_notice_54_and_the_session_statuses_are_named(result_v5):
     assert SESSION_ERROR_CODE_NAMES[54] == "session-replay-unavailable"
-    codes = FIXTURE["constants"]["sessionStatusCodes"]
+    codes = result_v5["constants"]["sessionStatusCodes"]
     assert codes["transferred"] == 6 and codes["transfer-forced"] == 7
     assert {code: name for name, code in codes.items()} == SESSION_STATUS_NAMES
 
@@ -61,28 +63,29 @@ def _signed_result_transaction(result: str) -> str:
     return signed.raw_transaction.hex()
 
 
-@pytest.mark.parametrize("name", list(EXAMPLES), ids=list(EXAMPLES))
-def test_parse_transaction_bytes_reads_every_v5_example(name):
-    example = EXAMPLES[name]
-    fields = {f["name"]: f["value"] for f in example["fields"]}
-    runner = EthernityCloudRunner("LOCAL", "LOCAL")
-    runner.protocol_abi = polygon_abi["abi"]
+def test_parse_transaction_bytes_reads_every_v5_example(result_v5):
+    examples = result_v5["examples"]
+    assert len(examples) == 7
+    for name, example in examples.items():
+        fields = {f["name"]: f["value"] for f in example["fields"]}
+        runner = EthernityCloudRunner("LOCAL", "LOCAL")
+        runner.protocol_abi = polygon_abi["abi"]
 
-    parsed = runner.parse_transaction_bytes(_signed_result_transaction(example["result"]))
+        parsed = runner.parse_transaction_bytes(_signed_result_transaction(example["result"]))
 
-    assert parsed["version"] == "v5"
-    assert parsed["task_code"] == fields["taskCode"]
-    assert parsed["task_code_int"] == int(fields["taskCode"])
-    assert parsed["task_code_string"] == task_status_name(int(fields["taskCode"]))
-    assert parsed["checksum"] == fields["resultChecksum"]
-    assert parsed["enclave_challenge"] == fields["enclaveChallenge"]
-    assert parsed["order_id"] == ORDER_ID
-    assert parsed["chain_id"] == 80002
-    assert parsed["from"] == SIGNER.address
+        assert parsed["version"] == "v5", name
+        assert parsed["task_code"] == fields["taskCode"], name
+        assert parsed["task_code_int"] == int(fields["taskCode"]), name
+        assert parsed["task_code_string"] == task_status_name(int(fields["taskCode"])), name
+        assert parsed["checksum"] == fields["resultChecksum"], name
+        assert parsed["enclave_challenge"] == fields["enclaveChallenge"], name
+        assert parsed["order_id"] == ORDER_ID, name
+        assert parsed["chain_id"] == 80002, name
+        assert parsed["from"] == SIGNER.address, name
 
 
-def test_the_transfer_examples_carry_the_handover_codes():
-    codes = {name: int(ex["inputs"]["taskCode"]) for name, ex in EXAMPLES.items()}
+def test_the_transfer_examples_carry_the_handover_codes(result_v5):
+    codes = {name: int(ex["inputs"]["taskCode"]) for name, ex in result_v5["examples"].items()}
     assert codes["transferred"] == 41
     assert codes["forced"] == 42
     assert task_status_name(codes["transferred"]) == "SERVICE_TRANSFERRED"

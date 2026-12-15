@@ -1,48 +1,29 @@
-"""tests/spec/ holds byte-identical copies of pox-smart-contract-litvm's
-spec/result-v5.json and spec/MANIFEST.sha256 (the sha256sum text format, LF
-lines). The copy must hash to its manifest line and, where a
-pox-smart-contract-litvm checkout sits above this repository, both copies
-must equal the source bytes."""
-import hashlib
-import re
-from pathlib import Path
-
+"""The specification files of pox-smart-contract-litvm the tests read, each at
+its commit (tests/litvm_spec.py): spec/MANIFEST.sha256 at that commit is
+LF-terminated sha256sum text naming each of them, and each file hashes to its
+line there. Without a checkout holding the commit the tests skip."""
 import pytest
 
-SPEC = Path(__file__).resolve().parent / "spec"
-REPO = Path(__file__).resolve().parents[1]
-MANIFEST = "MANIFEST.sha256"
-COPIES = ["result-v5.json"]
-LINE = re.compile(r"^([0-9a-f]{64})  ([^\s/]+)$")
+from litvm_spec import MANIFEST, RESULT_V5_COMMIT, litvm_checkout, manifest_at, not_held, spec_bytes
+
+# Each commit the tests read and the files read at it.
+PINNED = [(RESULT_V5_COMMIT, ["result-v5.json"])]
 
 
-def manifest():
-    text = (SPEC / MANIFEST).read_bytes()
-    assert text.endswith(b"\n") and b"\r" not in text
-    entries = {}
-    for line in text.decode("ascii").rstrip("\n").split("\n"):
-        m = LINE.match(line)
-        assert m, "manifest line is not '<sha256>  <name>': %r" % line
-        entries[m.group(2)] = m.group(1)
-    return entries
+@pytest.mark.parametrize("commit,names", PINNED)
+def test_the_manifest_at_the_commit_names_every_file_read_there(commit, names):
+    checkout = litvm_checkout()
+    entries = manifest_at(checkout, commit) if checkout else None
+    if entries is None:
+        pytest.skip(not_held(commit))
+    assert list(entries) == sorted(entries), "manifest names are not in bytewise order"
+    for name in names:
+        assert name in entries, f"{name} is not in spec/{MANIFEST} at {commit}"
 
 
-def source_dir():
-    for base in REPO.parents:
-        candidate = base / "pox-smart-contract-litvm" / "spec"
-        if (candidate / MANIFEST).is_file():
-            return candidate
-    return None
-
-
-@pytest.mark.parametrize("name", COPIES)
-def test_each_copy_hashes_to_its_manifest_line(name):
-    assert hashlib.sha256((SPEC / name).read_bytes()).hexdigest() == manifest()[name]
-
-
-def test_the_copies_equal_the_litvm_checkout_when_present():
-    source = source_dir()
-    if source is None:
-        pytest.skip("no pox-smart-contract-litvm checkout above this repository")
-    for name in [MANIFEST] + COPIES:
-        assert (SPEC / name).read_bytes() == (source / name).read_bytes(), name
+@pytest.mark.parametrize("commit,names", PINNED)
+def test_every_file_read_at_the_commit_hashes_to_its_manifest_line(commit, names):
+    if spec_bytes(names[0], commit) is None:
+        pytest.skip(not_held(commit))
+    for name in names:
+        assert spec_bytes(name, commit) is not None, f"spec/{name} is not readable at {commit}"
