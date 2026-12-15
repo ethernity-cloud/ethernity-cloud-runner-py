@@ -4,11 +4,15 @@ endpoint of the application's own uploads them and a transaction on chain
 names them. Every artefact is a file named by its CID under the cache
 directory (~/.ethernity-cloud/held, or ETHERNITY_CLOUD_HELD_DIR), with
 index.json mapping the artefact key the runner derives from the plaintext and
-the enclave key it was sealed for (EthernityCloudRunner._seal_artefact) to
-the CID, the ciphertext's digest, the size and whether it was uploaded, so a
-run repeated after the upload references the held ciphertext's CID instead
-of sealing the plaintext again. A directory that cannot keep the bytes raises
-HeldCacheError, so the data is never dropped silently."""
+what it was sealed for (EthernityCloudRunner._seal_artefact,
+suite2_envelope.SealOf.held_key: the kind, the enclave key, the account, the
+chain, the PoX, the request's challenge digest and a session input's order)
+to the CID, the ciphertext's digest, the size, whether it was uploaded and
+the CID and line of the request's challenge it was sealed for, so a run
+repeated after the upload takes that challenge and references the held
+ciphertext's CID instead of sealing the plaintext again. A directory that
+cannot keep the bytes raises HeldCacheError, so the data is never dropped
+silently."""
 import json
 import os
 import time
@@ -54,8 +58,11 @@ class HeldCache:
             json.dump(index, fh)
         os.replace(f"{path}.tmp", path)
 
-    def put(self, key: str, cid: str, content: bytes, digest: str) -> str:
-        """Keep `content` as `cid`'s file, indexed under `key`; the file's path."""
+    def put(self, key: str, cid: str, content: bytes, digest: str,
+            challenge: Optional[Dict[str, str]] = None) -> str:
+        """Keep `content` as `cid`'s file, indexed under `key` with
+        `challenge`, the CID and the line of the request's challenge it was
+        sealed for (None for none); the file's path."""
         try:
             os.makedirs(self.directory, exist_ok=True)
             with open(self.path(cid), "wb") as fh:
@@ -64,12 +71,18 @@ class HeldCache:
             raise HeldCacheError(f"{self.directory} cannot keep {len(content)} bytes: {e}")
         index = self._read_index()
         index[key] = {"key": key, "cid": cid, "size": len(content), "digest": digest, "uploaded": False,
-                      "held_at": time.time()}
+                      "held_at": time.time(), "challenge": challenge}
         self._write_index(index)
         return self.path(cid)
 
     def get(self, key: str) -> Optional[Dict[str, Any]]:
         return self._read_index().get(key)
+
+    def held_challenge(self, prefix: str) -> Optional[Dict[str, str]]:
+        """The challenge ({"cid", "line"}) held with an artefact whose key
+        begins with `prefix`, or None."""
+        return next((entry["challenge"] for entry in self._read_index().values()
+                     if entry["key"].startswith(prefix) and entry.get("challenge")), None)
 
     def by_cid(self, cid: str) -> Optional[Dict[str, Any]]:
         return next((entry for entry in self._read_index().values() if entry["cid"] == cid), None)

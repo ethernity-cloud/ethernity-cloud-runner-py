@@ -11,10 +11,11 @@ nothing else, that is a length that is a multiple of 4, every byte one of the
 zero bits under the padding. form_refusal below is that form, written from its
 text.
 
-The bytes are made by the runner's own code: create_task draws the challenge
-(utils.generate_client_challenge), get_v3_image_metadata seals it for the
-trustedzone's certificate (_seal_artefact, crypto.encrypt) and hands the
-sealed text to the storage (IPFSClient.upload_to_ipfs), and create_do_request
+The bytes are made by the runner's own code: create_task draws the request's
+keys (result_keys.new_request_keys), image_metadata seals the blob of the
+challenge and the result key as the envelope ECE2 of kind 0x01 to the
+trustedzone's key set, encodes its line (challenge_blob.challenge_line) and
+hands it to the storage (IPFSClient.upload_to_ipfs), and create_do_request
 delivers what the intake queued (IPFSClient.flush_pending). run() and
 run_session() submit through create_task. Both roads of the storage are
 driven: the intake, whose POST carries the bytes as its body, and an IPFS
@@ -23,11 +24,10 @@ API, whose add carries them as the file part of a multipart body
 
 requests.post is a stand-in that prepares each request as requests prepares it
 (requests.Request.prepare, which sends nothing), records the bytes its body
-carries and answers it: no request leaves the process. The runner's encrypt is
-crypto.encrypt behind a recorder of each plaintext and the text it seals it
-to. The chain is the stand-in of test_pending_blobs._runner; the
-trustedzone's key and certificate are generated (test_client_challenge
-_trustedzone_key), and the held cache is a directory of the test's own."""
+carries and answers it: no request leaves the process. The chain is the
+stand-in of test_pending_blobs._runner, whose trustedzone key set is
+test_set_network's; the held cache and the key store are directories of the
+test's own."""
 import base64
 import re
 from types import SimpleNamespace
@@ -35,14 +35,17 @@ from types import SimpleNamespace
 import pytest
 import requests
 
-from ethernity_cloud_runner_py import crypto
 from ethernity_cloud_runner_py import ipfs
-from ethernity_cloud_runner_py import runner as runner_module
+from ethernity_cloud_runner_py import suite2_envelope
+from ethernity_cloud_runner_py.challenge_blob import challenge_line, read_blob
 from ethernity_cloud_runner_py.ipfs import unixfs_cid
+from ethernity_cloud_runner_py.suite2_envelope import KIND_CHALLENGE
+from ethernity_cloud_runner_py.suite2_kem import KEM
 
-from test_client_challenge import _open, _trustedzone_key
+from suite2_reference import open_envelope
 from test_ipfs_client import Response
 from test_pending_blobs import INTAKE, REQUEST, TX, _runner
+from test_set_network import TRUSTEDZONE_PRIVATE_KEY, TRUSTEDZONE_PUBLIC_KEY
 
 API = "http://ipfs-api.invalid:5001/api/v0"
 NETWORK = "polygon_amoy"
@@ -116,17 +119,13 @@ def _recorded_posts(monkeypatch):
     return uploads
 
 
-def _recorded_seals(monkeypatch):
-    """The runner's encrypt is crypto.encrypt, each (plaintext, sealed text) recorded in order."""
-    seals = []
-
-    def encrypt(plaintext, certificate):
-        sealed = crypto.encrypt(plaintext, certificate)
-        seals.append((plaintext, sealed))
-        return sealed
-
-    monkeypatch.setattr(runner_module, "encrypt", encrypt)
-    return seals
+def _opened(stored: bytes, runner) -> str:
+    """The text the trustedzone opens of a stored challenge: the line's bytes, the envelope ECE2 of kind
+    0x01 under the trustedzone's key with the info of the runner's network."""
+    envelope = base64.b64decode(stored, validate=True)
+    assert envelope[:4] == b"ECE2" and envelope[12] == 0x01
+    entry = runner.network_config
+    return open_envelope(envelope, TRUSTEDZONE_PRIVATE_KEY, entry.CHAIN_ID, entry.PROTOCOL_ADDRESS).decode("utf-8")
 
 
 # ---- the tests ----
@@ -134,21 +133,19 @@ def _recorded_seals(monkeypatch):
 @pytest.mark.parametrize("road", ["intake", "api"])
 def test_each_task_stores_its_challenge_in_the_stored_form(road, monkeypatch, tmp_path):
     """Each task create_task makes, on the road `road`: the bytes the road carries for the CID that
-    field 4 of the request's metadata1 names are the text crypto.encrypt sealed the task's challenge
-    to, byte for byte, in the stored form, and open under the trustedzone's key to the challenge;
-    every task draws a challenge of its own.
+    field 4 of the request's metadata1 names are the task's challenge line (challenge_line), byte for
+    byte, in the stored form, and open under the trustedzone's key to the blob of the task's challenge
+    and the result key of its own keys; every task draws a challenge of its own.
 
     The test does not drive the other roads: the held cache's upload (IPFSClient.upload_held), which
     takes a blob the intake refused, and a session's input lodged under the owner's signature
     (IPFSClient.deliver_signed). It sees the body requests prepares, not what urllib3 writes to a
     socket, and not what the intake or the IPFS API stores of the bytes."""
     monkeypatch.setenv("ETHERNITY_CLOUD_HELD_DIR", str(tmp_path / "held"))
+    monkeypatch.setenv("ETHERNITY_CLOUD_KEY_DIR", str(tmp_path / "keys"))
     uploads = _recorded_posts(monkeypatch)
-    seals = _recorded_seals(monkeypatch)
-    scalar, certificate = _trustedzone_key()
     requests_made = []
     runner = _runner(lambda *arguments: requests_made.append(arguments) or TX)
-    runner.enclave_public_key = certificate
     if road == "api":
         assert runner.set_storage_ipfs(API) == ([], {})
     challenges = set()
@@ -165,11 +162,11 @@ def test_each_task_stores_its_challenge_in_the_stored_form(road, monkeypatch, tm
         if road == "intake":
             assert carried[0].url == f"{INTAKE}/payload/{NETWORK}/{REQUEST}/{cid}"
         stored = carried[0].bytes
-        sealed = [text for plaintext, text in seals if plaintext == challenge]
-        assert len(sealed) == 1, "the challenge is sealed once"
-        assert stored == sealed[0], "the bytes carried are the sealed text's"
+        assert stored == runner.challenge_line.encode("ascii"), "the bytes carried are the challenge's line"
         assert form_refusal(stored) is None, stored
-        assert _open(stored, scalar) == challenge
+        result_key = KEM.result_key_pair(runner.request_keys.result_key_seed)[1]
+        assert read_blob(_opened(stored, runner)) == (challenge.decode("ascii"), result_key)
+        assert runner.key_store.find(cid) == runner.request_keys
     assert len(challenges) == TASKS, "every task draws a challenge of its own"
 
 
@@ -179,9 +176,9 @@ def test_the_check_of_the_stored_form_takes_the_texts_in_it_and_refuses_the_text
     text outside it. The texts built to keep a length that is a multiple of 4 are refused by a clause
     other than the length's. The cases are those this test builds; it does not compare the check with
     client_challenge.rs or order_challenge."""
-    _, certificate = _trustedzone_key()
-    sealed = crypto.encrypt(b"a" * 64, certificate)
-    envelope = base64.b64decode(sealed)
+    envelope = suite2_envelope.seal(KIND_CHALLENGE, b"a" * 64, TRUSTEDZONE_PUBLIC_KEY, 1, 80002,
+                                    "0x" + "5f" * 20)
+    sealed = challenge_line(envelope).encode("ascii")
 
     def ending_in(residue):
         """The base64 of the longest start of the envelope whose length is `residue` modulo 3: it ends

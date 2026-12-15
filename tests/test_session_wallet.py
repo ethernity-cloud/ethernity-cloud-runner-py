@@ -69,6 +69,8 @@ class Runner:
         self.contract = None
         self.logger = logging.getLogger("test")
         self.enclave_public_key = certificate_pem
+        self.trustedzone_key_set = None
+        self.network_config = type("Entry", (), {"CHAIN_ID": 80002})
         self.private_key = ""
 
     def retry_operation(self, fn, *args, **kwargs):

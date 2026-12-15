@@ -7,7 +7,9 @@ either. The intake refuses a blob the request it is posted for does not name,
 which fails the delivery of the request that does exist.
 
 No chain and no intake: the contract, the receipt and its event are
-stand-ins, the seal is a marker, and requests is replaced by a recorder."""
+stand-ins, a task's artefacts are sealed by the runner to a key set of the
+test's own, a session's stand-in runner seals with a marker, and requests is
+replaced by a recorder."""
 import logging
 from types import SimpleNamespace
 
@@ -20,7 +22,13 @@ from ethernity_cloud_runner_py.ipfs import IPFSClient, StorageLimitError
 from ethernity_cloud_runner_py.runner import EthernityCloudRunner
 from ethernity_cloud_runner_py.session import EthernityCloudSession, SessionError
 
+from eth_account import Account
+
+from ethernity_cloud_runner_py.key_sets import KeySet
+from ethernity_cloud_runner_py.suite2_envelope import KIND_SESSION_INPUT, SealOf
+
 from test_ipfs_client import Response, post_answering, record_sleeps
+from test_set_network import TRUSTEDZONE_PUBLIC_KEY
 
 INTAKE = "https://intake.invalid"
 RESOURCES = {"taskPrice": 1, "cpu": 1, "memory": 1, "storage": 1, "bandwidth": 1, "duration": 1, "validators": 1}
@@ -32,21 +40,25 @@ ORDER = 7
 
 @pytest.fixture
 def sealed(monkeypatch, tmp_path):
-    """The seal of an artefact is the marker b"sealed:" before its plaintext, and the held cache is a
-    directory of the test's own."""
-    monkeypatch.setattr(runner_module, "encrypt", lambda plaintext, certificate: b"sealed:" + plaintext)
+    """The held cache and the key store of the request's keys are directories of the test's own."""
     monkeypatch.setenv("ETHERNITY_CLOUD_HELD_DIR", str(tmp_path / "held"))
+    monkeypatch.setenv("ETHERNITY_CLOUD_KEY_DIR", str(tmp_path / "keys"))
 
 
 def _runner(send, receipt=None, event=True):
     """A POLYGON AMOY runner over the intake INTAKE whose DO request is `send`: its receipt is `receipt` (a
-    mined one by default) and carries the request event of REQUEST unless `event` is false."""
+    mined one by default) and carries the request event of REQUEST unless `event` is false. Its wallet is
+    KEY's, and the trustedzone's key set the gate took is TRUSTEDZONE_KEY_SET's (test_set_network), to which
+    it seals."""
     runner = EthernityCloudRunner("POLYGON", "AMOY")
     runner.set_public_intake(INTAKE)
     runner.private_key, runner.enclave_public_key = KEY, "certificate"
+    runner.signer = Account.from_key(KEY)
+    runner.trustedzone_key_set = KeySet(1, TRUSTEDZONE_PUBLIC_KEY)
     runner.resources, runner.running = RESOURCES, True
     eth = SimpleNamespace(get_transaction_receipt=lambda tx_hash: receipt or {"status": 1}, block_number=1)
-    runner.contract = SimpleNamespace(add_do_request=send, get_provider=lambda: SimpleNamespace(eth=eth))
+    runner.contract = SimpleNamespace(add_do_request=send, get_provider=lambda: SimpleNamespace(eth=eth),
+                                      get_protocol_address=lambda: runner.network_config.PROTOCOL_ADDRESS)
     log = SimpleNamespace(args=SimpleNamespace(_rowNumber=REQUEST))
     runner.protocol_contract = SimpleNamespace(
         functions=SimpleNamespace(_getOrdersCount=lambda: SimpleNamespace(call=lambda: 0)),
@@ -108,12 +120,13 @@ def test_a_task_whose_request_is_not_on_chain_leaves_no_blob_queued(sealed, monk
 
 
 def test_a_task_one_of_whose_artefacts_the_intake_does_not_take_leaves_no_blob_queued(sealed, monkeypatch):
-    """The input is above the intake's limit: the challenge and the code, sealed before it, were queued."""
+    """The input is above the intake's limit: the challenge (a line of 4,568 bytes) and the code, sealed
+    before it, were queued."""
     calls = post_answering(monkeypatch)
     sent = []
     runner = _runner(lambda *arguments: sent.append(arguments) or TX)
-    runner.storage().intake_max_bytes = 100
-    runner.input_data = "i" * 200
+    runner.storage().intake_max_bytes = 4800
+    runner.input_data = "i" * 5000
     with pytest.raises(StorageLimitError):
         runner.create_task("code")
     assert runner.storage().pending == {}
@@ -208,11 +221,14 @@ def test_a_session_inputs_blob_is_not_posted_by_a_task_of_the_same_runner(sealed
     calls = post_answering(monkeypatch, Response(200), Response(200), Response(200))
     runner = _runner(_sent)
     session_blobs = object()
-    held_input, _ = runner._seal_artefact(b"an input whose row is not mined yet", "certificate", session_blobs)
+    seal = SealOf(KIND_SESSION_INPUT, runner.trustedzone_key_set, runner.network_config.CHAIN_ID,
+                  runner.network_config.PROTOCOL_ADDRESS, ORDER)
+    held_input, _ = runner._seal_artefact(b"an input whose row is not mined yet", seal, session_blobs)
+    queued = runner.storage().pending[session_blobs][held_input]
     assert runner.create_task("code") is True
     task = [runner.challenge_ipfs_hash, runner.script_hash]
     assert _posted(calls) == [(str(REQUEST), cid) for cid in task]
-    assert runner.storage().pending == {session_blobs: {held_input: b"sealed:an input whose row is not mined yet"}}
+    assert runner.storage().pending == {session_blobs: {held_input: queued}}
 
 
 # ---- a session input ----
@@ -239,9 +255,12 @@ def _session(send, receipt=None):
     runner = SimpleNamespace(
         protocol_contract=SimpleNamespace(caller=lambda: caller),
         retry_operation=lambda read: read(),
-        contract=SimpleNamespace(add_metadata_to_request=send, get_provider=lambda: SimpleNamespace(eth=eth)),
+        contract=SimpleNamespace(add_metadata_to_request=send, get_provider=lambda: SimpleNamespace(eth=eth),
+                                 get_protocol_address=lambda: "0x" + "00" * 20),
         enclave_public_key="certificate",
-        _seal_artefact=lambda plaintext, certificate, operation: (
+        trustedzone_key_set=KeySet(1, TRUSTEDZONE_PUBLIC_KEY),
+        network_config=SimpleNamespace(CHAIN_ID=80002),
+        _seal_artefact=lambda plaintext, seal, operation: (
             client.upload_to_ipfs(b"sealed:" + plaintext, operation=operation), "digest"),
         _poll_receipt=lambda provider, tx_hash, max_attempts, in_progress: receipt or {"status": 1},
         storage=lambda: client,

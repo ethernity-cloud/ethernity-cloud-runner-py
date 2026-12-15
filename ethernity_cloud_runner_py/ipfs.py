@@ -180,7 +180,8 @@ class IPFSClient:
         return data if isinstance(data, bytes) else str(data).encode("utf-8")
 
     def upload_to_ipfs(self, data: str, attempts: int = 3, delay: float = 5.0,
-                       held_key: Optional[str] = None, operation: Hashable = None) -> Optional[str]:
+                       held_key: Optional[str] = None, operation: Hashable = None,
+                       held_challenge: Optional[dict] = None) -> Optional[str]:
         """Add one blob and return its CID, or None. An add the API does not
         answer within the timeout, or answers with a 5xx, is retried
         `attempts` times. A 401 or 403 raises at once: the API admits only a
@@ -190,12 +191,14 @@ class IPFSClient:
         are queued under `operation`, for flush_pending or deliver_signed of
         that operation to deliver once the request names the CID; a blob
         above intake_max_bytes is held in the held cache under `held_key` (the
-        artefact key, or its CID) and raised as StorageLimitError."""
+        artefact key, or its CID) with `held_challenge` and raised as
+        StorageLimitError."""
         content = self._data_bytes(data)
         if self.intake_url:
             cid = unixfs_cid(content)
             if len(content) > self.intake_max_bytes:
-                self.held_cache.put(held_key or cid, cid, content, hashlib.sha256(content).hexdigest())
+                self.held_cache.put(held_key or cid, cid, content, hashlib.sha256(content).hexdigest(),
+                                    held_challenge)
                 raise StorageLimitError(cid, len(content), self.intake_max_bytes, self.held_cache.location())
             with self._pending_lock:
                 self.pending.setdefault(operation, {})[cid] = content

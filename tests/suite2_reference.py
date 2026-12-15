@@ -11,14 +11,24 @@ are read from pox-smart-contract-litvm spec/ at SPEC_COMMIT
   the combiner written here from its text.
 - labelled_bytes(label, count): the specification's bytes of a label,
   keccak256 of its UTF-8 bytes, then keccak256 of the hash before, chained.
+- encapsulate_hybrid(public_key, randomness): an encapsulation with given
+  randomness over mlkem_reference (FIPS 203 in pure Python, a byte copy of
+  etny-pynithy ca1e78d v3/build/trustedzone/test/mlkem_reference.py), and
+  GivenKem, the runner's KEM interface answering a given encapsulation, so a
+  vector's envelope is sealed again by the runner's code.
+- open_envelope: an enclave's opening of an ECE2 envelope the runner seals;
+  seal_result: a trustedzone's seal of an order's result to the result key.
 """
 import hashlib
 from typing import NamedTuple
 
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ec, mlkem
+from cryptography.hazmat.primitives.asymmetric import ec, mlkem, x25519
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from eth_utils import keccak
 
+import mlkem_reference
+from ethernity_cloud_runner_py import suite2_hpke
 from litvm_spec import SPEC_COMMIT, spec_or_skip
 
 
@@ -75,3 +85,72 @@ def hybrid_parts(private: HybridPrivateKey, enc: bytes):
 def hybrid_decapsulate(private: HybridPrivateKey, enc: bytes) -> bytes:
     pq_secret, ecdh_x, sender_point = hybrid_parts(private, enc)
     return hashlib.sha3_256(pq_secret + ecdh_x + sender_point + private.point + b"MLKEM1024-P384").digest()
+
+
+def encapsulate_hybrid(public_key: bytes, randomness: bytes):
+    """(enc, shared secret) of MLKEM1024-P384 to `public_key` with the 80
+    bytes `randomness`: the ML-KEM part's 32 (mlkem_reference), then the
+    P-384 scalar's 48, unsigned big-endian."""
+    recipient_point = bytes(public_key[1568:])
+    pq_secret, pq_ciphertext = mlkem_reference.encaps(1024, bytes(public_key[:1568]), randomness[:32])
+    ephemeral = ec.derive_private_key(int.from_bytes(randomness[32:80], "big"), ec.SECP384R1())
+    sender_point = ephemeral.public_key().public_bytes(serialization.Encoding.X962,
+                                                       serialization.PublicFormat.UncompressedPoint)
+    ecdh_x = ephemeral.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP384R1(),
+                                                                                       recipient_point))
+    return (pq_ciphertext + sender_point,
+            hashlib.sha3_256(pq_secret + ecdh_x + sender_point + recipient_point + b"MLKEM1024-P384").digest())
+
+
+class GivenKem:
+    """The runner's KEM interface whose encapsulation gives `encapsulation`
+    (enc, shared secret), so a seal of the runner's is made again with an
+    envelope's own."""
+
+    def __init__(self, encapsulation):
+        self.encapsulation = encapsulation
+
+    def encapsulate_hybrid(self, public_key):
+        return self.encapsulation
+
+
+def seal_result(plaintext: bytes, result_key: bytes, order_id: int, chain_id: int, pox: str) -> str:
+    """result.txt as a trustedzone stores it: the lower-case hex of the ECR2
+    envelope of `plaintext` sealed to the 1,216-byte MLKEM768-X25519 key
+    `result_key` for `order_id`, over pyca/cryptography's ML-KEM-768 and
+    X25519 with the X-Wing combiner written here from its text."""
+    recipient = bytes(result_key[1184:])
+    pq_secret, pq_ciphertext = mlkem.MLKEM768PublicKey.from_public_bytes(bytes(result_key[:1184])).encapsulate()
+    ephemeral = x25519.X25519PrivateKey.generate()
+    share = ephemeral.public_key().public_bytes_raw()
+    x_secret = ephemeral.exchange(x25519.X25519PublicKey.from_public_bytes(recipient))
+    shared_secret = hashlib.sha3_256(pq_secret + x_secret + share + recipient + bytes.fromhex("5c2e2f2f5e5c")).digest()
+    enc = pq_ciphertext + share
+    header = (b"ECR2\x01\x64\x7a\x00\x02\x00\x02\x00" + order_id.to_bytes(8, "big") + len(enc).to_bytes(2, "big")
+              + (len(plaintext) + 16).to_bytes(4, "big"))
+    info = b"ecld-s2-result-seal\x00" + chain_id.to_bytes(32, "big") + bytes.fromhex(pox[2:]) + header[:20]
+    key, base_nonce = suite2_hpke.key_schedule(0x647A, shared_secret, info)
+    return (header + enc + AESGCM(key).encrypt(base_nonce, plaintext, header)).hex()
+
+
+def open_envelope(envelope: bytes, private: HybridPrivateKey, chain_id: int, pox: str, account=None,
+                  challenge_digest=None) -> bytes:
+    """The plaintext of an ECE2 envelope under `private`, with the info of
+    the chain, the PoX and, for a payload and an input, the account and the
+    challenge digest: one message for a challenge, chunk by chunk for the
+    other kinds. Raises cryptography's InvalidTag where it does not open."""
+    header, enc, body = envelope[:31], envelope[31:31 + 1665], envelope[31 + 1665:]
+    info = (b"ecld-s2-seal\x00" + chain_id.to_bytes(32, "big") + bytes.fromhex(pox[2:]) + header[:25]
+            + (bytes.fromhex(account[2:]) + challenge_digest if account is not None else b""))
+    key, base_nonce = suite2_hpke.key_schedule(0x0051, hybrid_decapsulate(private, enc), info)
+    aead = AESGCM(key)
+    if header[12] == 0x01:
+        return aead.decrypt(base_nonce, body, header)
+    out, at, seq = b"", 0, 0
+    while at < len(body):
+        size = min(1048576 + 16, len(body) - at)
+        last = at + size == len(body)
+        out += aead.decrypt(suite2_hpke.message_nonce(base_nonce, seq), body[at:at + size],
+                            header + bytes([1 if last else 0]))
+        at, seq = at + size, seq + 1
+    return out

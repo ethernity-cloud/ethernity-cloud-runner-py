@@ -39,6 +39,7 @@ from ethernity_cloud_runner_py.contract.operation import protocolContract as pro
 from ethernity_cloud_runner_py.contract.operation.protocolContract import protocolContract
 from ethernity_cloud_runner_py.enums import ECEvent, ECNetwork, ECStatus
 from ethernity_cloud_runner_py.errors import FeeCeilingError
+from ethernity_cloud_runner_py.key_sets import KeySet
 from ethernity_cloud_runner_py.runner import EthernityCloudRunner
 from ethernity_cloud_runner_py.session import EthernityCloudSession
 
@@ -798,7 +799,9 @@ def _session(chain):
         retry_operation=lambda read: read(),
         contract=_contract(chain),
         enclave_public_key="certificate",
-        _seal_artefact=lambda plaintext, certificate, operation: ("cid", "digest"),
+        trustedzone_key_set=KeySet(1, b"the trustedzone's key"),
+        network_config=SimpleNamespace(CHAIN_ID=80002),
+        _seal_artefact=lambda plaintext, seal, operation: ("cid", "digest"),
         storage=lambda: SimpleNamespace(intake_url="", drop_pending=lambda operation, cids: None),
         private_key=KEY,
         logger=logging.getLogger("test"))

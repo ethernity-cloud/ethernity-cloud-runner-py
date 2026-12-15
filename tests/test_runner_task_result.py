@@ -6,10 +6,22 @@ import hashlib
 import io
 import json
 import urllib.request
+from types import SimpleNamespace
 
-from ethernity_cloud_runner_py import runner as runner_module
+import pytest
+from cryptography.exceptions import InvalidTag
+from eth_account import Account
+
 from ethernity_cloud_runner_py.enums import ZERO_CHECKSUM
+from ethernity_cloud_runner_py.ipfs import cidv1_raw
+from ethernity_cloud_runner_py.key_sets import KeySet
+from ethernity_cloud_runner_py.request_strings import raw_cid_digest
 from ethernity_cloud_runner_py.runner import EthernityCloudRunner
+
+from suite2_reference import open_envelope
+from test_set_network import KEY, TRUSTEDZONE_PRIVATE_KEY, TRUSTEDZONE_PUBLIC_KEY
+
+CHALLENGE_CID = cidv1_raw(b"the challenge's line")
 
 
 class _Response(io.BytesIO):
@@ -87,39 +99,53 @@ class _Storage:
     def held_entry(self, key):
         return None
 
-    def upload_to_ipfs(self, data, held_key=None, operation=None):
+    def upload_to_ipfs(self, data, held_key=None, operation=None, held_challenge=None):
         self.uploads.append(data)
         return "QmInput"
 
 
-def _metadata_runner(monkeypatch, input_data, session=False):
-    monkeypatch.setattr(runner_module, "encrypt", lambda data, key: b"sealed:" + data)
+def _metadata_runner(input_data, session=False):
+    """A BLOXBERG TESTNET runner of KEY's wallet, with the key set of test_set_network's trustedzone and a
+    request's challenge CID, over a stand-in storage."""
     r = EthernityCloudRunner("BLOXBERG", "TESTNET")
     storage = _Storage()
     r.storage = lambda: storage
+    r.signer = Account.from_key(KEY)
+    r.trustedzone_key_set = KeySet(1, TRUSTEDZONE_PUBLIC_KEY)
+    r.contract = SimpleNamespace(get_protocol_address=lambda: r.network_config.PROTOCOL_ADDRESS)
+    r.challenge_ipfs_hash, r.challenge_line = CHALLENGE_CID, "the challenge's line"
     r.input_data = input_data
     r._session_request = session
     return r, storage
 
 
-def test_an_input_dataset_is_uploaded_sealed_and_named_with_its_sha256(monkeypatch):
+def test_an_input_dataset_is_uploaded_sealed_and_named_with_its_sha256():
+    """The input is sealed as kind 0x03, bound to the wallet, the network's chain and PoX and the digest
+    of the request's challenge CID: it opens under the trustedzone's key with those values."""
     data = "the dataset"
-    r, storage = _metadata_runner(monkeypatch, data)
-    assert r.get_v3_input_metadata() == f"v3:QmInput:{hashlib.sha256(data.encode()).hexdigest()}"
-    assert storage.uploads == [b"sealed:" + data.encode()]
+    r, storage = _metadata_runner(data)
+    assert r.input_metadata() == f"v4:QmInput:{hashlib.sha256(data.encode()).hexdigest()}"
     assert r.file_set_hash == "QmInput"
+    [envelope] = storage.uploads
+    assert envelope[:4] == b"ECE2" and envelope[12] == 0x03
+    entry = r.network_config
+    assert open_envelope(envelope, TRUSTEDZONE_PRIVATE_KEY, entry.CHAIN_ID, entry.PROTOCOL_ADDRESS,
+                         r.signer.address, raw_cid_digest(CHALLENGE_CID)) == data.encode()
+    with pytest.raises(InvalidTag):
+        open_envelope(envelope, TRUSTEDZONE_PRIVATE_KEY, entry.CHAIN_ID, entry.PROTOCOL_ADDRESS,
+                      Account.from_key("0x" + "22" * 32).address, raw_cid_digest(CHALLENGE_CID))
 
 
-def test_no_input_is_the_empty_metadata(monkeypatch):
+def test_no_input_is_the_empty_metadata():
     for empty in (None, ""):
-        r, storage = _metadata_runner(monkeypatch, empty)
-        assert r.get_v3_input_metadata() == f"v3::{ZERO_CHECKSUM}"
+        r, storage = _metadata_runner(empty)
+        assert r.input_metadata() == f"v4::{ZERO_CHECKSUM}"
         assert storage.uploads == []
 
 
-def test_a_session_request_carries_no_input(monkeypatch):
-    r, storage = _metadata_runner(monkeypatch, "ignored", session=True)
-    assert r.get_v3_input_metadata() == f"v3s::{ZERO_CHECKSUM}"
+def test_a_session_request_carries_no_input():
+    r, storage = _metadata_runner("ignored", session=True)
+    assert r.input_metadata() == f"v4s::{ZERO_CHECKSUM}"
     assert storage.uploads == []
 
 

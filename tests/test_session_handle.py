@@ -65,6 +65,8 @@ def _handle(challenge=None, request=None):
         contract=SimpleNamespace(add_metadata_to_request=close_row,
                                  get_provider=lambda: SimpleNamespace(eth=SimpleNamespace())),
         enclave_public_key="certificate",
+        trustedzone_key_set=None,
+        network_config=SimpleNamespace(CHAIN_ID=80002),
         private_key=KEY,
         logger=logging.getLogger("test"),
         _poll_receipt=lambda provider, tx_hash, max_attempts, in_progress: {"status": 1},

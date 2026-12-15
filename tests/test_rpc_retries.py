@@ -34,6 +34,7 @@ import ethernity_cloud_runner_py.rpc as rpc_module
 import ethernity_cloud_runner_py.runner as runner_module
 from ethernity_cloud_runner_py.contract.operation.protocolContract import protocolContract
 from ethernity_cloud_runner_py.errors import RunEndedError
+from ethernity_cloud_runner_py.key_sets import KeySet
 from ethernity_cloud_runner_py.runner import RUN_ENDED, RUN_ENDED_REQUEST_SENT, EthernityCloudRunner
 from ethernity_cloud_runner_py.session import EthernityCloudSession, SessionError
 
@@ -490,8 +491,9 @@ def _session_of(runner):
     stand_in = SimpleNamespace(
         protocol_contract=SimpleNamespace(caller=lambda: reads), retry_operation=lambda read: read(),
         contract=runner.contract, enclave_public_key="certificate", private_key="0x" + "11" * 32,
+        trustedzone_key_set=KeySet(1, b"the trustedzone's key"), network_config=runner.network_config,
         logger=runner.logger, storage=lambda: storage, _poll_receipt=runner._poll_receipt,
-        _seal_artefact=lambda plaintext, certificate, operation: ("cid", "digest"))
+        _seal_artefact=lambda plaintext, seal, operation: ("cid", "digest"))
     return EthernityCloudSession(stand_in, ORDER)
 
 

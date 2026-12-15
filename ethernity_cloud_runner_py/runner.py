@@ -9,7 +9,7 @@ from typing import Union, List, Optional, Dict, Any, Literal
 from datetime import datetime
 import requests
 from eth_account import Account
-from eth_typing import Address, HexStr
+from eth_typing import Address
 from web3 import Web3
 from web3.contract.contract import Contract
 from web3.exceptions import TimeExhausted, TransactionNotFound, Web3RPCError
@@ -27,8 +27,14 @@ from .key_sets import ChainKeySetReads, KeySet, runner_key_set
 from .rpc import read_again, rpc_answers
 from .state_cache import StateCache, parse_result_envelope
 from binascii import hexlify
-from nacl.public import Box, PrivateKey, PublicKey
-from .crypto import decrypt_nacl, encrypt, sha256
+from . import suite2_envelope
+from .challenge_blob import challenge_line, make_blob
+from .crypto import sha256
+from .request_strings import image_string, input_string, payload_string, raw_cid_digest, suite_of
+from .result_keys import FileKeyStore, RequestKeys, ResultKeyStore, new_request_keys
+from .result_seal import ResultRefused, open_result, result_text
+from .suite2_envelope import KIND_CHALLENGE, KIND_INPUT, KIND_PAYLOAD, SealOf
+from .suite2_kem import KEM
 from .enums import (
     ZERO_CHECKSUM,
     ECNetwork,
@@ -45,10 +51,9 @@ from .enums import (
 )
 import hashlib
 
-from .ipfs import IPFSClient, INTAKE_NETWORKS, PUBLIC_INTAKE, StorageLimitError
+from .ipfs import IPFSClient, INTAKE_NETWORKS, PUBLIC_INTAKE, StorageLimitError, cidv1_raw
 from .utils import (
     format_date,
-    generate_client_challenge,
     is_address,
     is_null_or_empty,
     normalize_node_address,
@@ -58,6 +63,19 @@ from .utils import (
 import logging
 LAST_BLOCKS = 20
 TRUSTEDZONE_VERSION = "v3"
+# The task codes of a result the trustedzone seals to no key: code 32
+# (CONFIG_ERROR) ends, among others, an order whose challenge holds no result
+# key, and its result.txt is not stored (spec result-seal.json
+# reader.noResultKey). Such a result is given with its code and no value, and
+# its result.txt is not read: the specification names no result.txt of such
+# an order, and a code-32 end of another cause gives the same answer.
+UNSEALED_RESULT_CODES = frozenset({32})
+
+
+def result_unsealed(task_code: int) -> bool:
+    """Whether the result of task code `task_code` is given without a
+    result.txt read (UNSEALED_RESULT_CODES)."""
+    return task_code in UNSEALED_RESULT_CODES
 # How long check_order_for_task waits for a node to place an order on the DO
 # request before cancel_unclaimed_request cancels it; set_order_wait changes it.
 # A mainnet node defers a request by up to (registered nodes / 25) blocks to
@@ -226,7 +244,14 @@ class EthernityCloudRunner:
         self.private_key: str = ""
         self.signer: Optional[Account] = None
         self.node_address: str = ""
+        # The request in hand's client challenge, as bytes; its keys, the CID
+        # of its challenge and the challenge's stored line (image_metadata).
         self.challenge_hash: bytes = b""
+        self.request_keys: Optional[RequestKeys] = None
+        self.challenge_ipfs_hash: str = ""
+        self.challenge_line: str = ""
+        # Where the keys of the runner's requests are kept (set_key_store).
+        self.key_store: ResultKeyStore = FileKeyStore()
         self.do_hash: Optional[str] = None
         self.do_request: int = -1
         self.order: Optional[Any] = None
@@ -538,6 +563,9 @@ class EthernityCloudRunner:
         request's challenge, block and order count, and its node."""
         self.reset()
         self.challenge_hash = b""
+        self.request_keys = None
+        self.challenge_ipfs_hash = ""
+        self.challenge_line = ""
         self.request_start_block = None
         self.current_order_index = 0
         self.node_address = ""
@@ -886,65 +914,99 @@ class EthernityCloudRunner:
     def bytes_to_hex(self, bytes_str: bytes) -> str:
         """Convert bytes to hex string."""
         return "0x" + hexlify(bytes_str).decode("utf-8")
-    def get_current_wallet_public_key(self) -> HexStr:
-        """Get public key from private key."""
-        priv_key = PrivateKey.from_seed(self.hex_to_bytes(self.private_key)).public_key._public_key
-        return self.bytes_to_hex(priv_key)
-    def get_v3_image_metadata(self, challenge_hash: bytes) -> str:
-        """Generate v3 image metadata."""
-        challenge_ipfs_hash, _ = self._seal_artefact(challenge_hash, operation=self._task_blobs)
-        if challenge_ipfs_hash is None:
-            raise ValueError("Failed to upload challenge to IPFS.")
-        self.challenge_ipfs_hash = challenge_ipfs_hash
-        self.logger.info(f"Uploaded challenge to IPFS: {challenge_ipfs_hash}")
-        public_key = self.get_current_wallet_public_key()
-        return f"{TRUSTEDZONE_VERSION}:{self.enclave_image_ipfs_hash}:{self.securelock_enclave if not self.trustedZoneImage else self.trustedZoneImage}:{self.enclave_docker_compose_ipfs_hash}:{challenge_ipfs_hash}:{public_key}"
-    def get_v3_code_metadata(self, code: str) -> str:
-        """Generate v3 code metadata."""
-        # as_hex=True is REQUIRED: sha256()'s default returns bytes, and
-        # f-string interpolation of bytes writes the literal "b'...'" repr into
-        # the on-chain metadata. The enclave then compares its computed hex
-        # against that repr and every payload fails with
-        # PAYLOAD_CHECKSUM_ERROR (orders 1817-1819 on bloxberg testnet).
+    def set_key_store(self, store: ResultKeyStore) -> None:
+        """Keeps the keys of the runner's requests in `store`, a
+        result_keys.ResultKeyStore, in place of the FileKeyStore a runner
+        makes (~/.ethernity-cloud/keys, or ETHERNITY_CLOUD_KEY_DIR)."""
+        self.key_store = store
+    def _request_seal(self, kind: int, challenge_digest: Optional[bytes]) -> SealOf:
+        """What an object of the request being made is sealed for: `kind`,
+        the trustedzone's key set the gate took (trustedzone_key_set), the
+        network's chain and PoX, and the runner's wallet, which sends the
+        request, with the digest of the request's challenge CID."""
+        return SealOf(kind, self.trustedzone_key_set, self.network_config.CHAIN_ID,
+                      self.contract.get_protocol_address(), 0, self.signer.address, challenge_digest)
+    def _request_challenge(self, payload: bytes) -> tuple:
+        """(keys, CID, line) of the challenge of the request being made. A
+        payload the held cache holds for this enclave key, account, chain and
+        PoX was sealed for the challenge held with it; that challenge is
+        taken where the key store holds its keys, so the request names the
+        held payload. Otherwise the runner draws a request's keys
+        (result_keys.new_request_keys), seals the blob of the client
+        challenge and the result key as a challenge (kind 0x01) to the
+        trustedzone's key set and makes its stored line, whose CID is that
+        of one raw block; the keys are kept under the CID
+        (key_store.keep) before anything else of the request is sealed."""
+        held = self.storage().held_cache.held_challenge(
+            self._request_seal(KIND_PAYLOAD, None).reuse_prefix(payload))
+        if held is not None:
+            keys = self.key_store.find(held["cid"])
+            if keys is not None:
+                return keys, held["cid"], held["line"]
+        keys = new_request_keys()
+        _, result_key = KEM.result_key_pair(keys.result_key_seed)
+        key_set = self.trustedzone_key_set
+        envelope = suite2_envelope.seal(
+            KIND_CHALLENGE, make_blob(keys.client_challenge, result_key).encode("utf-8"), key_set.public_key,
+            key_set.key_version, self.network_config.CHAIN_ID, self.contract.get_protocol_address())
+        line = challenge_line(envelope)
+        cid = cidv1_raw(line.encode("ascii"))
+        self.key_store.keep(cid, keys)
+        return keys, cid, line
+    def image_metadata(self, payload: bytes) -> str:
+        """The image string of the request being made (metadata1): the
+        securelock image, the trustedzone, the compose and the challenge's
+        CID, field 5 empty (request_strings.image_string). The challenge
+        (_request_challenge) is handed to the storage under the task's key
+        (_task_blobs), and its keys, CID and line are the runner's
+        (request_keys, challenge_ipfs_hash, challenge_line)."""
+        keys, cid, line = self._request_challenge(payload)
+        stored = self.storage().upload_to_ipfs(line.encode("ascii"), operation=self._task_blobs)
+        if stored != cid:
+            raise ValueError(f"The storage named the challenge {stored}, not {cid}.")
+        self.request_keys, self.challenge_ipfs_hash, self.challenge_line = keys, cid, line
+        self.challenge_hash = keys.client_challenge.encode("utf-8")
+        self.logger.info(f"Uploaded challenge to IPFS: {cid}")
+        return image_string(self.enclave_image_ipfs_hash, self.trustedZoneImage or self.securelock_enclave,
+                            self.enclave_docker_compose_ipfs_hash, cid)
+    def _request_object(self, plaintext: bytes, kind: int) -> str:
+        """The CID of the request's payload (kind 0x02) or input (0x03),
+        sealed bound to the runner's wallet, the network's chain and PoX and
+        the digest of the request's challenge CID; a held artefact records
+        the request's challenge (_seal_artefact)."""
+        seal = self._request_seal(kind, raw_cid_digest(self.challenge_ipfs_hash))
+        cid, _ = self._seal_artefact(plaintext, seal, self._task_blobs,
+                                     {"cid": self.challenge_ipfs_hash, "line": self.challenge_line})
+        if cid is None:
+            raise ValueError("Failed to upload the sealed object to IPFS.")
+        return cid
+    def payload_metadata(self, code: str) -> str:
+        """The payload string of the request being made (metadata2),
+        `v4:<cid>:<sha256 of the code>`: the code sealed as kind 0x02
+        (_request_object), its plain SHA-256 as 64 lower-case hex digits."""
         script_checksum = sha256(code, True)
-        self.script_hash, _ = self._seal_artefact(code.encode("utf-8"), operation=self._task_blobs)
-        if self.script_hash is None:
-            raise ValueError("Failed to upload encrypted code to IPFS.")
-        self.logger.info(f"Uploaded encrypted code to IPFS: {self.script_hash}")
-        # v4 request: emit the plain sha256 checksum (not a signature). The
-        # DO-request is authenticated on-chain by the owner (tx sender), so the
-        # enclave only needs the plain checksum to verify the payload content.
-        # Refuse to submit anything that is not a plain 64-char hex digest --
-        # a malformed checksum burns the client's gas on a task that can only
-        # be rejected by the enclave.
         if not re.fullmatch(r"[0-9a-f]{64}", script_checksum):
-            raise ValueError(
-                f"payload checksum is not a plain sha256 hex digest: {script_checksum!r}"
-            )
-        return f"{TRUSTEDZONE_VERSION}:{self.script_hash}:{script_checksum}"
-    def get_v3_input_metadata(self) -> str:
-        """Generate v3 input metadata: '<version>:<cid>:<sha256>' for the run's
-        input dataset, or '<version>::<ZERO_CHECKSUM>' when it has none.
-
-        The dataset is encrypted for the trustedzone and uploaded like the
-        payload; the node fetches the CID into the task's input.txt and the
-        trustedzone checks its plain sha256 against the checksum here, then
-        hands it to the securelock as ___etny_data_set___ / ecld.input.
-        Interactive sessions mark the request with a 'v3s' version tag --
-        the trustedzone parses it through the same v3 branch but keeps the
-        enclaves alive for the order duration."""
+            raise ValueError(f"payload checksum is not a plain sha256 hex digest: {script_checksum!r}")
+        self.script_hash = self._request_object(code.encode("utf-8"), KIND_PAYLOAD)
+        self.logger.info(f"Uploaded sealed code to IPFS: {self.script_hash}")
+        return payload_string(self.script_hash, script_checksum)
+    def input_metadata(self) -> str:
+        """The input string of the request being made (metadata3):
+        `v4:<cid>:<sha256>` for the run's input dataset sealed as kind 0x03,
+        `v4::<ZERO_CHECKSUM>` for a run without one, `v4s::<ZERO_CHECKSUM>`
+        for a session's request, which carries no input. The node fetches the
+        CID into the task's input.txt; the trustedzone opens it and checks its
+        SHA-256 against the checksum, then hands it to the securelock as
+        ___etny_data_set___ / ecld.input."""
         session = getattr(self, "_session_request", False)
-        version = f"{TRUSTEDZONE_VERSION}s" if session else TRUSTEDZONE_VERSION
         input_data = None if session else getattr(self, "input_data", None)
         if not input_data:
             self.file_set_hash = ""
-            return f"{version}::{ZERO_CHECKSUM}"
+            return input_string("", ZERO_CHECKSUM, session)
         input_checksum = sha256(input_data, True)
-        self.file_set_hash, _ = self._seal_artefact(input_data.encode("utf-8"), operation=self._task_blobs)
-        if self.file_set_hash is None:
-            raise ValueError("Failed to upload encrypted input to IPFS.")
-        self.logger.info(f"Uploaded encrypted input to IPFS: {self.file_set_hash}")
-        return f"{version}:{self.file_set_hash}:{input_checksum}"
+        self.file_set_hash = self._request_object(input_data.encode("utf-8"), KIND_INPUT)
+        self.logger.info(f"Uploaded sealed input to IPFS: {self.file_set_hash}")
+        return input_string(self.file_set_hash, input_checksum, False)
     def create_do_request(self, image_metadata: str, code_metadata: str, input_metadata: str, node_address: Address) -> bool:
         """Create a DO request on the contract. The run the calling thread
         works for (a run() or a session submission) records the request's
@@ -1011,7 +1073,7 @@ class EthernityCloudRunner:
         self.logger.info(f"{transaction_hash} confirmed!")
         self.logger.info(f"Request {self.do_request} was created successfully!")
         # An artefact the held cache carried is referenced on chain now.
-        self.storage().release_held([getattr(self, "challenge_ipfs_hash", None), self.script_hash, self.file_set_hash])
+        self.storage().release_held([self.challenge_ipfs_hash, self.script_hash, self.file_set_hash])
         # With the public intake, the artefacts named in the request, those
         # its task queued, are delivered now that the request is on chain.
         self.storage().flush_pending(self.do_request, operation=self._task_blobs)
@@ -1104,12 +1166,14 @@ class EthernityCloudRunner:
 
     def _request_fields(self) -> Dict[str, Any]:
         """The result fields of the DO request the runner sent last: its
-        transaction hash, its image, its payload and its input."""
+        transaction hash, its image, its payload and its input; and its
+        challenge's CID, which names its keys in the key store."""
         return {
             "input_transaction_hash": self.do_hash,
             "image_hash": f"{self.enclave_image_ipfs_hash}:{self.securelock_enclave}",
             "script_hash": self.script_hash,
             "file_set_hash": self.file_set_hash,
+            "challenge_cid": self.challenge_ipfs_hash,
         }
 
     def _dp_request_rows(self, dp_request: int) -> List[tuple]:
@@ -1132,26 +1196,38 @@ class EthernityCloudRunner:
         the challenge of its request, which run_session() knows; `signer`,
         the task wallet the trustedzone attested in the session's etny-sw
         row, the wallet both trustedzones sign the result with; and
-        `request`, a dict of the order's "duration_hours" (1 when not given)
-        and the result's "input_transaction_hash", "image_hash",
-        "script_hash" and "file_set_hash" (None when not given).
+        `request`, a dict of the order's "duration_hours" (1 when not given),
+        the result's "input_transaction_hash", "image_hash", "script_hash"
+        and "file_set_hash" (None when not given), and "challenge_cid", the
+        CID of its request's challenge, by which the key store gives the
+        request's keys (key_store.find).
 
         The result's signer is checked against the wallet the challenge
-        derives when there is a challenge, else against `signer`. With
-        neither, nothing is read and None is returned: a result whose signer
+        derives when there is a challenge, else against `signer`, else
+        against the wallet the client challenge of the request's keys derives
+        when the key store holds them. With none, nothing is read and None is
+        returned: a result whose signer
         is not checked is not taken, and its envelope sets neither the ESR
-        wallet of the enclave nor the state cache (_apply_envelope).
+        wallet of the enclave nor the state cache (_apply_envelope). The
+        result.txt of a result whose signer passes is opened under the
+        result key of the request's keys (_open_result); a code whose result
+        is sealed to no key is given without it (result_unsealed).
 
         On failure this returns None and, when the failure is attributable to
         the node operator (timeout, unusable output, operator-fault task code),
         records the reason in self._fault so the caller can retry with a new
         DO request."""
         if order is None:
-            order, challenge = self.order, self.challenge_hash
+            order, challenge, keys = self.order, self.challenge_hash, self.request_keys
             request = dict(self._request_fields(),
                            duration_hours=(getattr(self, "resources", None) or {}).get("duration", 1))
+        else:
+            request = request or {}
+            challenge_cid = request.get("challenge_cid")
+            keys = self.key_store.find(challenge_cid) if challenge_cid else None
+            if keys is not None and not challenge and not signer:
+                challenge = keys.client_challenge.encode("utf-8")
         request = request or {}
-        decrypted_data: Dict[str, Any] = {}
         max_retries = 10
         self._fault = None
         if not challenge and not signer:
@@ -1269,25 +1345,17 @@ class EthernityCloudRunner:
             return None
         self.logger.info("Verification successful!")
         self.logger.info(f"The result is signed by: {transaction_result['from']}")
-        ipfs_result = self._read_result(parsed_order_result["result_ipfs_hash"], deadline)
-        if ipfs_result is None:
-            self.logger.error("Failed to download the IPFS result before the order's deadline.")
-            self._fault = f"order {order_id}: result could not be downloaded from IPFS"
-            return None
-        self.logger.info("Decrypting result")
-        decrypted_data = decrypt_nacl(self.private_key, ipfs_result)
-        if not decrypted_data["success"]:
-            # Not marked as an operator fault: the most common cause is a wrong
-            # client key, and auto-resubmitting would spend gas on every attempt
-            # without changing the outcome.
-            self.logger.error("Could not decrypt the task result.")
-            return None
-        self.logger.debug(f"Result value: {decrypted_data['data']}")
-        ipfs_result_checksum = sha256(decrypted_data["data"], True)
-        if ipfs_result_checksum != transaction_result["checksum"]:
-            self.logger.error(f"Integrity check failed: {ipfs_result_checksum} != {transaction_result['checksum']}")
-            self._fault = f"order {order_id}: result checksum verification failed"
-            return None
+        if result_unsealed(task_code_int):
+            ipfs_result, value = None, None
+        else:
+            ipfs_result = self._read_result(parsed_order_result["result_ipfs_hash"], deadline)
+            if ipfs_result is None:
+                self.logger.error("Failed to download the IPFS result before the order's deadline.")
+                self._fault = f"order {order_id}: result could not be downloaded from IPFS"
+                return None
+            value = self._open_result(order_id, ipfs_result, transaction_result["checksum"], keys)
+            if value is None:
+                return None
         return self._apply_envelope({
             "contract_address": self.contract.get_protocol_address(),
             "input_transaction_hash": request.get("input_transaction_hash"),
@@ -1303,11 +1371,31 @@ class EthernityCloudRunner:
             "result_task_code_int": transaction_result["task_code_int"],
             "result_value": ipfs_result,
             "result_timestamp": 0,
-            "value": decrypted_data["data"],
+            "value": value,
         })
+    def _open_result(self, order_id: int, result_txt: str, field2: str, keys: Optional[RequestKeys]) -> Optional[str]:
+        """The text of the order's result.txt, opened under the result key of
+        its request's keys (result_seal.open_result) for this network's
+        chain and PoX and checked against field 2 of the result string; None,
+        logged, where the keys are not held or the result does not open. A
+        result that does not open is no operator fault: the order is not
+        submitted again."""
+        if keys is None:
+            self.logger.error(f"The result of order {order_id} cannot be opened: the key store holds no keys of "
+                              "its request")
+            return None
+        private_key, _ = KEM.result_key_pair(keys.result_key_seed)
+        try:
+            return result_text(open_result(result_txt, order_id, private_key, self.network_config.CHAIN_ID,
+                                           self.contract.get_protocol_address(), field2))
+        except ResultRefused as refused:
+            self.logger.error(f"The result of order {order_id} does not open ({refused.why}).")
+            return None
     def create_task(self, code: str) -> bool:
-        """Create a new task: its challenge, code and input are sealed and
-        its DO request is sent. With an intake storage the sealed blobs are
+        """Create a new task: its challenge, code and input are sealed under
+        suite 2 to the trustedzone's key set (image_metadata,
+        payload_metadata, input_metadata) and its DO request is sent. With an
+        intake storage the sealed blobs are
         queued under a key of the task's own (_task_blobs) and delivered once
         the request is on chain (create_do_request); no other operation of
         the runner posts or drops them, and the task posts no other's. When
@@ -1318,12 +1406,11 @@ class EthernityCloudRunner:
         count read is tried as the reads before a request are
         (_read_before_request)."""
         storage = self.storage()
-        self.challenge_hash = generate_client_challenge().encode("utf-8")
         blobs = self._task_blobs = object()
         try:
-            image_metadata = self.get_v3_image_metadata(self.challenge_hash)
-            code_metadata = self.get_v3_code_metadata(code)
-            input_metadata = self.get_v3_input_metadata()
+            image_metadata = self.image_metadata(code.encode("utf-8"))
+            code_metadata = self.payload_metadata(code)
+            input_metadata = self.input_metadata()
             self.current_order_index = self._read_before_request(
                 lambda: self.protocol_contract.functions._getOrdersCount().call())
             # Anchor for the stateless event-log scans (find_order / result wait).
@@ -1618,27 +1705,27 @@ class EthernityCloudRunner:
             self.logger.warning(f"Held blob {cid} was not taken by the IPFS endpoint: {reason}")
         return uploaded, failed
 
-    def _seal_artefact(self, plaintext: bytes, certificate: Optional[str] = None, operation: Any = None):
-        """(cid, digest) of an artefact (challenge, code, input, session
-        input) sealed for the enclave's certificate, through the configured
-        storage; the digest is the ciphertext's sha256, hex. The certificate
-        is `certificate` when given, the one a session handle was made with
-        (EthernityCloudSession.send_input), else the one the runner holds
-        (enclave_public_key). Through an intake the sealed bytes are queued
-        under `operation`, the key of the task or the session handle that
-        seals them (IPFSClient.upload_to_ipfs). An artefact the intake does
-        not take (ipfs.INTAKE_MAX_BYTES) is held in the runner's held cache under the
-        key of its plaintext and the enclave key, logged at ERROR and raised
-        as ipfs.StorageLimitError before any transaction names it; once an
-        IPFS endpoint of the application's own has uploaded it
-        (set_storage_ipfs, or here when one is set), the same plaintext
-        sealed for the same enclave resolves to the held ciphertext's CID
-        without a new seal, which a new nonce would give a new CID."""
+    def _seal_artefact(self, plaintext: bytes, seal: SealOf, operation: Any = None,
+                       held_challenge: Optional[Dict[str, str]] = None):
+        """(cid, digest) of an artefact (code, input, session input) sealed
+        as `seal` states (suite2_envelope.SealOf: its kind, the trustedzone's
+        key set, the chain, the PoX, a session input's order, and a payload's
+        and an input's account and challenge digest), through the configured
+        storage; the digest is the ciphertext's sha256, hex. Through an
+        intake the sealed bytes are queued under `operation`, the key of the
+        task or the session handle that seals them (IPFSClient.upload_to_ipfs).
+        An artefact the intake does not take (ipfs.INTAKE_MAX_BYTES) is held in
+        the runner's held cache under seal.held_key of its plaintext, with
+        `held_challenge` (the CID and the line of the request's challenge),
+        logged at ERROR and raised as ipfs.StorageLimitError before any
+        transaction names it; once an IPFS endpoint of the application's own
+        has uploaded it (set_storage_ipfs, or here when one is set), the same
+        plaintext sealed as the same seal resolves to the held ciphertext's
+        CID without a new seal, which a new encapsulation would give a new
+        CID, and a later request takes the challenge held with it
+        (_request_challenge)."""
         storage = self.storage()
-        if certificate is None:
-            certificate = self.enclave_public_key
-        enclave_key = self._data_bytes(certificate)
-        key = f"{hashlib.sha256(plaintext).hexdigest()}|{hashlib.sha256(enclave_key).hexdigest()}"
+        key = seal.held_key(plaintext)
         held = storage.held_entry(key)
         if held is not None:
             if held["uploaded"]:
@@ -1650,9 +1737,9 @@ class EthernityCloudRunner:
             refused = StorageLimitError(held["cid"], held["size"], storage.intake_max_bytes, storage.held_cache.location())
             self.logger.error(str(refused))
             raise refused
-        ciphertext = self._data_bytes(encrypt(plaintext, certificate))
+        ciphertext = seal.envelope(plaintext)
         try:
-            cid = storage.upload_to_ipfs(ciphertext, held_key=key, operation=operation)
+            cid = storage.upload_to_ipfs(ciphertext, held_key=key, operation=operation, held_challenge=held_challenge)
         except StorageLimitError as e:
             self.logger.error(str(e))
             raise
@@ -1778,8 +1865,9 @@ class EthernityCloudRunner:
         retried.
         retry_delay: seconds to wait between resubmissions.
         input_data: the task's input dataset, a string the payload reads as
-        ___etny_data_set___ (ecld.input). It travels encrypted for the
-        trustedzone, which verifies it against the sha256 in the request.
+        ___etny_data_set___ (ecld.input). It travels sealed to the
+        trustedzone's suite-2 key, which verifies it against the sha256 in
+        the request.
 
         Thread-safety: task state (do_request, order, result, ...) lives on
         THIS instance, and two interleaved runs would track the same order,
@@ -2069,7 +2157,8 @@ class EthernityCloudRunner:
         """Start an INTERACTIVE SESSION task and return its handle.
 
         Same submission flow and trustedzone selection as run() up to order
-        approval, but the request carries the v3s session marker, so the
+        approval, but the request's input string names a session by its
+        prefix (v4s, request_strings.input_string), so the
         enclaves stay alive for the order duration and stream inputs/outputs
         through the on-chain metadata channels. Returns once the order is
         PROCESSING; use the returned EthernityCloudSession to send_input /
@@ -2213,8 +2302,12 @@ class EthernityCloudRunner:
             if str(order[0]).lower() != str(self.signer.address).lower():
                 raise ValueError("Order does not belong to this wallet")
             meta = read_again(lambda: self.protocol_contract.caller()._getDORequestMetadata(int(order[2])))
-            if str(meta[3] or "").split(":")[0] != "v3s":
+            if not suite_of(str(meta[3] or ""))[1]:
                 raise ValueError("Order is not an interactive session")
+            # The trustedzone the order was placed with is field 2 of its
+            # image string (v3:image:trustedzone:compose:challenge:), the
+            # CID of its challenge field 4.
+            image_fields = str(meta[1] or "").split(":")
             with self._submission() as run:
                 # The order is PROCESSING on chain, so the runner is running
                 # from this process's point of view; get_enclave_details()
@@ -2229,15 +2322,13 @@ class EthernityCloudRunner:
                             self.network_name, self.network_type, self.signer)
                         # send_input delivers through the storage.
                         self._resolve_storage()
-                        # The trustedzone the order was placed with: field 2
-                        # of its image metadata
-                        # (v3:image:trustedzone:compose:challenge:key).
-                        image_fields = str(meta[1] or "").split(":")
                         self.trustedZoneImage = self._resolve_trustedzone(
                             image_fields[2] if len(image_fields) > 2 else None)
                         if not self.get_enclave_details():
                             raise ValueError("Unable to find enclave in registry")
-                    session = EthernityCloudSession(self, int(order_id))
+                    session = EthernityCloudSession(
+                        self, int(order_id),
+                        request={"challenge_cid": image_fields[4] if len(image_fields) > 4 else None})
                     self._hold_session(run, session)
                 except BaseException:
                     # The flag stays set for the handles the runner holds,
@@ -2263,7 +2354,7 @@ class EthernityCloudRunner:
                 if int(order[4]) != 1:
                     continue
                 meta = self.protocol_contract.caller()._getDORequestMetadata(int(order[2]))
-                if str(meta[3] or "").split(":")[0] == "v3s":
+                if suite_of(str(meta[3] or ""))[1]:
                     sessions.append(int(oid))
             except Exception:
                 continue

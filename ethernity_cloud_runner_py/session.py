@@ -11,8 +11,8 @@ running session order and exposes the streaming API:
 
 Trust model, mirrored from the enclave side:
 - inputs are transactions from THIS wallet (the contract only accepts the
-  data owner), ciphertext encrypted for the trustedzone certificate, digest
-  bound in the row;
+  data owner), sealed under suite 2 to the trustedzone's key set as session
+  inputs of the order (suite2_envelope), digest bound in the row;
 - every output row's signature is verified against the task wallet the
   trustedzone attests in the session's 'etny-sw' row, signed with the key
   of the certificate the Image Registry holds for it (the certificate the
@@ -23,8 +23,9 @@ Trust model, mirrored from the enclave side:
 A handle works through what the runner held when it was made, whatever the
 runner holds later: its rows and its close row go through that protocol
 contract (its network, its PoX and its signer), its reads are made on it,
-its inputs are sealed for, and the task wallet attestation is checked
-against, the trustedzone certificate of that time, and its signatures and
+its inputs are sealed to the trustedzone's key set of that time, the task
+wallet attestation is checked against the trustedzone certificate of that
+time, and its signatures and
 decryptions use the wallet key of that time. The runner's close() detaches
 the handle: from then on it sends and reads nothing, and send_input,
 poll_outputs, the waits and close raise SessionError. A close(wait=True)
@@ -40,9 +41,11 @@ from typing import Any, Callable, Dict, List, Optional
 from eth_account import Account
 from eth_account.messages import encode_defunct
 
-from .crypto import decrypt_nacl, encrypt, verify_certificate_signature
+from .crypto import decrypt_nacl, verify_certificate_signature
 from .ipfs import INTAKE_NOT_NAMED, owner_signature_message
+from .request_strings import raw_cid_digest
 from .rpc import read_again
+from .suite2_envelope import KIND_SESSION_INPUT, SealOf
 
 SESSION_INPUT_KEY = "etny-si"
 SESSION_OUTPUT_KEY = "etny-so"
@@ -113,6 +116,14 @@ class EthernityCloudSession:
         self._protocol_contract = runner.protocol_contract
         self._certificate = runner.enclave_public_key
         self._private_key = runner.private_key
+        # What the handle's inputs are sealed for: the trustedzone's suite-2
+        # key set the runner's gate took (None on a handle attach_session()
+        # made without a securelock), the network's chain, and the digest of
+        # the CID of the session's challenge, which names the held cache's
+        # entries of the session.
+        self._key_set = runner.trustedzone_key_set
+        self._chain_id = runner.network_config.CHAIN_ID
+        self._challenge_digest = raw_cid_digest(str(self._request.get("challenge_cid") or ""))
         # The message of the SessionError the handle raises once the runner's
         # close() has detached it (_detach); None while it serves.
         self._detached: Optional[str] = None
@@ -282,12 +293,13 @@ class EthernityCloudSession:
     # ------------------------------------------------------------------- input
 
     def send_input(self, data: str) -> int:
-        """Encrypt for the enclave, hand the bytes to the configured storage
+        """Seal for the enclave, hand the bytes to the configured storage
         (the bootnode's payload intake by default), commit the etny-si row.
         Returns the input seq. Refuses when the session cannot answer any
-        more (cap reached or inside the enclave's input cutoff). The input is
-        sealed for the certificate, and its row sent through the contract,
-        the handle was made with. Through an intake its bytes are queued
+        more (cap reached or inside the enclave's input cutoff), and on a
+        handle that holds no key set of the trustedzone. The input is sealed
+        to the key set, and its row sent through the contract, the handle was
+        made with. Through an intake its bytes are queued
         under the handle's key (_blobs), which no task and no other handle of
         the runner delivers or drops. An input whose row was not sent, or was
         mined as reverted, leaves no blob in the intake's queue
@@ -304,11 +316,18 @@ class EthernityCloudSession:
                 "only answer with a timeout notice; not sending")
         if not self.is_running():
             raise SessionError("session order is no longer processing")
+        if self._key_set is None:
+            raise SessionError("this handle holds no key set of the trustedzone to seal an input to: "
+                               "attach_session() was given no securelock_enclave")
         storage = self.runner.storage()
-        # The input sealed for the enclave, its CID and digest through the
-        # configured storage; _seal_artefact raises when the storage does not
-        # take it, before any transaction.
-        cid, digest = self.runner._seal_artefact(str(data).encode("utf-8"), self._certificate, self._blobs)
+        # The input sealed as a session input (kind 0x04) of the handle's
+        # order to the trustedzone's key set, for the chain and the PoX of
+        # the handle's contract, its CID and digest through the configured
+        # storage; _seal_artefact raises when the storage does not take it,
+        # before any transaction.
+        seal = SealOf(KIND_SESSION_INPUT, self._key_set, self._chain_id, self._contract.get_protocol_address(),
+                      self.order_id, challenge_digest=self._challenge_digest)
+        cid, digest = self.runner._seal_artefact(str(data).encode("utf-8"), seal, self._blobs)
         if not cid:
             raise SessionError("the configured storage did not accept the input")
         row_sent = False
@@ -467,12 +486,21 @@ class EthernityCloudSession:
             self.runner.logger.warning(
                 f"[session] output {seq}: payload not served under its CID yet; retrying")
             return PAYLOAD_PENDING
-        decrypted = decrypt_nacl(self._private_key, raw.decode("utf-8"))
+        decrypted = self._open_output_payload(raw)
         if not decrypted.get("success"):
             self.runner.logger.error(f"[session] output {seq}: could not decrypt -- DISCARDING")
             return None
         msg["data"] = decrypted["data"]
         return msg
+
+    def _open_output_payload(self, raw: bytes) -> Dict[str, Any]:
+        """The opened payload of an output row, {"success", "data"}: the NaCl
+        box of crypto.decrypt_nacl under the handle's wallet key. The
+        specification at the runner's commit (pox-smart-contract-litvm
+        c4a7d918) holds no suite-2 form of a session's output object, and a
+        suite-2 request names no key of the wallet's (field 5 of its image
+        string is empty)."""
+        return decrypt_nacl(self._private_key, raw.decode("utf-8"))
 
     def _fetch_payload(self, cid: str) -> Optional[bytes]:
         """The bytes an output row's CID names, or None when no endpoint

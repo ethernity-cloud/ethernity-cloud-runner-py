@@ -31,11 +31,13 @@ import ethernity_cloud_runner_py.runner as runner_module
 import ethernity_cloud_runner_py.session as session_module
 from ethernity_cloud_runner_py.enums import ECNetwork, ZERO_CHECKSUM
 from ethernity_cloud_runner_py.errors import RunEndedError
+from ethernity_cloud_runner_py.key_sets import KeySet
 from ethernity_cloud_runner_py.runner import EthernityCloudRunner
 from ethernity_cloud_runner_py.session import EthernityCloudSession, SessionError
+from suite2_reference import hybrid_key_pair, open_envelope
 
 from test_set_network import (  # noqa: F401 (chain is the fixture the cases ask for)
-    AMOY, AMOY_POX10, KEY, ORDER, RESOURCES, REVERTS, SECURELOCK, WALLET,
+    AMOY, AMOY_POX10, KEY, ORDER, RESOURCES, REVERTS, SECURELOCK, TRUSTEDZONE_PRIVATE_KEY, WALLET,
     _called, _entry, _expected, _held, _run, _runner, chain,
 )
 
@@ -485,30 +487,27 @@ def test_a_handle_sends_and_reads_through_the_contract_it_was_made_with(chain):
     assert {wallet for _, wallet in chain.wallets} == {WALLET}
 
 
-def test_an_input_is_sealed_for_the_certificate_and_signed_with_the_key_the_handle_was_made_with(chain, monkeypatch):
+def test_an_input_is_sealed_to_the_key_set_and_signed_with_the_key_the_handle_was_made_with(chain, monkeypatch):
     _in_session(chain)
-    sealed, posts = [], []
-
-    def encrypt(plaintext, certificate):
-        sealed.append((plaintext, certificate))
-        return b"sealed:" + plaintext
+    posts = []
 
     def post(url, **kwargs):
         posts.append((url, kwargs))
         return SimpleNamespace(status_code=200, text="")
 
-    monkeypatch.setattr(runner_module, "encrypt", encrypt)
     monkeypatch.setattr(ipfs_module.requests, "post", post)
     runner = _runner(AMOY)
     runner.set_public_intake("https://intake.invalid")
     session = _open(runner)
     # What a later submission of the runner for another enclave and wallet would leave it holding.
-    runner.enclave_public_key, runner.private_key = "another certificate", OTHER_KEY
+    runner.trustedzone_key_set, runner.private_key = KeySet(1, hybrid_key_pair(b"\x03" * 32)[1]), OTHER_KEY
     mark = len(chain.log)
     assert session.send_input("hello") == 0
-    assert sealed == [(b"hello", "trustedzone certificate")]
-    cid = ipfs_module.unixfs_cid(b"sealed:hello")
     url, kwargs = posts[0]
+    sealed = kwargs["data"]
+    cid = ipfs_module.unixfs_cid(sealed)
+    assert sealed[:4] == b"ECE2" and sealed[12] == 0x04 and int.from_bytes(sealed[17:25], "big") == ORDER
+    assert open_envelope(sealed, TRUSTEDZONE_PRIVATE_KEY, _entry(AMOY).CHAIN_ID, _pox(AMOY)) == b"hello"
     assert len(posts) == 1
     assert url == f"https://intake.invalid/payload/polygon_amoy/{DO_REQUEST}/{cid}"
     signature = kwargs["headers"][ipfs_module.OWNER_SIGNATURE_HEADER]

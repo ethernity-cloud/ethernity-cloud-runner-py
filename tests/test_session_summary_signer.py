@@ -11,8 +11,11 @@ is the order's duration and its request fields are those of the handle's
 request, not of the runner's later task.
 
 No chain: the order's reads, its result string and the storage are
-stand-ins; the result transactions are signed here and their envelopes
-sealed for the runner's key, and the trustedzone's certificate and its
+stand-ins; the result transactions are signed here and their results sealed
+to the result key of the request's keys, which a key store of the test's
+holds under the request's challenge CID (an attached handle whose request's
+keys the store holds checks the signer with them), and the trustedzone's
+certificate and its
 attestation are test_session_wallet's. The run_session() case runs over
 test_set_network.py's chain."""
 import json
@@ -24,12 +27,16 @@ from web3 import Web3
 
 import ethernity_cloud_runner_py.runner as runner_module
 from ethernity_cloud_runner_py.contract.abi.polygonProtocolAbi import contract as polygon_abi
-from ethernity_cloud_runner_py.crypto import encrypt_nacl, sha256
+from ethernity_cloud_runner_py.crypto import sha256
 from ethernity_cloud_runner_py.enums import ECNetwork
+from ethernity_cloud_runner_py.ipfs import cidv1_raw
+from ethernity_cloud_runner_py.result_keys import new_request_keys
 from ethernity_cloud_runner_py.runner import EthernityCloudRunner
 from ethernity_cloud_runner_py.session import EthernityCloudSession
+from ethernity_cloud_runner_py.suite2_kem import KEM
 from ethernity_cloud_runner_py.utils import generate_wallet
 
+from suite2_reference import seal_result
 from test_runner_lifetime import _in_session, _open
 from test_session_wallet import attestation, certificate
 from test_set_network import AMOY, _runner as _runner_of, chain  # noqa: F401 (chain is the fixture a case asks for)
@@ -44,9 +51,24 @@ CHAIN_ID = ECNetwork.POLYGON.AMOY.CHAIN_ID
 ENCLAVE_CHALLENGE = "5e" * 16
 ATTACKER = "0x00000000000000000000000000000000000BAD01"
 GENUINE_WALLET = "0x" + "e5" * 20
-# The result fields of the session's request, as run_session() hands them to its handle.
+# The result fields of the session's request, as run_session() hands them to its handle with the CID of
+# its challenge.
 REQUEST = {"input_transaction_hash": "0x" + "a1" * 32, "image_hash": "QmImage:" + SECURELOCK,
            "script_hash": "QmPayload", "file_set_hash": ""}
+CHALLENGE_CID = cidv1_raw(b"the session's challenge line")
+
+
+class MemoryKeyStore:
+    """A ResultKeyStore of a dict."""
+
+    def __init__(self, records):
+        self.records = dict(records)
+
+    def keep(self, challenge_cid, keys):
+        self.records[challenge_cid] = keys
+
+    def find(self, challenge_cid):
+        return self.records.get(challenge_cid)
 
 
 @pytest.fixture(autouse=True)
@@ -91,7 +113,7 @@ class _Order:
         return [NODE, "", "", "", ""]
 
 
-def _runner(order, signer_key, envelope):
+def _runner(order, signer_key, envelope, code=0):
     """A POLYGON AMOY runner of KEY whose order reads are `order` and whose order's result is an
     _addResultToOrder transaction for ORDER at the PoX, signed by `signer_key`, naming the result blob
     `envelope` sealed for the runner's key. runner.result_reads counts the reads of the order's status and of
@@ -103,10 +125,15 @@ def _runner(order, signer_key, envelope):
     runner.running = True
     runner.result_reads = []
     data = Web3().eth.contract(abi=polygon_abi["abi"]).encode_abi(
-        "_addResultToOrder", args=[ORDER, f"v3:0:{sha256(envelope, True)}:{ENCLAVE_CHALLENGE}"])
+        "_addResultToOrder", args=[ORDER, f"v3:{code}:{sha256(envelope, True)}:{ENCLAVE_CHALLENGE}"])
     signed = Account.sign_transaction({"nonce": 0, "gasPrice": 1, "gas": 300000, "to": PROTOCOL, "value": 0,
                                        "data": data, "chainId": CHAIN_ID}, signer_key)
-    blob = encrypt_nacl(runner.get_current_wallet_public_key(), envelope.encode("utf-8"))
+    # The request's keys, the runner's own request's and kept under CHALLENGE_CID, whose result key the
+    # result blob is sealed to.
+    keys = new_request_keys()
+    runner.request_keys, runner.key_store = keys, MemoryKeyStore({CHALLENGE_CID: keys})
+    blob = seal_result(envelope.encode("utf-8"), KEM.result_key_pair(keys.result_key_seed)[1], ORDER, CHAIN_ID,
+                       PROTOCOL)
     result = f"v3:{signed.raw_transaction.hex()}:QmResult"
 
     def status(order_id):
@@ -134,9 +161,10 @@ def _attested(task_wallet):
 
 
 def _attached(runner, pem):
-    """The handle attach_session() makes: no challenge, no request fields, the runner's certificate."""
+    """The handle attach_session() makes: no challenge, no request fields but its challenge's CID, the
+    runner's certificate."""
     runner.enclave_public_key = pem
-    return EthernityCloudSession(runner, ORDER)
+    return EthernityCloudSession(runner, ORDER, request={"challenge_cid": CHALLENGE_CID})
 
 
 def _challenge_key(challenge):
@@ -177,10 +205,11 @@ def test_an_attached_handle_gives_the_summary_its_attested_task_wallet_signed():
     assert [summary[field] for field in REQUEST] == [None, None, None, None]
 
 
-def test_an_attached_handle_that_verified_no_attestation_reads_no_result():
+def test_an_attached_handle_that_verified_no_attestation_and_holds_no_keys_reads_no_result():
     task = Account.create()
     pem, _ = _attested(task.address)
     runner = _runner(_Order([]), task.key, _envelope(GENUINE_WALLET, {"n": 4, "by": "the enclave"}))
+    runner.key_store = MemoryKeyStore({})
     handle = _attached(runner, pem)
     assert handle.close(wait=True, timeout=0) is None
     assert handle._attested_wallet is None
@@ -188,12 +217,33 @@ def test_an_attached_handle_that_verified_no_attestation_reads_no_result():
     assert runner._esr_wallet_memo == {}
 
 
+def test_an_attached_handle_that_verified_no_attestation_checks_the_signer_with_its_requests_keys():
+    """The key store holds the keys of the order's request: the signer is checked against the wallet their
+    client challenge derives, and a result another wallet signed gives no summary."""
+    operator = Account.create()
+    pem, _ = _attested(operator.address)
+    runner = _runner(_Order([]), operator.key, _envelope(ATTACKER, {"n": 999, "by": "operator"}))
+    assert _attached(runner, pem).close(wait=True, timeout=0) is None
+    assert runner.result_reads == ["status", "result"] and runner._esr_wallet_memo == {}
+    keys = runner.key_store.find(CHALLENGE_CID)
+    runner = _runner(_Order([]), _challenge_key(keys.client_challenge),
+                     _envelope(GENUINE_WALLET, {"n": 4, "by": "the enclave"}))
+    runner.key_store = MemoryKeyStore({CHALLENGE_CID: keys})
+    runner.ipfs_client = SimpleNamespace(get_file_content=lambda cid: seal_result(
+        _envelope(GENUINE_WALLET, {"n": 4, "by": "the enclave"}).encode("utf-8"),
+        KEM.result_key_pair(keys.result_key_seed)[1], ORDER, CHAIN_ID, PROTOCOL))
+    summary = _attached(runner, pem).close(wait=True, timeout=0)
+    assert summary["result"] == {"summary": "the enclave"}
+
+
 def test_an_attestation_that_does_not_verify_gives_no_signer_and_no_summary():
-    """The row names the operator's wallet, signed with a key that is not the trustedzone certificate's."""
+    """The row names the operator's wallet, signed with a key that is not the trustedzone certificate's; the
+    key store holds no keys of the order's request."""
     operator = Account.create()
     _, rows = _attested(operator.address)
     pem, _ = _attested(operator.address)
     runner = _runner(_Order(rows), operator.key, _envelope(ATTACKER, {"n": 999, "by": "operator"}))
+    runner.key_store = MemoryKeyStore({})
     assert _attached(runner, pem).close(wait=True, timeout=0) is None
     assert runner.result_reads == [] and runner._esr_wallet_memo == {}
 
@@ -215,7 +265,7 @@ def test_the_handle_of_run_session_checks_the_signer_against_its_challenge_and_k
     runner = _runner(_Order(rows), _challenge_key(challenge.decode()),
                      _envelope(GENUINE_WALLET, {"n": 4, "by": "the enclave"}))
     runner.enclave_public_key = pem
-    handle = EthernityCloudSession(runner, ORDER, challenge=challenge, request=REQUEST)
+    handle = EthernityCloudSession(runner, ORDER, challenge=challenge, request=dict(REQUEST, challenge_cid=CHALLENGE_CID))
     # The runner sends another request after the handle was made.
     runner.do_hash, runner.script_hash, runner.file_set_hash = "0x" + "99" * 32, "QmLater", "QmLaterInput"
     runner.enclave_image_ipfs_hash, runner.securelock_enclave = "QmLaterImage", SECURELOCK
@@ -240,7 +290,8 @@ def test_the_handle_run_session_returns_carries_the_fields_of_its_request(chain)
     handle = _open(runner)
     assert handle._request == {"input_transaction_hash": REQUEST["input_transaction_hash"],
                                "image_hash": f"{runner.enclave_image_ipfs_hash}:{runner.securelock_enclave}",
-                               "script_hash": "QmPayload", "file_set_hash": ""}
+                               "script_hash": "QmPayload", "file_set_hash": "",
+                               "challenge_cid": runner.challenge_ipfs_hash}
 
 
 def test_the_runners_own_task_is_read_with_its_challenge_and_its_request_fields():
@@ -255,13 +306,40 @@ def test_the_runners_own_task_is_read_with_its_challenge_and_its_request_fields(
     assert runner._esr_wallet_memo == {SECURELOCK: GENUINE_WALLET}
 
 
+def _own_task(code=0):
+    challenge = b"the task's challenge"
+    runner = _runner(_Order([]), _challenge_key(challenge.decode()),
+                     _envelope(GENUINE_WALLET, {"n": 4, "by": "the enclave"}), code)
+    runner.order, runner.challenge_hash = [WALLET, NODE, DO_REQUEST, DP_REQUEST, 2], challenge
+    return runner
+
+
+def test_a_result_of_code_32_is_given_with_its_code_and_no_value_and_its_result_txt_is_not_read():
+    runner = _own_task(code=32)
+    runner.ipfs_client = SimpleNamespace(get_file_content=lambda cid: pytest.fail("result.txt was read"))
+    summary = runner.get_result_from_order(ORDER)
+    assert (summary["result_task_code_int"], summary["success"], summary["value"], summary["result_value"]) == (
+        32, False, None, None)
+    assert runner._fault is None
+
+
+def test_a_result_that_does_not_open_under_the_requests_keys_gives_no_summary_and_no_operator_fault():
+    runner = _own_task()
+    runner.request_keys = new_request_keys()
+    assert runner.get_result_from_order(ORDER) is None
+    assert runner._fault is None and runner._esr_wallet_memo == {}
+    runner = _own_task()
+    runner.request_keys = None
+    assert runner.get_result_from_order(ORDER) is None and runner._fault is None
+
+
 def test_the_handle_of_run_session_gives_no_summary_of_a_result_its_challenge_does_not_derive():
     challenge = b"the session's challenge"
     task = Account.create()
     pem, rows = _attested(task.address)
     runner = _runner(_Order(rows), task.key, _envelope(ATTACKER, {"n": 999, "by": "operator"}))
     runner.enclave_public_key = pem
-    handle = EthernityCloudSession(runner, ORDER, challenge=challenge, request=REQUEST)
+    handle = EthernityCloudSession(runner, ORDER, challenge=challenge, request=dict(REQUEST, challenge_cid=CHALLENGE_CID))
     assert handle.close(wait=True, timeout=0) is None
     assert runner._esr_wallet_memo == {}
 

@@ -328,6 +328,8 @@ def _session(caller):
         retry_operation=lambda read: read(),
         contract=SimpleNamespace(),
         enclave_public_key="certificate",
+        trustedzone_key_set=None,
+        network_config=SimpleNamespace(CHAIN_ID=80002),
         private_key="0x" + "11" * 32,
         logger=logging.getLogger("test"))
     return EthernityCloudSession(runner, ORDER)
