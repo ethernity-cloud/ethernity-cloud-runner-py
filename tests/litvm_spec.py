@@ -1,9 +1,12 @@
 """The specification of pox-smart-contract-litvm the tests read: spec/<file>
-at a named commit, read with `git show <commit>:spec/<file>` from a checkout
+at a named commit. A file is read from its local copy in the directory of its
+commit (COPY_DIRS), else with `git show <commit>:spec/<file>` from a checkout
 of that repository (POX_SMART_CONTRACT_LITVM, else the first
 pox-smart-contract-litvm beside this repository or beside a directory above
-it), never from a checkout's working tree. A file read at a commit is held to
-its line of spec/MANIFEST.sha256 at the same commit."""
+it), never from a checkout's working tree, and then written to its local
+copy. A file is held to its line of spec/MANIFEST.sha256 at the same commit,
+read the same way; a file that does not hash to its line raises ValueError.
+The local copies are ignored by git (.gitignore) and never committed."""
 import hashlib
 import json
 import os
@@ -19,6 +22,8 @@ LITVM_ENV = "POX_SMART_CONTRACT_LITVM"
 RESULT_V5_COMMIT = "4ec996e6"
 MANIFEST = "MANIFEST.sha256"
 REPO = Path(__file__).resolve().parents[1]
+# The directory of the local copies of each commit's spec/ files.
+COPY_DIRS = {RESULT_V5_COMMIT: Path(__file__).resolve().parent / "spec"}
 LINE = re.compile(r"^([0-9a-f]{64})  (\S+)$")
 
 
@@ -58,41 +63,75 @@ def manifest_entries(data):
     return entries
 
 
-def manifest_at(checkout, commit):
-    """The entries of spec/MANIFEST.sha256 at `commit` in `checkout`, or None
-    when the checkout holds no such object."""
-    data = shown_at(checkout, f"spec/{MANIFEST}", commit)
-    return None if data is None else manifest_entries(data)
+def copy_path(name, commit):
+    """The path of the local copy of spec/<name> at `commit`."""
+    return COPY_DIRS[commit] / name
+
+
+def _found(name, commit):
+    """spec/<name> at `commit` as (bytes, path, local): its local copy, else
+    the checkout's; None where neither holds it."""
+    path = copy_path(name, commit)
+    if path.is_file():
+        return path.read_bytes(), path, True
+    checkout = litvm_checkout()
+    data = shown_at(checkout, f"spec/{name}", commit) if checkout else None
+    return None if data is None else (data, path, False)
+
+
+def _keep(found):
+    """Writes the bytes the checkout answered to their local copy."""
+    data, path, local = found
+    if not local:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+
+_manifests = {}
+
+
+def spec_manifest(commit):
+    """The entries of spec/MANIFEST.sha256 at `commit`, its local copy else
+    the checkout's (then written to the local copy); None where neither holds
+    it."""
+    if commit not in _manifests:
+        found = _found(MANIFEST, commit)
+        entries = None if found is None else manifest_entries(found[0])
+        if found is not None:
+            _keep(found)
+        _manifests[commit] = entries
+    return _manifests[commit]
 
 
 _loaded = {}
 
 
 def spec_bytes(name, commit):
-    """The bytes of spec/<name> at `commit`, held to its line of
-    spec/MANIFEST.sha256 at that commit; None when no checkout is found or the
-    checkout does not hold the commit. A file whose bytes do not hash to its
-    line raises ValueError."""
+    """The bytes of spec/<name> at `commit`, its local copy else the
+    checkout's (then written to the local copy), held to its line of
+    spec/MANIFEST.sha256 at that commit; None where neither holds it. Bytes
+    that do not hash to their line raise ValueError."""
     key = (commit, name)
     if key not in _loaded:
-        checkout = litvm_checkout()
-        data = shown_at(checkout, f"spec/{name}", commit) if checkout else None
-        if data is not None:
-            entries = manifest_at(checkout, commit)
-            if entries is None or hashlib.sha256(data).hexdigest() != entries.get(name):
-                raise ValueError(f"spec/{name} at {commit} does not hash to its line of spec/{MANIFEST} at {commit}")
-        _loaded[key] = data
+        found = _found(name, commit)
+        if found is not None:
+            entries = spec_manifest(commit)
+            if entries is None or hashlib.sha256(found[0]).hexdigest() != entries.get(name):
+                where = found[1] if found[2] else f"spec/{name}"
+                raise ValueError(f"{where} does not hash to its line of spec/{MANIFEST} at {commit}")
+            _keep(found)
+        _loaded[key] = None if found is None else found[0]
     return _loaded[key]
 
 
 def not_held(commit):
     """The reason a test that reads spec/ at `commit` skips."""
-    return f"no pox-smart-contract-litvm checkout holding {commit} (set {LITVM_ENV})"
+    return f"no local copy and no pox-smart-contract-litvm checkout holding {commit} (set {LITVM_ENV})"
 
 
 def spec_or_skip(name, commit):
     """The parsed JSON of spec/<name> at `commit`; the test skips naming what
-    is missing where no checkout holds the commit."""
+    is missing where neither a local copy nor a checkout holds the commit."""
     data = spec_bytes(name, commit)
     if data is None:
         pytest.skip(not_held(commit))
