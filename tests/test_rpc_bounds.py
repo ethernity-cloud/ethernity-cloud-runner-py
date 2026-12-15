@@ -266,9 +266,13 @@ def test_the_image_registry_read_is_made_again_after_a_read_the_rpc_did_not_answ
     runner.running, runner.block_time = True, 0.01
     runner.image_registry_contract = registry
     runner.securelock_enclave, runner.securelock_version = runner.trustedZoneImage, "v3"
+    # The key sets' gate is test_key_sets.py's: here it records the two
+    # images' hashes it is given.
+    runner._read_key_set = lambda securelock_hash, trustedzone_hash: (securelock_hash, trustedzone_hash)
     assert runner.get_enclave_details() is True
     assert (runner.enclave_image_ipfs_hash, runner.enclave_public_key, runner.enclave_docker_compose_ipfs_hash) == (
         "QmImage", "certificate", "QmCompose")
+    assert runner.trustedzone_key_set == ("QmImage", "QmImage")
     assert flaky.calls == 2
 
 

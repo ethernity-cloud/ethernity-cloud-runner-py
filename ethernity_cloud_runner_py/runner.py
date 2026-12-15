@@ -22,6 +22,8 @@ from .contract.abi.ECLDAbi import contract as ECLDAbi
 from .contract.operation.imageRegistryContract import ImageRegistryContract
 from .contract.operation.protocolContract import protocolContract
 from .contract.operation.esrContract import ESRContract
+from .contract.abi.keySetAbi import POX_APPROVALS_ABI
+from .key_sets import ChainKeySetReads, KeySet, runner_key_set
 from .rpc import read_again, rpc_answers
 from .state_cache import StateCache, parse_result_envelope
 from binascii import hexlify
@@ -249,6 +251,9 @@ class EthernityCloudRunner:
         self.enclave_image_ipfs_hash: str = ""
         self.enclave_public_key: str = ""
         self.enclave_docker_compose_ipfs_hash: str = ""
+        # The trustedzone's suite-2 key set the run's objects are sealed to,
+        # read through the gate of get_enclave_details; None before.
+        self.trustedzone_key_set: Optional[KeySet] = None
         self.securelock_enclave: Optional[str] = None
         self.event_queue: Queue = Queue()  # Queue to store events
         self.processed_events: List[str] = []  # List to store processed events
@@ -370,6 +375,7 @@ class EthernityCloudRunner:
             self.enclave_image_ipfs_hash = ""
             self.enclave_public_key = ""
             self.enclave_docker_compose_ipfs_hash = ""
+            self.trustedzone_key_set = None
             self._esr_wallet_memo = {}
     def set_private_key(self, private_key: str) -> None:
         """Gives the runner another wallet, whole. `private_key` is 64 hex
@@ -745,7 +751,11 @@ class EthernityCloudRunner:
                 f"and {trustedzone} is not one of them")
         return trustedzone
     def get_enclave_details(self) -> bool:
-        """Fetch enclave details from the registry."""
+        """Fetch enclave details from the registry: the securelock image's
+        hash and compose and the trustedzone's certificate, then the key
+        sets of both images (_read_key_set), which set
+        trustedzone_key_set; a key set the gate refuses raises
+        key_sets.KeySetRefused before anything is sealed or sent."""
         if not self.is_running():
             self.logger.warning("Runner stopped before fetching enclave details.")
             return False
@@ -761,15 +771,40 @@ class EthernityCloudRunner:
                 self.logger.warning("Runner stopped during enclave details fetch.")
                 return False
             if details:
-                self.enclave_image_ipfs_hash, self.enclave_public_key, self.enclave_docker_compose_ipfs_hash = details
+                (self.enclave_image_ipfs_hash, self.enclave_public_key, self.enclave_docker_compose_ipfs_hash,
+                 trustedzone_hash) = details
                 self.logger.info(f"ENCLAVE_IMAGE_IPFS_HASH: {self.enclave_image_ipfs_hash}")
                 self.logger.debug(f"ENCLAVE_PUBLIC_KEY:\n{self.enclave_public_key}")
                 self.logger.info(f"ENCLAVE_DOCKER_COMPOSE_IPFS_HASH: {self.enclave_docker_compose_ipfs_hash}")
+                self.trustedzone_key_set = self._read_key_set(self.enclave_image_ipfs_hash, trustedzone_hash)
                 return True
             return False
         except Web3RPCError as e:
             self.logger.error(f"Error fetching enclave details: {raw_rpc_error_message(e)}")
             return False
+    def _read_key_set(self, securelock_hash: str, trustedzone_hash: str) -> KeySet:
+        """The trustedzone's suite-2 key set the run's objects are sealed to,
+        through the gate of key_sets.runner_key_set: both images' key sets in
+        the Image Registry of the run (image_registry_contract), their
+        session names, and the validators' records in the key store the
+        network's PoX names (approvalsAddress(), registry(), keyStore()), each
+        read made again while the RPC does not serve it (rpc.read_again); on an
+        -unsafe network the key sets alone, held to K1 to K5. Raises
+        key_sets.KeySetRefused when either image's key set is absent or fails
+        a check, and the read's own error when a read fails."""
+        registry = self.image_registry_contract
+        w3 = registry.get_provider()
+
+        def contract_at(address, abi):
+            return w3.eth.contract(address=Web3.to_checksum_address(address), abi=abi)
+
+        reads = ChainKeySetReads(
+            registry.get_contract(), contract_at(self.network_config.PROTOCOL_ADDRESS, POX_APPROVALS_ABI),
+            contract_at, lambda read: read_again(read, self._ended_run))
+        key_set = runner_key_set(reads, securelock_hash, trustedzone_hash, self.is_unsafe(),
+                                 (self.securelock_enclave, self.trustedZoneImage), registry.get_contract().address)
+        self.logger.info(f"The trustedzone's suite-2 key set: key version {key_set.key_version}")
+        return key_set
     def get_reason(self, contract: Contract, tx_hash: str) -> str:
         """Get the revert reason for a failed transaction."""
         try:

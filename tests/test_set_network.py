@@ -11,7 +11,10 @@ registries the runner builds are the real ones over a provider that answers
 each read from the ABI of the function called and keeps, with the RPC URL of
 the network its contract was built for, every read and every transaction it
 is sent; the steps of a run after its request (the order a node places, the
-task's result) are stand-ins."""
+task's result) are stand-ins. The registry answers each image's suite-2 key
+set and session, and the validators' key store, reached through the PoX,
+answers each key set's record (suite2_reference)."""
+import hashlib
 import threading
 from types import SimpleNamespace
 
@@ -28,10 +31,13 @@ import ethernity_cloud_runner_py.runner as runner_module
 import ethernity_cloud_runner_py.session as session_module
 from ethernity_cloud_runner_py.contract.abi.ECLDAbi import contract as token_abi
 from ethernity_cloud_runner_py.contract.abi.imageRegistryAbi import contract as registry_abi
+from ethernity_cloud_runner_py.contract.abi.keySetAbi import (APPROVALS_ABI, KEY_STORE_ABI, POX_APPROVALS_ABI,
+                                                             VALIDATOR_REGISTRY_ABI)
 from ethernity_cloud_runner_py.contract.abi.polygonProtocolAbi import contract as protocol_abi
 from ethernity_cloud_runner_py.contract.operation.imageRegistryContract import ImageRegistryContract
 from ethernity_cloud_runner_py.contract.operation.protocolContract import protocolContract
 from ethernity_cloud_runner_py.enums import ECNetwork, ECStatus
+from suite2_reference import hybrid_key_pair, key_set_value
 from ethernity_cloud_runner_py.runner import EthernityCloudRunner
 
 KEY = "0x" + "11" * 32
@@ -62,14 +68,32 @@ EVERY_SWITCH = pytest.mark.parametrize(
 
 # The functions of the protocol, the token and the image registry, by selector.
 FUNCTIONS = {bytes(function_abi_to_4byte_selector(entry)): entry
-             for abi in (protocol_abi["abi"], token_abi["abi"], registry_abi["abi"])
+             for abi in (protocol_abi["abi"], token_abi["abi"], registry_abi["abi"], POX_APPROVALS_ABI,
+                         APPROVALS_ABI, VALIDATOR_REGISTRY_ABI, KEY_STORE_ABI)
              for entry in abi if entry.get("type") == "function"}
+# The images' suite-2 key sets the registry answers, their sessions, the road
+# to the validators' key store and its records of the key sets' digests.
+SECURELOCK_SESSION, TRUSTEDZONE_SESSION = "my-dapp-securelock-session", "trustedzone-session"
+SECURELOCK_KEY_SET = key_set_value(hybrid_key_pair(b"\x01" * 32)[1])
+TRUSTEDZONE_PRIVATE_KEY, TRUSTEDZONE_PUBLIC_KEY = hybrid_key_pair(b"\x02" * 32)
+TRUSTEDZONE_KEY_SET = key_set_value(TRUSTEDZONE_PUBLIC_KEY)
+APPROVALS, VALIDATORS, KEY_STORE = (Web3.to_checksum_address("0x" + byte * 20) for byte in ("a1", "a2", "a3"))
+RECORDS = {f"{SECURELOCK_SESSION}/keyset/2": [1, hashlib.sha256(SECURELOCK_KEY_SET).digest(), 0],
+           f"{TRUSTEDZONE_SESSION}/keyset/2": [1, hashlib.sha256(TRUSTEDZONE_KEY_SET).digest(), 0]}
 # What a read answers where the zero value of its outputs does not do: a wallet of 1000 tokens and an image
 # the registry records.
 ANSWERS = {
     "balanceOf": [Web3.to_wei(1000, "ether")],
     "getLatestTrustedZoneImageCertPublicKey": ["QmTrustedzone", "trustedzone certificate", "QmTrustedzoneCompose"],
     "getLatestImageVersionPublicKey": ["QmSecurelock", "securelock certificate", "QmCompose"],
+    "imageKeySet": [SECURELOCK_KEY_SET],
+    "trustedZoneImageKeySet": [TRUSTEDZONE_KEY_SET],
+    "getImageSession": [SECURELOCK_SESSION],
+    "getTrustedZoneImageSession": [TRUSTEDZONE_SESSION],
+    "approvalsAddress": [APPROVALS],
+    "registry": [VALIDATORS],
+    "keyStore": [KEY_STORE],
+    "identityKey": lambda arguments: RECORDS.get(arguments[0], [0, b"", 0]),
 }
 # The answer of a read the contract reverts.
 REVERTS = object()
@@ -239,6 +263,29 @@ def _run(runner):
     assert runner.status == ECStatus.SUCCESS
 
 
+def _key_set_reads(network):
+    """The reads of the gate a run of `network` makes after the image registry's entries: the two images'
+    key sets; then, off an -unsafe network, the securelock's session, the road to the validators' key store
+    through the PoX, its record of the securelock's key set, the trustedzone's session and its record."""
+    entry = _entry(network)
+    url = entry.RPC_URL
+    pox, registry = (Web3.to_checksum_address(address) for address in (
+        entry.PROTOCOL_ADDRESS, entry.IMAGE_REGISTRY_CONTRACT_ADDRESS))
+    reads = [("read", url, registry, "imageKeySet", ("QmSecurelock", 2)),
+             ("read", url, registry, "trustedZoneImageKeySet", ("QmTrustedzone", 2))]
+    if network[1].endswith("_UNSAFE"):
+        return reads
+    return reads + [
+        ("read", url, registry, "getImageSession", ("QmSecurelock",)),
+        ("read", url, pox, "approvalsAddress", ()),
+        ("read", url, APPROVALS, "registry", ()),
+        ("read", url, VALIDATORS, "keyStore", ()),
+        ("read", url, KEY_STORE, "identityKey", (f"{SECURELOCK_SESSION}/keyset/2",)),
+        ("read", url, registry, "getTrustedZoneImageSession", ("QmTrustedzone",)),
+        ("read", url, KEY_STORE, "identityKey", (f"{TRUSTEDZONE_SESSION}/keyset/2",)),
+    ]
+
+
 def _expected(network, wallet=WALLET):
     """What a run of RESOURCES from `wallet` on `network` reads and sends, in order: every read at the
     network's token, PoX and image registry, the approval of the PoX on the token where the PoX is apart
@@ -253,7 +300,7 @@ def _expected(network, wallet=WALLET):
         ("read", url, pox, "_getOrdersCount", ()),
         ("read", url, registry, "getLatestTrustedZoneImageCertPublicKey", (entry.TRUSTEDZONE_IMAGE, "v3")),
         ("read", url, registry, "getLatestImageVersionPublicKey", (SECURELOCK, "v3")),
-    ]
+    ] + _key_set_reads(network)
     if pox != token:
         walk += [("read", url, token, "allowance", (wallet, pox)),
                  ("send", url, chain_id, token, "approve", (pox, ESCROW_WEI))]
@@ -308,17 +355,20 @@ def test_a_session_submitted_after_set_network_reads_and_sends_on_the_network_se
 def test_the_walks_of_the_two_amoy_networks_differ_in_the_pox_and_the_registry_alone():
     """Their chain, RPC and token are one, so a request sent to the other network's PoX is escrowed there."""
     at_amoy, at_pox10 = _expected(AMOY), _expected(AMOY_POX10)
-    assert len(at_amoy) == len(at_pox10) == 9
+    assert len(at_amoy) == len(at_pox10) == 18
     assert at_amoy != at_pox10
     assert at_amoy[0] == at_pox10[0] == (
         "read", "https://polygon-amoy-bor-rpc.publicnode.com", "0x9927809B61122B2af3f3b3A3303875e0687b8eE3",
         "balanceOf", (WALLET,))
-    assert at_pox10[5] == ("send", "https://polygon-amoy-bor-rpc.publicnode.com", 80002,
-                           "0x9927809B61122B2af3f3b3A3303875e0687b8eE3", "approve",
-                           ("0x9Aad82557c84c11C4031382d8Bf2cacF8f256a02", ESCROW_WEI))
-    assert at_pox10[6][3:5] == ("0x9Aad82557c84c11C4031382d8Bf2cacF8f256a02", "_addDORequest")
-    assert at_amoy[5][5] == ("0xd1182deA61CDa785C320cdBE5888EaC4178cAAF2", ESCROW_WEI)
-    assert at_amoy[6][3:5] == ("0xd1182deA61CDa785C320cdBE5888EaC4178cAAF2", "_addDORequest")
+    assert at_pox10[7] == ("read", "https://polygon-amoy-bor-rpc.publicnode.com",
+                           "0x9Aad82557c84c11C4031382d8Bf2cacF8f256a02", "approvalsAddress", ())
+    assert at_amoy[7][2:4] == ("0xd1182deA61CDa785C320cdBE5888EaC4178cAAF2", "approvalsAddress")
+    assert at_pox10[14] == ("send", "https://polygon-amoy-bor-rpc.publicnode.com", 80002,
+                            "0x9927809B61122B2af3f3b3A3303875e0687b8eE3", "approve",
+                            ("0x9Aad82557c84c11C4031382d8Bf2cacF8f256a02", ESCROW_WEI))
+    assert at_pox10[15][3:5] == ("0x9Aad82557c84c11C4031382d8Bf2cacF8f256a02", "_addDORequest")
+    assert at_amoy[14][5] == ("0xd1182deA61CDa785C320cdBE5888EaC4178cAAF2", ESCROW_WEI)
+    assert at_amoy[15][3:5] == ("0xd1182deA61CDa785C320cdBE5888EaC4178cAAF2", "_addDORequest")
 
 
 def test_a_switch_to_the_unsafe_twin_runs_on_the_same_contracts_with_the_unsafe_trustedzone(chain):
@@ -329,9 +379,13 @@ def test_a_switch_to_the_unsafe_twin_runs_on_the_same_contracts_with_the_unsafe_
     runner.run(RESOURCES, f"{SECURELOCK}-unsafe", "v3", "code")
     runner.task_thread.join(10)
     assert runner.status == ECStatus.SUCCESS
-    walk = _expected(TESTNET)
-    walk[2] = walk[2][:4] + (("etny-pynithy-testnet-unsafe", "v3"),)
+    # The -unsafe twin's walk: its trustedzone's entry, and the two key sets
+    # alone, with no session and no record read.
+    walk = _expected(TESTNET_UNSAFE)
+    assert walk[2] == walk[2][:4] + (("etny-pynithy-testnet-unsafe", "v3"),)
     walk[3] = walk[3][:4] + ((f"{SECURELOCK}-unsafe", "v3"),)
+    assert [step[3] for step in walk[4:6]] == ["imageKeySet", "trustedZoneImageKeySet"]
+    assert (walk[6][3], walk[7][4]) == ("allowance", "approve")
     assert chain.log == walk
 
 

@@ -121,5 +121,41 @@ contract = {
             "stateMutability": "view",
             "type": "function",
         },
+        # ECImageRegistryV4's views of an image's key set of a suite and of
+        # the session name of an image (key_sets.ChainKeySetReads).
+        {
+            "inputs": [
+                {"internalType": "string", "name": "imageHash", "type": "string"},
+                {"internalType": "uint8", "name": "suite", "type": "uint8"},
+            ],
+            "name": "imageKeySet",
+            "outputs": [{"internalType": "bytes", "name": "", "type": "bytes"}],
+            "stateMutability": "view",
+            "type": "function",
+        },
+        {
+            "inputs": [
+                {"internalType": "string", "name": "imageHash", "type": "string"},
+                {"internalType": "uint8", "name": "suite", "type": "uint8"},
+            ],
+            "name": "trustedZoneImageKeySet",
+            "outputs": [{"internalType": "bytes", "name": "", "type": "bytes"}],
+            "stateMutability": "view",
+            "type": "function",
+        },
+        {
+            "inputs": [{"internalType": "string", "name": "imageHash", "type": "string"}],
+            "name": "getImageSession",
+            "outputs": [{"internalType": "string", "name": "", "type": "string"}],
+            "stateMutability": "view",
+            "type": "function",
+        },
+        {
+            "inputs": [{"internalType": "string", "name": "imageHash", "type": "string"}],
+            "name": "getTrustedZoneImageSession",
+            "outputs": [{"internalType": "string", "name": "", "type": "string"}],
+            "stateMutability": "view",
+            "type": "function",
+        },
     ],
 }

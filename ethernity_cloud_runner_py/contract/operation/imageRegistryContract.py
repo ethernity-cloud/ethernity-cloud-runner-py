@@ -60,22 +60,24 @@ class ImageRegistryContract:
         # wrong secureLockVersion/trustedZoneVersion argument can't make us look
         # up the image under the wrong key and resolve a stale/missing enclave.
         # This matches the JS runner, which hardcodes 'v3' for these calls.
+        # The answer is [the securelock image's hash, the trustedzone's
+        # certificate, the compose's hash, the trustedzone image's hash]; an
+        # image that is its own trustedzone gives its hash twice.
         PROTOCOL_VERSION = "v3"
         try:
             if not trustedZoneImage or secureLockImage == trustedZoneImage:
-                return self.contract.functions.getLatestTrustedZoneImageCertPublicKey(
+                details = self.contract.functions.getLatestTrustedZoneImageCertPublicKey(
                     secureLockImage, PROTOCOL_VERSION
                 ).call()
+                return [details[0], details[1], details[2], details[0]]
             else:
-                trustedZonePublicKey = (
-                    self.contract.functions.getLatestTrustedZoneImageCertPublicKey(
-                        trustedZoneImage, PROTOCOL_VERSION
-                    ).call()[1]
-                )
+                trustedZoneDetails = self.contract.functions.getLatestTrustedZoneImageCertPublicKey(
+                    trustedZoneImage, PROTOCOL_VERSION
+                ).call()
                 imageDetails = self.contract.functions.getLatestImageVersionPublicKey(
                     secureLockImage, PROTOCOL_VERSION
                 ).call()
-                return [imageDetails[0], trustedZonePublicKey, imageDetails[2]]
+                return [imageDetails[0], trustedZoneDetails[1], imageDetails[2], trustedZoneDetails[0]]
         except requests.exceptions.RequestException:
             # The RPC was not reached or did not answer: raised, so that the
             # caller's retry_operation asks again.

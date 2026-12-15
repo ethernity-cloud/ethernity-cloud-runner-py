@@ -57,6 +57,12 @@ def hybrid_key_pair(seed: bytes):
     return HybridPrivateKey(mlkem_key, p384_key, point), mlkem_key.public_key().public_bytes_raw() + point
 
 
+def key_set_value(public_key: bytes, key_version: int = 1) -> bytes:
+    """An image's suite-2 key set of `public_key` at `key_version`: ECKS, form
+    1, suite 2, the key version, kem_id 0x0051 and the key."""
+    return b"ECKS\x01\x02" + key_version.to_bytes(4, "big") + b"\x00\x51" + public_key
+
+
 def hybrid_parts(private: HybridPrivateKey, enc: bytes):
     """(ML-KEM shared secret, ECDH x-coordinate, the sender's point) of the
     1,665-byte ciphertext `enc` for `private`."""
