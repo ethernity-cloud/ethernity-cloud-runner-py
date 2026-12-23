@@ -25,10 +25,8 @@ ECOrderTaskStatus = {
     6: "PAYLOAD_CHECKSUM_ERROR",
     7: "INPUT_CHECKSUM_ERROR",
     8: "EXECVE",
-    # Extended diagnostics emitted by newer enclave builds (canonical registry:
-    # the trustedzone TaskStatus enum in etny_exec.py). 20-36 and 38 are
-    # customer-side outcomes; 37, 39 and 40 are node-side faults the validator
-    # refunds, listed in OPERATOR_FAULT_CODES below.
+    # The codes of 20 and above the trustedzones sign (their TaskStatus);
+    # what each end means is result_report's.
     20: "SIGNATURE_ERROR",
     21: "SYNTAX_ERROR",
     22: "MEMORY_ERROR",
@@ -43,39 +41,28 @@ ECOrderTaskStatus = {
     31: "RUNTIME_ERROR",
     32: "CONFIG_ERROR",  # required enclave config value empty in the sealed image
     33: "EXECUTION_TIMEOUT",
-    34: "ESR_GAS_LIMIT_EXCEEDED",  # ESR state commits would exceed the per-order relayed-gas budget
-    35: "SECURITY_VIOLATION",      # a state commit was authorized under a caller other than the
-    36: "ESR_NONCE_VIOLATION",     # a commit's idempotency nonce was already used -- duplicate
-                                  # task submitter (the in-enclave ownership check was bypassed);
-                                  # set by the securelock and/or the trustedzone re-adjudication
-    37: "ESR_RELAY_TIMEOUT",       # signed state commits did not land on the registry in time
+    34: "ESR_GAS_LIMIT_EXCEEDED",  # more saves than the request declared (commits, new keys)
+    35: "SECURITY_VIOLATION",      # a code the securelock does not produce, or a forged caller
+    36: "ESR_NONCE_VIOLATION",     # a commit's idempotency nonce was already used
     38: "ESR_COMMIT_LIMIT_EXCEEDED",  # more than the per-run cap of state commits
-    39: "SESSION_RELAY_FAULT",     # the node withheld session input delivery or failed to relay
-    # The CAS that provisioned the enclave presented a quote the enclave could
-    # not bind to its own injected environment; the enclave terminated the
-    # order for refund. Set by the trustedzone (etny_exec.py TaskStatus) and by
-    # the securelock alike.
-    40: "CAS_ATTESTATION_FAULT",
-    # Codes the trustedzone alone asserts at a handover or a termination; none
-    # is a refund code. 41 and 42 are result-v5.json's serviceTransferredCode
-    # and serviceTransferForcedCode; 43 is the trustedzones' TaskStatus.TERMINATED.
-    # The trustedzone signs 41 or 42 from the outputs it holds at the handover,
-    # whichever control (close or transfer) it wrote.
-    41: "SERVICE_TRANSFERRED",       # the session was handed over to the successor's window
-                                     # with every forwarded input answered by its output
-    42: "SERVICE_TRANSFER_FORCED",   # the session was handed over with an input unanswered
-                                     # (the one in hand or any forwarded behind it)
-    43: "TERMINATED",                # a plain task ended by orderTerminatedAt while running
+    39: "SESSION_RELAY_FAULT",     # a step of the node's past its limit
+    40: "CAS_ATTESTATION_FAULT",   # the CAS that provisioned the enclave failed its attestation
+    # 41 and 42 are result-v5.json's serviceTransferredCode and
+    # serviceTransferForcedCode, a reserved order's session handed over; 43
+    # a task its data owner terminated (orderTerminatedAt) while it ran.
+    41: "SERVICE_TRANSFERRED",
+    42: "SERVICE_TRANSFER_FORCED",
+    43: "TERMINATED",
+    44: "TRUSTEDZONE_FAILURE",
+    45: "PAYLOAD_DELIVERY_FAULT",
+    46: "INPUT_DELIVERY_FAULT",
+    47: "CHAIN_UNAVAILABLE",
+    59: "NETWORK_UNAVAILABLE",
+    60: "PAYLOAD_CRASHED",
+    61: "CONTENT_TOO_LARGE",
+    62: "SECURELOCK_SILENT",
+    63: "PAYLOAD_LOST",
 }
-
-# Task codes attributed to the node operator rather than the submitted code:
-# the node did not relay signed state commits (37), withheld session input or
-# output rows (39), or was provisioned by a CAS whose self-attestation failed
-# the ValidatorRegistry checks (40). The escrow for such orders is refunded by
-# the validator, so resubmitting the same task as a new DO request is safe and
-# is what the runner's retry does. 38 (per-run commit cap) is a dApp-side
-# fault and is not refunded.
-OPERATOR_FAULT_CODES = frozenset({37, 39, 40})
 
 
 def task_status_name(code: int) -> str:

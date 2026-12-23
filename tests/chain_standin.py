@@ -639,6 +639,14 @@ class Pox:
     def orderResultDigest(self, context, order_id):
         return [self._of(order_id, "digest", b"\x00" * 32)]
 
+    def sessionOf(self, context, order_id):
+        """The order's session: its task wallet, start, status (1 running, 3 closed) and lastOutputAt."""
+        o = self.orders[order_id] if order_id < len(self.orders) else {}
+        status = 0 if not o.get("started_at") else (3 if o.get("status") in (2, 3) else 1)
+        return [o.get("task_wallet", "0x" + "00" * 20), o.get("started_at", 0), o.get("start_block", 0), status, 0, 0,
+                0, 0, o.get("last_output_at", 0), 0, b"\x00" * 32, b"\x00" * 32, o.get("node", "0x" + "00" * 20),
+                o.get("owner", "0x" + "00" * 20)]
+
     def start(self, context, order_id, task_wallet):
         """The node's start of the order's session."""
         o = self._order(order_id)

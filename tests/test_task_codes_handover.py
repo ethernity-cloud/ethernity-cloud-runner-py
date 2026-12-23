@@ -7,7 +7,6 @@ import pytest
 
 from ethernity_cloud_runner_py.enums import (
     ECOrderTaskStatus,
-    OPERATOR_FAULT_CODES,
     task_status_name,
 )
 from ethernity_cloud_runner_py.session import SESSION_ERROR_CODE_NAMES, SESSION_STATUS_NAMES
@@ -23,12 +22,14 @@ def test_handover_and_termination_codes_are_named():
     assert task_status_name(41) == "SERVICE_TRANSFERRED"
     assert task_status_name(42) == "SERVICE_TRANSFER_FORCED"
     assert task_status_name(43) == "TERMINATED"
-    assert task_status_name(44) == "UNKNOWN_44"
 
 
-def test_handover_and_termination_codes_are_not_operator_faults():
-    assert not OPERATOR_FAULT_CODES & {41, 42, 43}
-    assert OPERATOR_FAULT_CODES == {37, 39, 40}
+def test_the_codes_of_the_release_are_named_and_37_is_not():
+    names = {44: "TRUSTEDZONE_FAILURE", 45: "PAYLOAD_DELIVERY_FAULT", 46: "INPUT_DELIVERY_FAULT",
+             47: "CHAIN_UNAVAILABLE", 59: "NETWORK_UNAVAILABLE", 60: "PAYLOAD_CRASHED", 61: "CONTENT_TOO_LARGE",
+             62: "SECURELOCK_SILENT", 63: "PAYLOAD_LOST"}
+    assert {code: task_status_name(code) for code in names} == names
+    assert task_status_name(37) == "UNKNOWN_37"
 
 
 def test_the_table_matches_the_fixture_constants(result_v5):

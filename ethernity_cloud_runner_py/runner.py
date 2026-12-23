@@ -23,7 +23,7 @@ from .contract.operation.esrContract import ESRContract
 from .contract.abi.keySetAbi import POX_APPROVALS_ABI
 from .chain_reads import (ChainReads, Clock, Highest, NotHeld, challenge_of, request_of,
                           request_strings as request_strings_of)
-from . import request_terms, stored_result
+from . import request_terms, result_report, stored_result
 from .sends import Send, SendRefused, SendReverted, Sender
 from .key_sets import ChainKeySetReads, KeySet, runner_key_set
 from .rpc import read_again, rpc_answers
@@ -42,7 +42,6 @@ from .enums import (
     ECEvent,
     ECStatus,
     ECLog,
-    OPERATOR_FAULT_CODES,
     UNSAFE_NETWORK_SUFFIX,
     UNSAFE_TRUSTEDZONE_SUFFIX,
     network_entry,
@@ -78,8 +77,13 @@ STARTED = "The node's enclave has started."
 # What ended an order CANCELED with no result, by its settlementOutcome.
 ENDED_UNRESULTED = {2: "the validators refunded the order while it ran", 3: "it expired",
                     4: "it was rejected"}
-# The status of an order: CANCELED.
-ORDER_CANCELED = 3
+STARTED_NO_PROGRAM = "No program was started."
+STARTED_LATE = "The program started {s} s after the order's start was recorded."
+SAVES_STAND = ("The order's session holds rows on the chain: its saves stand, and the task is not sent again.")
+LARGE_FILES_KEPT = ("The order's files are above the bound the validators check, so a fault of their delivery is "
+                    "the requester's: the task is not sent again.")
+RESENT_UNCOVERED = ("The task is sent again as a new request with an escrow of its own before the first order's "
+                    "comes back with the validators' verdict, and the wallet does not cover it")
 # The readings of a stored result under which its signer and its tag stand,
 # and its result.txt is read.
 TEXT_READ = (None, "fields", stored_result.NO_CODE)
@@ -183,12 +187,18 @@ NOT_CONNECTED = ("{call} needs a connected runner: this one holds no protocol co
 
 
 class OperatorFaultError(Exception):
-    """A failure attributed to the node operator, not the submitted task:
-    an order that ended without a result its request can serve again, a
-    stored result that fails a test of its reading, or a task code of
-    OPERATOR_FAULT_CODES. The request cannot be served again once an order
-    was placed on it, so the runner sends the task again as a new request;
-    the escrow of the failed order is refunded by the validators."""
+    """An end whose row says the task is sent again (result_report), of an
+    order its request can serve no more and whose session holds no row:
+    the runner sends the task again as a new request, with an escrow of its
+    own; the failed order's comes back with the validators' verdict."""
+
+
+def _plain_field(fields: List[str], index: int) -> Optional[int]:
+    """Field `index` of a result string as a plain decimal, None where it
+    is absent or of another form."""
+    if len(fields) <= index or stored_result.field_refusal(fields[index]) is not None:
+        return None
+    return int(fields[index])
 
 
 class _Run:
@@ -337,6 +347,9 @@ class EthernityCloudRunner:
         # makes them (_seal_artefact holds them to the bound of a file); None
         # outside a task's creation.
         self._task_blobs: Optional[object] = None
+        # Whether the task in hand's sealed payload or input is above the
+        # bound of a file the validators check (_seal_artefact).
+        self._large_files = False
         # The run in progress: the run() whose thread is at work, or the
         # run_session() or attach_session() call under way; None otherwise.
         self._run: Optional[_Run] = None
@@ -1193,7 +1206,9 @@ class EthernityCloudRunner:
         (_result_text: "value" its text, "result_note" why there is none),
         and a text of code 0 is read as an envelope bound to the order and
         the run's enclave challenge (_apply_envelope). "success" where every
-        test stands and the code is 0."""
+        test stands and the code is 0. The run's block and the start's time
+        (_run_fields), and the row of the end (result_report.row_of: its
+        "report" and "result_told", _report) stand beside them."""
         if keys is None:
             if request is None:
                 keys, request = self.request_keys, self._request_fields()
@@ -1228,7 +1243,8 @@ class EthernityCloudRunner:
         if end.result_block == 0:
             ended = ENDED_UNRESULTED.get(end.outcome, f"its settlement outcome is {end.outcome}")
             self.logger.warning(f"Order {order_id} was canceled without a result: {ended}.")
-            return dict(fields, ended=ended, outcome=end.outcome)
+            row = result_report.ROWS_BY_NAME["ended"] if end.outcome in (2, 3) else None
+            return dict(fields, ended=ended, outcome=end.outcome, **self._report(row, order_id, None))
         stored, output_hash = self._polled(lambda: self._stored_of(reads, order_id, end.result_block, end.head))
         reading = stored_result.read_result(stored, order_id, self.network_config.CHAIN_ID,
                                             self.contract.get_protocol_address(), keys.client_challenge)
@@ -1242,6 +1258,10 @@ class EthernityCloudRunner:
             text, note = self._result_text(reads, reading, keys, order_id, end.result_at, result_fields)
         if note is not None:
             self.logger.warning(f"Order {order_id}, task code {code}: {note}.")
+        run = stored_result.run_block(result_fields[:-1])
+        row = result_report.row_of(reading.why, code, _plain_field(result_fields, 17), run,
+                                   result_fields[2] if len(result_fields) > 2 else "",
+                                   _plain_field(result_fields, 8), self.is_unsafe())
         fields.update({
             "output_transaction_hash": output_hash,
             "success": reading.why is None and code == 0,
@@ -1253,12 +1273,68 @@ class EthernityCloudRunner:
             "value": text,
             "result_reading": reading.why,
             "result_note": note,
+            **self._run_fields(reads, order_id, end.head, run, reading.why is None),
+            **self._report(row, order_id, code),
         })
         binding = (order_id, result_fields[3]) if reading.why is None and code == 0 else None
         if binding is None:
             return dict(fields, result_type="text", result_data=text, result=text, result_esr=None,
                         result_raw=text)
         return self._apply_envelope(fields, binding)
+
+    def _report(self, row: Optional[result_report.Row], order_id: int, code: Optional[int]) -> Dict[str, Any]:
+        """The result's fields of its end's row (result_report): "report", the
+        row's name, who it lies with, what is paid, whether the task is sent
+        again and the ends it rests on (None for a code without a row), and
+        "result_told", what the runner tells of it, logged."""
+        text = result_report.told(row, order_id, code, None if code is None else task_status_name(code))
+        self.logger.warning(text)
+        report = None if row is None else {"row": row.name, "lies_with": row.lies_with, "pays": row.pays,
+                                           "sent_again": row.sent_again, "ends": list(row.ends)}
+        return {"report": report, "result_told": text}
+
+    def _run_fields(self, reads: ChainReads, order_id: int, head: int, run, read: bool) -> Dict[str, Any]:
+        """The result's fields of the run's block (field 20) of a result whose
+        reading stands (`read`): "run_block" its number (None where the
+        field is outside its form), "run_started_at" that block's time (None
+        for none, or a block above `head`), "start_recorded_at" the start's
+        time (sessionOf startedAt) at `head`. Told: STARTED_NO_PROGRAM for 0,
+        and STARTED_LATE where the run's block is past the order's run
+        allowance from the start (_run_allowance); no result is refused for
+        it."""
+        fields = {"run_block": run if isinstance(run, int) else None, "run_started_at": None,
+                  "start_recorded_at": None}
+        if not read or not isinstance(run, int):
+            return fields
+        pox = self.contract.pox_contract
+        session = self._polled(lambda: reads.call_at(head, pox.functions.sessionOf(order_id)))
+        started_at, start_block = int(session[1]), int(session[2])
+        fields["start_recorded_at"] = started_at
+        if run == 0:
+            self.logger.warning(f"Order {order_id}: {STARTED_NO_PROGRAM}")
+            return fields
+        if run > head:
+            return fields
+        fields["run_started_at"] = run_at = self._polled(lambda: reads.block(run)).timestamp
+        seconds, blocks = self._run_allowance(reads, head, order_id)
+        if started_at and run_at - started_at > seconds and (blocks == 0 or run - start_block > blocks):
+            self.logger.warning(f"Order {order_id}: " + STARTED_LATE.format(s=run_at - started_at))
+        return fields
+
+    def _run_allowance(self, reads: ChainReads, head: int, order_id: int) -> Tuple[int, int]:
+        """(seconds, blocks) a program may start after its order's start was
+        recorded: allowanceSeconds and allowanceBlocks of the PoxMatching's
+        parameter set in force at the order's approval (the newest whose
+        effectAt is at or before orderApprovedAt), else the network's
+        RUN_ALLOWANCE."""
+        approved = int(self._polled(lambda: reads.call_at(
+            head, self.contract.pox_contract.functions.orderApprovedAt(order_id))))
+        sets = self._polled(lambda: self._terms_reads().parameter_sets(head))
+        in_force = [s for s in sets if int(s[request_terms.SET_EFFECT_AT]) <= approved]
+        if not in_force:
+            return tuple(self.network_config.RUN_ALLOWANCE)
+        newest = max(in_force, key=lambda s: int(s[request_terms.SET_EFFECT_AT]))
+        return int(newest[request_terms.SET_ALLOWANCE_SECONDS]), int(newest[request_terms.SET_ALLOWANCE_BLOCKS])
 
     def _order_end(self, reads: ChainReads, order_id: int) -> Optional[SimpleNamespace]:
         """The wait for the end of order `order_id`: getOrderStatus,
@@ -1287,7 +1363,7 @@ class EthernityCloudRunner:
             if result_block and result_block <= head.number:
                 return SimpleNamespace(head=head.number, result_at=result_at, result_block=result_block,
                                        outcome=None)
-            if read_status == ORDER_CANCELED and not result_block:
+            if read_status == request_terms.ORDER_CANCELED and not result_block:
                 outcome = int(self._polled(lambda: reads.call_at(head.number,
                                                                  pox.functions.settlementOutcome(order_id))))
                 return SimpleNamespace(head=head.number, result_at=0, result_block=0, outcome=outcome)
@@ -1355,6 +1431,7 @@ class EthernityCloudRunner:
         before anything names it, and its DO request is added
         (_add_request); metadata4 names the pinned node, empty for none."""
         self._task_blobs = object()
+        self._large_files = False
         try:
             input_data = None if getattr(self, "_session_request", False) else self.input_data
             image_metadata = self.image_metadata(code.encode("utf-8"),
@@ -1686,27 +1763,41 @@ class EthernityCloudRunner:
         return False
     def process_task(self) -> Optional[Dict[str, Any]]:
         """The result of the order in hand (get_result_from_order). Where its
-        order ended CANCELED without a result its request can serve no more
-        (settlementOutcome 2 or 3), its stored result fails a test of its
-        reading, or its code is one of OPERATOR_FAULT_CODES, the reason is
-        kept in self._fault and None is answered: the task is sent again as
-        a new request (_process_events)."""
+        end's row says the task is sent again (result_report), the request
+        can serve the order no more (_served_no_more) and the order's session
+        holds no row, what is told of it is kept in self._fault and None is
+        answered: the task is sent again as a new request (_process_events).
+        Where the session holds a row SAVES_STAND is told, and where the
+        end is a fault of the delivery of files above the validators' bound
+        LARGE_FILES_KEPT: the result stands."""
         self._fault = None
         result = self.get_result_from_order(self.order_id)
-        if result is None:
-            return None
-        if result.get("ended") is not None:
-            if result["outcome"] in (2, 3):
-                self._fault = f"order {self.order_id} ended without a result: {result['ended']}"
-                return None
-        elif result["result_reading"] is not None:
-            self._fault = f"order {self.order_id}: its stored result fails its test {result['result_reading']}"
-            return None
-        elif result["result_task_code_int"] in OPERATOR_FAULT_CODES:
-            self._fault = (f"order {self.order_id} failed on the operator side: {result['result_task_code']} "
-                           f"({result['result_task_code_int']})")
+        if result is None or not (result["report"] or {}).get("sent_again"):
+            return result
+        served_no_more, holds_rows = self._served_no_more(self.order_id)
+        if holds_rows:
+            self.logger.warning(SAVES_STAND)
+        elif result["report"]["row"] == "delivery" and self._large_files:
+            self.logger.warning(LARGE_FILES_KEPT)
+        elif served_no_more:
+            self._fault = result["result_told"]
             return None
         return result
+
+    def _served_no_more(self, order_id: int) -> Tuple[bool, bool]:
+        """(whether order `order_id`'s request serves it no more: the order
+        CLOSED, or CANCELED with a settlementOutcome other than 4; whether
+        its session holds an output row, sessionOf's lastOutputAt not 0),
+        read at one block."""
+        pox, reads = self.contract.pox_contract, self._chain()
+        head = self._polled(reads.head)
+        status, outcome, session = self._polled(lambda: (
+            int(reads.call_at(head.number, pox.functions.getOrderStatus(order_id))),
+            int(reads.call_at(head.number, pox.functions.settlementOutcome(order_id))),
+            reads.call_at(head.number, pox.functions.sessionOf(order_id))))
+        ended = status == request_terms.ORDER_CLOSED or (
+            status == request_terms.ORDER_CANCELED and outcome != OUTCOME_REJECTED)
+        return ended, int(session[8]) != 0
     @property
     def do_request_id(self) -> int:
         """The DO request of the current run: the _rowNumber of its
@@ -1891,6 +1982,7 @@ class EthernityCloudRunner:
                 raise request_terms.TermsRefused(request_terms.LARGE_FILE,
                                                  f"a sealed file of {len(ciphertext)} bytes, above {terms.file_max_bytes}")
             self.logger.warning(request_terms.LARGE_FILE)
+            self._large_files = True
         try:
             cid = storage.upload_to_ipfs(ciphertext, held_key=key, operation=operation, held_challenge=held_challenge)
         except StorageLimitError as e:
@@ -1976,10 +2068,10 @@ class EthernityCloudRunner:
         LITEFORGE_UNSAFE, ETHEREUM SEPOLIA_UNSAFE, POLYGON AMOY_UNSAFE) against
         an -unsafe trustedzone, and only there.
         max_retries: how many times to resubmit the task as a NEW DO request
-        when it fails on the operator side (order timeout, unusable operator
-        output, or an operator-fault task code, OPERATOR_FAULT_CODES). Failures
-        caused by the submitted code itself are final results and are never
-        retried.
+        where its order's end says so (result_report: the row's sent_again,
+        an order its request serves no more, its session holding no row;
+        process_task). Failures caused by the submitted code itself are
+        final results and are never retried.
         retry_delay: seconds to wait between resubmissions.
         input_data: the task's input dataset, a string the payload reads as
         ___etny_data_set___ (ecld.input). It travels sealed to the
@@ -2104,6 +2196,7 @@ class EthernityCloudRunner:
         is over the thread works for no run."""
         self._calling.run = run
         attempt = 0
+        fault = None
         try:
             while True:
                 try:
@@ -2113,6 +2206,7 @@ class EthernityCloudRunner:
                     if self._ended_run():
                         return
                     attempt += 1
+                    fault = str(e)
                     if attempt > getattr(self, "max_retries", 2):
                         self.progress = ECEvent.FINISHED
                         self.status = ECStatus.ERROR
@@ -2136,6 +2230,8 @@ class EthernityCloudRunner:
                     self.progress = ECEvent.FINISHED
                     self.status = ECStatus.ERROR
                     self.last_error = str(e) + note
+                    if fault is not None and isinstance(e, request_terms.TermsRefused):
+                        self.last_error = f"{fault} {RESENT_UNCOVERED} ({e})"
                     self.logger.error(f"Error: {self.last_error}")
                     return
         finally:
