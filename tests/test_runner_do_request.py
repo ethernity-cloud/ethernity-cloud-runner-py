@@ -55,7 +55,6 @@ def test_a_receipt_without_the_request_event_gives_the_request_its_effect_finds(
     w.clock.waits.append(strip_the_add_logs)
     assert flow._run(w)["status"] == "SUCCESS"
     assert w.runner.do_request_id == 2
-    assert w.runner.request_start_block == w.pox.requests[2]["created_block"]
 
 
 def test_attach_task_reads_the_orders_request():

@@ -141,7 +141,7 @@ class protocolContract:
         # that has not is refused.
         self._send_lock = threading.Lock()
         # The PoX through the fragments of the release (poxAbi.POX_ABI) and the
-        # calls session.py and the result's reading make (olderCallsAbi).
+        # calls session.py makes (olderCallsAbi).
         self.protocol_contract = self.provider.eth.contract(address=self.protocol_address,
                                                             abi=POX_ABI + OLDER_CALLS_ABI)
         self.token_contract = self.provider.eth.contract(address=self.token_address, abi=TOKEN_ABI)
@@ -403,11 +403,6 @@ class protocolContract:
             request_id, key, value
         )
         return self._build_sign_send(contract_fn, 300000)
-    def get_result_from_order(self, order_id: int) -> Any:
-        self.protocol_contract.caller()._getOrder(order_id)
-        return self.protocol_contract.caller()._getResultFromOrder(order_id)
-    def get_status_from_order(self, order_id: int) -> Any:
-        return self.protocol_contract.caller()._getOrder(order_id)[4]
 
     def sign_message(self, message: str) -> Any:
         if isinstance(message, bytes):

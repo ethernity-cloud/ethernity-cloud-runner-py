@@ -11,34 +11,34 @@ import requests
 from eth_account import Account
 from web3 import Web3
 from web3.contract.contract import Contract
+from eth_abi import decode as abi_decode
+from eth_utils import keccak
 from web3.exceptions import ContractLogicError, TransactionNotFound, Web3RPCError
 from web3.logs import DISCARD
 from .errors import (FeeCeilingError, install_web3_friendly_prefix_filter, raw_rpc_error_message, provider_message,
                      RunEndedError)
-from .contract.abi.olderCallsAbi import OLDER_CALLS_ABI
 from .contract.operation.imageRegistryContract import ImageRegistryContract
 from .contract.operation.protocolContract import deployment, protocolContract
 from .contract.operation.esrContract import ESRContract
 from .contract.abi.keySetAbi import POX_APPROVALS_ABI
-from .chain_reads import ChainReads, Clock, challenge_of, request_of, request_strings as request_strings_of
-from . import request_terms
+from .chain_reads import (ChainReads, Clock, Highest, NotHeld, challenge_of, request_of,
+                          request_strings as request_strings_of)
+from . import request_terms, stored_result
 from .sends import Send, SendRefused, SendReverted, Sender
 from .key_sets import ChainKeySetReads, KeySet, runner_key_set
 from .rpc import read_again, rpc_answers
 from .state_cache import StateCache, parse_result_envelope
-from binascii import hexlify
 from . import suite2_envelope
 from .challenge_blob import challenge_line, make_blob
 from .crypto import sha256
 from .request_strings import image_string, input_string, payload_string, raw_cid_digest, reserved_prefix, suite_of
 from .result_keys import FileKeyStore, KeyStoreError, RequestKeys, ResultKeyStore, new_request_keys
-from .result_seal import ResultRefused, open_result, result_text
+from .result_seal import RESULT_TXT_MAX_BYTES, ResultRefused, open_result
 from .suite2_envelope import KIND_CHALLENGE, KIND_INPUT, KIND_PAYLOAD, SealOf
 from .suite2_kem import KEM
 from .enums import (
     ZERO_CHECKSUM,
     ECNetwork,
-    ECError,
     ECEvent,
     ECStatus,
     ECLog,
@@ -50,12 +50,8 @@ from .enums import (
 )
 import hashlib
 
-from .ipfs import IPFSClient, PUBLIC_INTAKE, StorageLimitError, cidv1_raw
-from .utils import (
-    normalize_node_address,
-    parse_transaction_bytes_ut,
-    generate_wallet,
-)
+from .ipfs import ETHERNITY_GATEWAY, IPFSClient, PUBLIC_INTAKE, StorageLimitError, cidv1_raw
+from .utils import normalize_node_address
 import logging
 LAST_BLOCKS = 20
 TRUSTEDZONE_VERSION = "v3"
@@ -63,19 +59,30 @@ TRUSTEDZONE_VERSION = "v3"
 RELEASE_VERSION = "2.0"
 # The bit of suitesAdmitted() that admits suite 2: bit s - 1 for suite s.
 SUITE2_BIT = 2
-# The task codes of a result the trustedzone seals to no key: code 32
-# (CONFIG_ERROR) ends, among others, an order whose challenge holds no result
-# key, and its result.txt is not stored (spec result-seal.json
-# reader.noResultKey). Such a result is given with its code and no value, and
-# its result.txt is not read: the specification names no result.txt of such
-# an order, and a code-32 end of another cause gives the same answer.
-UNSEALED_RESULT_CODES = frozenset({32})
-
-
-def result_unsealed(task_code: int) -> bool:
-    """Whether the result of task code `task_code` is given without a
-    result.txt read (UNSEALED_RESULT_CODES)."""
-    return task_code in UNSEALED_RESULT_CODES
+# How long, in chain time from the result's time (orderResultAt), its
+# result.txt is asked for; after it the result is given with its code alone.
+RESULT_READ_SECONDS = 7200
+# The topic of the PoX's OrderResult(uint256 indexed orderId, string result).
+ORDER_RESULT_TOPIC = keccak(text="OrderResult(uint256,string)")
+# The text the trustedzone signs under code 32 where the challenge holds no
+# result key of the form (spec challenge-blob.json trustedzone.texts
+# noResultKey), and what the runner tells of such a result; what it tells
+# of another result that names no object.
+NO_RESULT_KEY_TEXT = ("CONFIG_ERROR: the challenge of a suite-2 order holds no result key of the form; the task is "
+                      "not run.")
+NO_RESULT_KEY = "The challenge of this request holds no result key: a defect of the request."
+NO_RESULT_TEXT = "the node stored no result text"
+NOT_SERVED = ("its result.txt was not served within {s} s of chain time after the result: the result is given with "
+              "its code, and attach_task({order}) reads it later")
+STARTED = "The node's enclave has started."
+# What ended an order CANCELED with no result, by its settlementOutcome.
+ENDED_UNRESULTED = {2: "the validators refunded the order while it ran", 3: "it expired",
+                    4: "it was rejected"}
+# The status of an order: CANCELED.
+ORDER_CANCELED = 3
+# The readings of a stored result under which its signer and its tag stand,
+# and its result.txt is read.
+TEXT_READ = (None, "fields", stored_result.NO_CODE)
 # How long, in chain time from the request's createdAt or from a rejection,
 # check_order_for_task waits for a node to place an order on the DO request
 # before it cancels it; set_order_wait changes it.
@@ -124,8 +131,8 @@ class NoNodeError(RequestError):
     """No node placed an order on the request in its wait: it is cancelled,
     and its escrow is in the wallet's balance inside the PoX."""
 # How often the chain is read while the order a node places on the request
-# (orderOfDORequest at one block), its approval, the order's close, a
-# session row's receipt and the result blob are waited for: each is then seen
+# (orderOfDORequest at one block), its approval, the order's end, a session
+# row's receipt and the result's object are waited for: each is then seen
 # within seconds of its block, and a wait costs the block time and nothing
 # more.
 CHAIN_POLL_SECONDS = 5
@@ -133,10 +140,6 @@ CHAIN_POLL_SECONDS = 5
 # RPC hosted by Zeeve (rpc.testnet.liteforge.zeeve.net) refuses a wider one:
 # "eth_getLogs range exceeds 3000 blocks; split the range".
 GET_LOGS_MAX_BLOCKS = 3000
-# Blocks kept free below the limit by the scan's last range, whose toBlock is
-# "latest": the head advances between the eth_blockNumber read that sized the
-# ranges and the eth_getLogs call (LiteForge mines about one block a second).
-GET_LOGS_TAIL_SLACK = 100
 # How many times a read a DO request depends on (the wallet's token balance,
 # the PoX's order count, the wallet's allowance for the protocol) is tried,
 # and the seconds between the tries, before the read's failure fails the
@@ -179,69 +182,13 @@ NOT_CONNECTED = ("{call} needs a connected runner: this one holds no protocol co
                  "it was closed with close()). Give it a key with set_private_key() and call connect() first.")
 
 
-def log_scan_ranges(from_block: int, head: int) -> list:
-    """The (fromBlock, toBlock) pairs an eth_getLogs scan from `from_block`
-    to the chain head `head` is split into: ranges of at most
-    GET_LOGS_MAX_BLOCKS blocks, none past `head`, while more than
-    GET_LOGS_MAX_BLOCKS - GET_LOGS_TAIL_SLACK blocks remain, then the rest,
-    whose toBlock is "latest" so that the replica serving the call bounds it
-    at its own head. A head below `from_block` (read from a replica behind the
-    one the request was anchored on) gives the one open range."""
-    ranges = []
-    start = from_block
-    while head - start + 1 > GET_LOGS_MAX_BLOCKS - GET_LOGS_TAIL_SLACK:
-        end = min(start + GET_LOGS_MAX_BLOCKS - 1, head)
-        ranges.append((start, end))
-        start = end + 1
-    ranges.append((start, "latest"))
-    return ranges
-
-
 class OperatorFaultError(Exception):
-    """A failure attributed to the node operator, not the submitted task.
-
-    Raised when the order times out with no on-chain result, when the
-    operator's result is unparseable/unverifiable, or when the task code is an
-    operator fault (OPERATOR_FAULT_CODES). Because the DO request cannot be reused
-    once an order was placed against it (the contract flips it to BOOKED with
-    no reset path), the runner retries by submitting a NEW DO request; the
-    escrow of the failed order is refunded by the validator."""
-
-
-# A node whose DP request advertises DP_STARTED_ROW_CAPABILITY in its metadata4
-# adds an ORDER_STARTED_KEY row, 'v1:<order>:<block>', to that DP request when
-# it begins running an order. An order of such a node with no row
-# ORDER_START_WINDOW_BLOCKS blocks after it entered processing is treated as
-# abandoned by its node (an operator fault) and resubmitted.
-ORDER_STARTED_KEY = "etny-st"
-ORDER_START_WINDOW_BLOCKS = 10
-DP_STARTED_ROW_CAPABILITY = "startrow=v1"
-
-
-def started_row_advertised(metadata4) -> bool:
-    """Whether a DP request's metadata4 says its node adds started rows."""
-    return DP_STARTED_ROW_CAPABILITY in str(metadata4 or "").split(";")
-
-
-def started_row_order(value) -> Optional[int]:
-    """The order id a started row names, or None for a value of another shape."""
-    parts = str(value or "").strip().split(":")
-    if len(parts) != 3 or parts[0] != "v1":
-        return None
-    try:
-        int(parts[2])
-        return int(parts[1])
-    except ValueError:
-        return None
-
-
-def order_start_verdict(rows, order_id: int, block: int, window_end: int) -> str:
-    """The verdict on an order's start from its DP request's (key, value)
-    rows: 'started' when a started row names it, 'late' when `block` is past
-    `window_end` without one, else 'waiting'."""
-    if any(key == ORDER_STARTED_KEY and started_row_order(value) == order_id for key, value in rows):
-        return "started"
-    return "late" if block > window_end else "waiting"
+    """A failure attributed to the node operator, not the submitted task:
+    an order that ended without a result its request can serve again, a
+    stored result that fails a test of its reading, or a task code of
+    OPERATOR_FAULT_CODES. The request cannot be served again once an order
+    was placed on it, so the runner sends the task again as a new request;
+    the escrow of the failed order is refunded by the validators."""
 
 
 class _Run:
@@ -308,9 +255,8 @@ class EthernityCloudRunner:
         self.private_key: str = ""
         self.signer: Optional[Account] = None
         self.node_address: str = ""
-        # The request in hand's client challenge, as bytes; its keys, the CID
-        # of its challenge and the challenge's stored line (image_metadata).
-        self.challenge_hash: bytes = b""
+        # The request in hand's keys, the CID of its challenge and the
+        # challenge's stored line (image_metadata).
         self.request_keys: Optional[RequestKeys] = None
         self.challenge_ipfs_hash: str = ""
         self.challenge_line: str = ""
@@ -326,7 +272,6 @@ class EthernityCloudRunner:
         self.script_hash: str = ""
         self.file_set_hash: str = ""
         self.input_data: Optional[str] = None
-        self.get_result_from_order_repeats: int = 1
         # Runner-managed ESR state cache. ON BY DEFAULT: esr_read serves
         # unchanged state after a free on-chain check, so repeat reads cost no
         # orders. The default backend is in-memory (no disk writes); call
@@ -360,7 +305,6 @@ class EthernityCloudRunner:
         self.block_time: int = 1 if self.local_mode else self.network_config.BLOCK_TIME
         self.ipfs_client: Optional[IPFSClient] = None
         self.contract: Optional[protocolContract] = None
-        self.protocol_abi: Optional[List] = None
         self.token_contract: Optional[Contract] = None
         self.protocol_contract: Optional[Contract] = None
         self.image_registry_contract: Optional[ImageRegistryContract] = None
@@ -626,14 +570,12 @@ class EthernityCloudRunner:
         return run.contract
     def _drop_order(self) -> None:
         """Forgets the order in hand: its ids and hashes (reset), its
-        request's challenge, block and the count of requests read before its
+        request's keys and challenge, the count of requests read before its
         add, and its node."""
         self.reset()
-        self.challenge_hash = b""
         self.request_keys = None
         self.challenge_ipfs_hash = ""
         self.challenge_line = ""
-        self.request_start_block = None
         self.request_from_id = None
         self.node_address = ""
     def _protocol_contract(self, network_name: str, network_type: str, signer: Account,
@@ -656,7 +598,6 @@ class EthernityCloudRunner:
         """Makes `contract` the one every read and transaction of the runner
         goes through, with its protocol and token contracts."""
         self.contract = contract
-        self.protocol_abi = OLDER_CALLS_ABI
         self.token_contract = contract.token_contract
         self.protocol_contract = contract.protocol_contract
     def connect(self) -> None:
@@ -855,12 +796,6 @@ class EthernityCloudRunner:
         except Web3RPCError as e:
             self.logger.error(f"Web3 connection check failed: {raw_rpc_error_message(e)}")
             return False
-    def hex_to_bytes(self, hex_str: str) -> bytes:
-        """Convert hex string to bytes."""
-        return bytes.fromhex(hex_str[2:] if hex_str.startswith("0x") else hex_str)
-    def bytes_to_hex(self, bytes_str: bytes) -> str:
-        """Convert bytes to hex string."""
-        return "0x" + hexlify(bytes_str).decode("utf-8")
     def set_key_store(self, store: ResultKeyStore) -> None:
         """Keeps the keys of the runner's requests in `store`, a
         result_keys.ResultKeyStore, in place of the FileKeyStore a runner
@@ -915,7 +850,6 @@ class EthernityCloudRunner:
         if stored != cid:
             raise ValueError(f"The storage named the challenge {stored}, not {cid}.")
         self.request_keys, self.challenge_ipfs_hash, self.challenge_line = keys, cid, line
-        self.challenge_hash = keys.client_challenge.encode("utf-8")
         self.logger.info(f"Uploaded challenge to IPFS: {cid}")
         return image_string(self.enclave_image_ipfs_hash, self.trustedZoneImage or self.securelock_enclave,
                             self.enclave_docker_compose_ipfs_hash, cid)
@@ -1148,11 +1082,8 @@ class EthernityCloudRunner:
                 logs = pox.events._addDORequestEV().process_receipt(landed.receipt, errors=DISCARD)
             if logs:
                 self.do_request = int(logs[0]["args"]["_rowNumber"])
-                self.request_start_block = int(landed.receipt["blockNumber"])
             else:
                 self.do_request = self._request_found(effect_reads, landed, before)
-                self.request_start_block = int(self._polled(lambda: effect_reads.call_at(
-                    effect_reads.head().number, pox.functions.getDORequestStamp(self.do_request)))[7])
             if run is not None:
                 run.request_hash, run.request_id = landed.transaction_hash, self.do_request
                 run.held.add((self._requests_key(), self.do_request))
@@ -1177,66 +1108,17 @@ class EthernityCloudRunner:
                                    "and no request of this wallet names its challenge there.")
         return int(found)
 
-    def parse_order_result(self, result: str) -> Dict[str, Any]:
-        """Parse order result string."""
-        try:
-            arr = result.split(":")
-            t_bytes = arr[1] if arr[1].startswith("0x") else f"0x{arr[1]}"
-            return {
-                "version": arr[0],
-                "transaction_bytes": t_bytes,
-                "result_ipfs_hash": arr[2],
-            }
-        except IndexError as e:
-            raise ValueError(ECError.PARSE_ERROR.value) from e
-    def parse_transaction_bytes(self, bytes_str: bytes) -> Dict[str, str]:
-        """Parse transaction bytes."""
-        try:
-            result = parse_transaction_bytes_ut(self.protocol_abi, bytes_str)
-            if result is None or result["function_name"] != "_addResultToOrder":
-                raise ValueError("the result transaction is not an _addResultToOrder call")
-            arr = result["result"].split(":")
-            task_code_int = int(arr[1])
-            return {
-                "version": arr[0],
-                "from": result["from"],
-                "to": result["to"],
-                "chain_id": result["chain_id"],
-                "order_id": result["params"]["_orderItem"],
-                "task_code": arr[1],
-                "task_code_int": task_code_int,
-                "task_code_string": task_status_name(task_code_int),
-                "checksum": arr[2],
-                "enclave_challenge": arr[3],
-            }
-        except (IndexError, ValueError) as e:
-            raise ValueError(ECError.PARSE_ERROR.value) from e
-    def _result_binding_error(self, transaction_result: Dict[str, Any], order_id: int) -> Optional[str]:
-        """Why the enclave-signed result transaction is not this order's result
-        on this network's PoX, or None when it is.
-
-        The validators reject such a result the same way (ethernity-cas
-        result_tx.rs, bound_to): a genuine enclave signature over another
-        order, contract or chain proves nothing about this order. A chain id
-        of 0 is a pre-EIP-155 signature."""
-        if int(transaction_result["order_id"]) != int(order_id):
-            return f"the result transaction is for order {transaction_result['order_id']}"
-        protocol = self.contract.get_protocol_address()
-        to = transaction_result["to"] or ""
-        if to.lower() != protocol.lower():
-            return f"the result transaction is addressed to {to or 'no contract'}, not {protocol}"
-        if transaction_result["chain_id"] not in (0, self.network_config.CHAIN_ID):
-            return f"the result transaction is signed for chain {transaction_result['chain_id']}"
-        return None
-    def _apply_envelope(self, result: Dict[str, Any]) -> Dict[str, Any]:
-        """Decode the structured result envelope (legacy strings pass through).
+    def _apply_envelope(self, result: Dict[str, Any], binding: Optional[Tuple[int, str]] = None) -> Dict[str, Any]:
+        """Decode the structured result envelope (every other text passes
+        through; state_cache.parse_result_envelope), bound to the order and
+        the run's enclave challenge `binding` where it is given.
 
         Keeps `value` as the legacy STRING view so string-treating dApps work
         against both old and new enclaves, and adds the typed accessors:
         result_type / result_data / result_esr / result_raw. When the state
         cache is enabled, every envelope's esr entries refresh it, under the
         runner's network (_state_network)."""
-        parsed = parse_result_envelope(result.get("value"))
+        parsed = parse_result_envelope(result.get("value"), *(binding or (None, None)))
         result["value"] = parsed["legacy"]
         result["result_type"] = parsed["type"]
         result["result_data"] = parsed["data"]
@@ -1275,221 +1157,196 @@ class EthernityCloudRunner:
             "challenge_cid": self.challenge_ipfs_hash,
         }
 
-    def _dp_request_rows(self, dp_request: int) -> List[tuple]:
-        """The (key, value) metadata rows of a DP request."""
-        caller = self.protocol_contract.caller()
-        count = int(caller._getMetadataCountForDPRequest(dp_request))
-        return [tuple(caller._getMetadataValueForDPRequest(dp_request, i)) for i in range(count)]
+    def _found_keys(self, challenge_cid: Optional[str]) -> Optional[RequestKeys]:
+        """The keys the key store gives under `challenge_cid`, None where it
+        gives none or cannot read them (logged)."""
+        if not challenge_cid:
+            return None
+        try:
+            return self.key_store.find(challenge_cid)
+        except (KeyStoreError, ValueError) as error:
+            self.logger.error(f"The keys of the request of {challenge_cid} are not read: {error}")
+            return None
 
-    def get_result_from_order(self, order_id: int, order: Optional[Any] = None,
-                              challenge: Optional[bytes] = None, signer: Optional[str] = None,
+    def get_result_from_order(self, order_id: int, keys: Optional[RequestKeys] = None,
                               request: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
-        """Get and verify result from order.
+        """The result of order `order_id` once the order has ended. `keys`
+        are the keys of the order's request: where none are given, those of
+        the request the runner sent last (request_keys) where `request` is
+        None too, else those the key store gives under
+        request["challenge_cid"]. `request` holds the result fields of the
+        order's request ("input_transaction_hash", "image_hash",
+        "script_hash", "file_set_hash"; None for each not given); the
+        runner's last request's where None is given. Without keys nothing is
+        read and None is answered: a result whose signer is not checked is
+        not taken.
 
-        `order` is the order's struct (_getOrder). When it is not given, the
-        task the runner has in hand is read: self.order, the challenge of its
-        request (self.challenge_hash), the duration of self.resources, and
-        the runner's request transaction, image, payload and input in the
-        result. A session handle gives its own order
-        (EthernityCloudSession.close) with what it knows of it: `challenge`,
-        the challenge of its request, which run_session() knows; `signer`,
-        the task wallet the trustedzone attested in the session's etny-sw
-        row, the wallet both trustedzones sign the result with; and
-        `request`, a dict of the order's "duration_hours" (1 when not given),
-        the result's "input_transaction_hash", "image_hash", "script_hash"
-        and "file_set_hash" (None when not given), and "challenge_cid", the
-        CID of its request's challenge, by which the key store gives the
-        request's keys (key_store.find).
-
-        The result's signer is checked against the wallet the challenge
-        derives when there is a challenge, else against `signer`, else
-        against the wallet the client challenge of the request's keys derives
-        when the key store holds them. With none, nothing is read and None is
-        returned: a result whose signer
-        is not checked is not taken, and its envelope sets neither the ESR
-        wallet of the enclave nor the state cache (_apply_envelope). The
-        result.txt of a result whose signer passes is opened under the
-        result key of the request's keys (_open_result); a code whose result
-        is sealed to no key is given without it (result_unsealed).
-
-        On failure this returns None and, when the failure is attributable to
-        the node operator (timeout, unusable output, operator-fault task code),
-        records the reason in self._fault so the caller can retry with a new
-        DO request."""
-        if order is None:
-            order, challenge, keys = self.order, self.challenge_hash, self.request_keys
-            request = dict(self._request_fields(),
-                           duration_hours=(getattr(self, "resources", None) or {}).get("duration", 1))
-        else:
-            request = request or {}
-            challenge_cid = request.get("challenge_cid")
-            keys = self.key_store.find(challenge_cid) if challenge_cid else None
-            if keys is not None and not challenge and not signer:
-                challenge = keys.client_challenge.encode("utf-8")
+        The order's end is waited for at one block (_order_end). An order
+        CANCELED with no result answers the result fields with no code and
+        "ended", what ended it, and "outcome", its settlementOutcome. An
+        order with a result: the stored result is the bytes of the one
+        OrderResult log of the block orderResultAt names, held to
+        orderResultDigest (_stored_of), read in the members' order with the
+        keys' client challenge (stored_result.read_result: "result_reading"
+        the first test that fails, None where every one stands); where the
+        signer and the tag stand its result.txt is read and opened
+        (_result_text: "value" its text, "result_note" why there is none),
+        and a text of code 0 is read as an envelope bound to the order and
+        the run's enclave challenge (_apply_envelope). "success" where every
+        test stands and the code is 0."""
+        if keys is None:
+            if request is None:
+                keys, request = self.request_keys, self._request_fields()
+            else:
+                keys = self._found_keys(request.get("challenge_cid"))
         request = request or {}
-        max_retries = 10
-        self._fault = None
-        if not challenge and not signer:
-            self.logger.error(
-                f"The signer of the result of order {order_id} cannot be checked: neither the challenge of its "
-                "request nor the task wallet its trustedzone attested is known. The result is not read.")
+        if keys is None:
+            self.logger.error(f"The signer of the result of order {order_id} cannot be checked: no keys of its "
+                              "request are held. The result is not read.")
             return None
-        self.logger.info(f"Operator {order[1]} is processing task {order_id}")
-        # An honest node holds an order at most its duration plus the node
-        # agent's own result wait (~62 min); past that the operator is hung or
-        # offline and the order will never leave PROCESSING on its own.
-        deadline = time.time() + request.get("duration_hours", 1) * 3600 + 900
-        # The RPC is load-balanced over replicas that lag one another, so a read
-        # of an order placed moments ago can revert on one that has not seen it.
-        status = self.retry_operation(lambda: self.contract.get_status_from_order(order_id), max_retries)
-        # The node's start, checked when its DP request advertises the started
-        # row: the row must name this order within ORDER_START_WINDOW_BLOCKS.
-        caller = self.protocol_contract.caller()
-        dp_request = int(order[3])
-        window_end = None
-        try:
-            if started_row_advertised(caller._getDPRequestMetadata(dp_request)[4]):
-                window_end = self.protocol_contract.w3.eth.block_number + ORDER_START_WINDOW_BLOCKS
-        except Exception as e:
-            self.logger.debug(f"DP request {dp_request} not readable ({e}); the start of order {order_id} is not checked")
-        started = window_end is None
-        tick = 0
-        while self.is_running() and status != 2:
-            if time.time() > deadline:
-                self._fault = (
-                    f"order {order_id} was not completed within its duration "
-                    f"(operator hung or offline)"
-                )
-                self.logger.error(self._fault)
-                return None
-            if not started:
-                try:
-                    verdict = order_start_verdict(self._dp_request_rows(dp_request), order_id,
-                                                  self.protocol_contract.w3.eth.block_number, window_end)
-                except Exception as e:
-                    self.logger.debug(f"start check of order {order_id} skipped this tick ({e})")
-                    verdict = "waiting"
-                if verdict == "started":
-                    started = True
-                    self.logger.info(f"Order {order_id} started on its node")
-                elif verdict == "late":
-                    self._fault = (
-                        f"order {order_id} was not started by its node within "
-                        f"{ORDER_START_WINDOW_BLOCKS} blocks (operator gone)"
-                    )
-                    self.logger.error(self._fault)
-                    return None
-            time.sleep(CHAIN_POLL_SECONDS)
-            tick += 1
-            # EVENT-FIRST: _orderClosedEV(_orderNumber) fires the moment the
-            # operator records the result -- one log scan per tick instead of
-            # a struct read. The struct probe stays as a periodic fallback:
-            # it also covers terminal states that never emit the event.
-            closed = None
-            start_block = getattr(self, "request_start_block", None)
-            if start_block is not None:
-                try:
-                    w3 = self.protocol_contract.w3
-                    closed = any(
-                        w3.codec.decode(["uint256"], bytes(log["data"]))[0] == order_id
-                        for log in self._event_logs("_orderClosedEV(uint256)", start_block)
-                    )
-                except Exception as e:
-                    self.logger.debug(f"Event scan unavailable ({type(e).__name__}: {e}); falling back to status polling")
-            if closed:
-                self.logger.debug(f"_orderClosedEV: order {order_id} closed")
-                status = 2
-                continue
-            if closed is None or tick % 5 == 0:
-                status = self.retry_operation(lambda: self.contract.get_status_from_order(order_id), max_retries)
-        if not self.is_running():
-            self.logger.info(f"Task {order_id} was cancelled")
+        reads = self._chain()
+        end = self._order_end(reads, order_id)
+        if end is None:
             return None
-        self.logger.info(f"Task {order_id} was successfully processed.")
-        order_result = self.retry_operation(lambda: self.contract.get_result_from_order(order_id), max_retries)
-        try:
-            parsed_order_result = self.parse_order_result(order_result)
-            self.logger.info(f"Checking result hash: {parsed_order_result['result_ipfs_hash']}")
-            transaction_result = self.parse_transaction_bytes(self.hex_to_bytes(parsed_order_result["transaction_bytes"]))
-        except ValueError as e:
-            self.logger.error(f"Error parsing: {e}")
-            self.logger.error("Could not parse. The operator result is invalid, indicating a failure")
-            self.logger.error("Tokens will be refunded after validation. Please try again.")
-            self._fault = f"order {order_id}: operator result could not be parsed"
-            return None
-        binding_error = self._result_binding_error(transaction_result, order_id)
-        if binding_error:
-            self._fault = f"order {order_id}: {binding_error}"
-            self.logger.error(self._fault)
-            self.logger.error("Tokens will be refunded after validation.")
-            return None
-        task_code_int = transaction_result.get("task_code_int")
-        if task_code_int in OPERATOR_FAULT_CODES:
-            self._fault = (
-                f"order {order_id} failed on the operator side: "
-                f"{transaction_result['task_code_string']} ({task_code_int})"
-            )
-            self.logger.error(self._fault)
-            self.logger.error("Tokens will be refunded after validation.")
-            return None
-        self.logger.info("Verifying ZK proof")
-        if challenge:
-            wallet = generate_wallet(challenge.decode("utf-8"), transaction_result["enclave_challenge"])
-        else:
-            wallet = signer
-        if not wallet or wallet.lower() != str(transaction_result["from"]).lower():
-            self.logger.error("Integrity check failed, signer wallet address is wrong")
-            self.logger.error("Tokens will be refunded after validation. Please try again.")
-            self._fault = f"order {order_id}: result signer verification failed"
-            return None
-        self.logger.info("Verification successful!")
-        self.logger.info(f"The result is signed by: {transaction_result['from']}")
-        if result_unsealed(task_code_int):
-            ipfs_result, value = None, None
-        else:
-            ipfs_result = self._read_result(parsed_order_result["result_ipfs_hash"], deadline)
-            if ipfs_result is None:
-                self.logger.error("Failed to download the IPFS result before the order's deadline.")
-                self._fault = f"order {order_id}: result could not be downloaded from IPFS"
-                return None
-            value = self._open_result(order_id, ipfs_result, transaction_result["checksum"], keys)
-            if value is None:
-                return None
-        return self._apply_envelope({
+        fields = {
             "contract_address": self.contract.get_protocol_address(),
             "input_transaction_hash": request.get("input_transaction_hash"),
             "output_transaction_hash": "",
             "order_id": order_id,
-            "success": task_code_int == 0,
+            "success": False,
             "image_hash": request.get("image_hash"),
             "script_hash": request.get("script_hash"),
             "file_set_hash": request.get("file_set_hash"),
             "public_timestamp": 0,
-            "result_hash": parsed_order_result["result_ipfs_hash"],
-            "result_task_code": transaction_result["task_code_string"],
-            "result_task_code_int": transaction_result["task_code_int"],
-            "result_value": ipfs_result,
+            "result_hash": "",
+            "result_task_code": None,
+            "result_task_code_int": None,
+            "result_value": None,
             "result_timestamp": 0,
-            "value": value,
+            "value": None,
+        }
+        if end.result_block == 0:
+            ended = ENDED_UNRESULTED.get(end.outcome, f"its settlement outcome is {end.outcome}")
+            self.logger.warning(f"Order {order_id} was canceled without a result: {ended}.")
+            return dict(fields, ended=ended, outcome=end.outcome)
+        stored, output_hash = self._polled(lambda: self._stored_of(reads, order_id, end.result_block, end.head))
+        reading = stored_result.read_result(stored, order_id, self.network_config.CHAIN_ID,
+                                            self.contract.get_protocol_address(), keys.client_challenge)
+        result_fields = reading.read.result.split(":") if reading.read.result is not None else []
+        code = reading.code
+        if reading.why is not None:
+            self.logger.error(f"The stored result of order {order_id} fails its test {reading.why} "
+                              f"(stored_result.READ_TESTS): it is not the enclave's result of this order.")
+        text, note = None, None
+        if reading.why in TEXT_READ:
+            text, note = self._result_text(reads, reading, keys, order_id, end.result_at, result_fields)
+        if note is not None:
+            self.logger.warning(f"Order {order_id}, task code {code}: {note}.")
+        fields.update({
+            "output_transaction_hash": output_hash,
+            "success": reading.why is None and code == 0,
+            "result_hash": reading.cid or "",
+            "result_task_code": None if code is None else task_status_name(code),
+            "result_task_code_int": code,
+            "result_value": text,
+            "result_timestamp": end.result_at,
+            "value": text,
+            "result_reading": reading.why,
+            "result_note": note,
         })
-    def _open_result(self, order_id: int, result_txt: str, field2: str, keys: Optional[RequestKeys]) -> Optional[str]:
-        """The text of the order's result.txt, opened under the result key of
-        its request's keys (result_seal.open_result) for this network's
-        chain and PoX and checked against field 2 of the result string; None,
-        logged, where the keys are not held or the result does not open. A
-        result that does not open is no operator fault: the order is not
-        submitted again."""
-        if keys is None:
-            self.logger.error(f"The result of order {order_id} cannot be opened: the key store holds no keys of "
-                              "its request")
-            return None
+        binding = (order_id, result_fields[3]) if reading.why is None and code == 0 else None
+        if binding is None:
+            return dict(fields, result_type="text", result_data=text, result=text, result_esr=None,
+                        result_raw=text)
+        return self._apply_envelope(fields, binding)
+
+    def _order_end(self, reads: ChainReads, order_id: int) -> Optional[SimpleNamespace]:
+        """The wait for the end of order `order_id`: getOrderStatus,
+        orderStartedAt and orderResultAt read at one block every
+        CHAIN_POLL_SECONDS, the head read first; STARTED is told once with
+        the start's time. Ends where orderResultAt names a block at or below
+        the head (head, result_at, result_block), or where the order is
+        CANCELED with no result (head, result_block 0 and its
+        settlementOutcome at that block); None where the run stopped. A
+        status below one already read is a replica behind and is passed
+        over."""
+        pox = self.contract.pox_contract
+        status, told = Highest(), False
+        while self.is_running():
+            head = self._polled(reads.head)
+            read_status, started, (result_at, result_block) = self._polled(lambda: (
+                int(reads.call_at(head.number, pox.functions.getOrderStatus(order_id))),
+                int(reads.call_at(head.number, pox.functions.orderStartedAt(order_id))),
+                tuple(int(v) for v in reads.call_at(head.number, pox.functions.orderResultAt(order_id)))))
+            if read_status < status.keep(read_status):
+                self._clock.sleep(CHAIN_POLL_SECONDS)
+                continue
+            if started and not told:
+                told = True
+                self.logger.info(f"{STARTED} Order {order_id}, at {started}.")
+            if result_block and result_block <= head.number:
+                return SimpleNamespace(head=head.number, result_at=result_at, result_block=result_block,
+                                       outcome=None)
+            if read_status == ORDER_CANCELED and not result_block:
+                outcome = int(self._polled(lambda: reads.call_at(head.number,
+                                                                 pox.functions.settlementOutcome(order_id))))
+                return SimpleNamespace(head=head.number, result_at=0, result_block=0, outcome=outcome)
+            self._clock.sleep(CHAIN_POLL_SECONDS)
+        return None
+
+    def _stored_of(self, reads: ChainReads, order_id: int, block: int, head: int) -> Tuple[bytes, str]:
+        """(the stored result, its transaction's hash): the bytes of the one
+        OrderResult log of order `order_id` in block `block`, as the log
+        holds them, with no string decoding, and their keccak256 equal to
+        orderResultDigest at `head`. chain_reads.NotHeld where the block
+        holds none of it, two or more, or bytes of another digest: no answer,
+        and the read is made again."""
+        pox = self.contract.pox_contract
+        topics = ["0x" + ORDER_RESULT_TOPIC.hex(), "0x" + int(order_id).to_bytes(32, "big").hex()]
+        logs = reads.at(block, lambda number: reads.w3.eth.get_logs(
+            {"address": pox.address, "fromBlock": number, "toBlock": number, "topics": topics}))
+        if len(logs) != 1:
+            raise NotHeld(f"{len(logs)} OrderResult logs of order {order_id} in block {block}")
+        stored = abi_decode(["bytes"], bytes(logs[0]["data"]))[0]
+        digest = bytes(reads.call_at(head, pox.functions.orderResultDigest(order_id)))
+        if keccak(stored) != digest:
+            raise NotHeld(f"the OrderResult log of order {order_id} in block {block} is not of its digest")
+        transaction_hash = logs[0]["transactionHash"]
+        return stored, transaction_hash if isinstance(transaction_hash, str) else "0x" + bytes(transaction_hash).hex()
+
+    def _result_text(self, reads: ChainReads, reading: Any, keys: RequestKeys, order_id: int, result_at: int,
+                     fields: List[str]) -> Tuple[Optional[str], Optional[str]]:
+        """(text, None) of the result.txt the stored result names, opened
+        under the result key of `keys` (result_seal.open_result), or (None,
+        what is told). Where it names none: NO_RESULT_KEY under code 32 with
+        field 2 the SHA-256 of NO_RESULT_KEY_TEXT, else NO_RESULT_TEXT.
+        Otherwise the storage is asked for it in rounds CHAIN_POLL_SECONDS
+        apart (IPFSClient.get_file_content: the caller's own API, the
+        network's gateway, the public one), each round's answer held to the
+        CID, until RESULT_READ_SECONDS of chain time after `result_at`
+        (NOT_SERVED); bytes that do not open are told with the reader's test
+        they fail."""
+        if reading.cid is None:
+            if reading.code == 32 and len(fields) > 2 and fields[2] == sha256(NO_RESULT_KEY_TEXT, True):
+                return None, NO_RESULT_KEY
+            return None, NO_RESULT_TEXT
+        gateway = getattr(self.network_config, "IPFS_GATEWAY", None) or ETHERNITY_GATEWAY
         private_key, _ = KEM.result_key_pair(keys.result_key_seed)
-        try:
-            return result_text(open_result(result_txt, order_id, private_key, self.network_config.CHAIN_ID,
-                                           self.contract.get_protocol_address(), field2))
-        except ResultRefused as refused:
-            self.logger.error(f"The result of order {order_id} does not open ({refused.why}).")
-            return None
+        while self.is_running():
+            head = self._polled(reads.head)
+            content = self.storage().get_file_content(reading.cid, gateway, RESULT_TXT_MAX_BYTES)
+            if content is not None:
+                try:
+                    return open_result(content, reading.cid, order_id, private_key, self.network_config.CHAIN_ID,
+                                       self.contract.get_protocol_address(),
+                                       fields[2] if len(fields) > 2 else ""), None
+                except ResultRefused as refused:
+                    return None, f"its result.txt does not open ({refused.why})"
+            if head.timestamp >= result_at + RESULT_READ_SECONDS:
+                return None, NOT_SERVED.format(s=RESULT_READ_SECONDS, order=order_id)
+            self._clock.sleep(CHAIN_POLL_SECONDS)
+        return None, NOT_SERVED.format(s=RESULT_READ_SECONDS, order=order_id)
+
     def create_task(self, code: str) -> bool:
         """Create a new task on the terms _check_terms read: its challenge,
         code and input are sealed under suite 2 to the trustedzone's key set
@@ -1828,27 +1685,28 @@ class EthernityCloudRunner:
                 return False
         return False
     def process_task(self) -> Optional[Dict[str, Any]]:
-        """Process the task and get result."""
+        """The result of the order in hand (get_result_from_order). Where its
+        order ended CANCELED without a result its request can serve no more
+        (settlementOutcome 2 or 3), its stored result fails a test of its
+        reading, or its code is one of OPERATOR_FAULT_CODES, the reason is
+        kept in self._fault and None is answered: the task is sent again as
+        a new request (_process_events)."""
+        self._fault = None
         result = self.get_result_from_order(self.order_id)
-        return result if result else None
-    def _event_logs(self, signature: str, from_block: int) -> list:
-        """Stateless eth_getLogs scan for a protocol event from `from_block`
-        to the head. Used instead of eth_newFilter subscriptions, which are
-        stateful and break behind load-balanced RPC endpoints. One call per
-        range of log_scan_ranges, the logs concatenated in block order: no
-        call spans more than GET_LOGS_MAX_BLOCKS, the Zeeve LiteForge RPC's
-        limit."""
-        w3 = self.protocol_contract.w3
-        topics = [w3.keccak(text=signature)]
-        logs = []
-        for range_from, range_to in log_scan_ranges(from_block, w3.eth.block_number):
-            logs.extend(w3.eth.get_logs({
-                "address": self.protocol_contract.address,
-                "fromBlock": range_from,
-                "toBlock": range_to,
-                "topics": topics,
-            }))
-        return logs
+        if result is None:
+            return None
+        if result.get("ended") is not None:
+            if result["outcome"] in (2, 3):
+                self._fault = f"order {self.order_id} ended without a result: {result['ended']}"
+                return None
+        elif result["result_reading"] is not None:
+            self._fault = f"order {self.order_id}: its stored result fails its test {result['result_reading']}"
+            return None
+        elif result["result_task_code_int"] in OPERATOR_FAULT_CODES:
+            self._fault = (f"order {self.order_id} failed on the operator side: {result['result_task_code']} "
+                           f"({result['result_task_code_int']})")
+            return None
+        return result
     @property
     def do_request_id(self) -> int:
         """The DO request of the current run: the _rowNumber of its
@@ -1864,7 +1722,6 @@ class EthernityCloudRunner:
         self.do_request = -1
         self.script_hash = ""
         self.file_set_hash = ""
-        self.get_result_from_order_repeats = 1
     def cleanup(self) -> None:
         """Cleanup resources."""
         self.reset()
@@ -2077,30 +1934,6 @@ class EthernityCloudRunner:
         serves a network of this release."""
         if self.ipfs_client is None or self.ipfs_client.intake_url:
             raise RuntimeError(NO_STORAGE)
-    def _read_result(self, result_cid: str, deadline: float) -> Optional[str]:
-        """Read the result blob until the order's deadline, and for at least
-        two minutes after the order closed: a result pinned at close may take
-        that long to reach the endpoint read from. Each attempt tries the
-        configured API, then the public gateway (IPFSClient.get_file_content);
-        a miss is logged at debug level and asked again, and only giving up is
-        a warning."""
-        until = max(deadline, time.time() + 120)
-        attempt = 0
-        while self.is_running():
-            attempt += 1
-            try:
-                content = self.storage().get_file_content(result_cid)
-            except Exception as e:
-                content = None
-                self.logger.debug(f"Result read attempt {attempt}: {e}")
-            if content is not None:
-                return content
-            if time.time() >= until:
-                self.logger.warning(f"Result {result_cid} not readable after {attempt} attempts")
-                return None
-            time.sleep(min(CHAIN_POLL_SECONDS, max(1, until - time.time())))
-        return None
-
     def retry_operation(self, func: callable, max_retries: int = 10, delay: Optional[int] = None, backoff_factor: float = 1.5, final: tuple = ()) -> Any:
         """Retry a function with exponential backoff. An exception of a type
         in `final`, and errors.RunEndedError, is raised as it is, with no
@@ -2335,9 +2168,15 @@ class EthernityCloudRunner:
             self.logger.info(completed)
             return
         self.status = ECStatus.ERROR
-        self.last_error = (
-            f"The task failed in the enclave with {result.get('result_task_code')} "
-            f"({result.get('result_task_code_int')}); the result holds its error report.")
+        if result.get("ended") is not None:
+            self.last_error = f"Order {result.get('order_id')} ended without a result: {result['ended']}."
+        elif result.get("result_reading") is not None:
+            self.last_error = (f"The stored result of order {result.get('order_id')} fails its test "
+                               f"{result['result_reading']}: it is not the enclave's result of this order.")
+        else:
+            self.last_error = (
+                f"The task failed in the enclave with {result.get('result_task_code')} "
+                f"({result.get('result_task_code_int')}); the result holds its error report.")
         self.logger.error(self.last_error)
 
     def _run_local_attempt(self, code: str) -> None:
@@ -2529,7 +2368,7 @@ class EthernityCloudRunner:
                     if not self.approve_task():
                         raise ValueError("Task approval failed.")
                     self.logger.info(f"Session order {self.order_id} is processing")
-                    session = EthernityCloudSession(self, self.order_id, challenge=self.challenge_hash,
+                    session = EthernityCloudSession(self, self.order_id, keys=self.request_keys,
                                                     request=self._request_fields())
                     self._hold_session(run, session)
                 except BaseException:

@@ -118,8 +118,10 @@ class ECNetwork:
     after its order's start was recorded (result-fields.json v6.run.networks,
     else v6.run.unlisted); READING_DEPTH the blocks below the head at which a
     lost send is judged, or "finalized" for the finalized block
-    (contract-blocks.json readingDepth). An -unsafe entry takes its chain's
-    figures."""
+    (contract-blocks.json readingDepth). An entry may name IPFS_GATEWAY, the
+    gateway a result's object is read from after an IPFS API of the caller's
+    own; where it names none the runner reads ipfs.ETHERNITY_GATEWAY. An
+    -unsafe entry takes its chain's figures."""
 
     class BLOXBERG:
 
@@ -279,9 +281,6 @@ def network_entry(network_name: str, network_type: str):
 
 ZERO_CHECKSUM = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
-
-class ECError(Enum):
-    PARSE_ERROR = "The result is not a valid v3 result"
 
 class ECLog(IntEnum):
     ERROR = 1

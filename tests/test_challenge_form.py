@@ -139,7 +139,7 @@ def test_each_task_stores_its_challenge_in_the_stored_form(monkeypatch, tmp_path
     for task in range(TASKS):
         first = len(uploads)
         assert runner.create_task("code") is True
-        challenge = runner.challenge_hash
+        challenge = runner.request_keys.client_challenge
         challenges.add(challenge)
         cid = requests_made[task][0].split(":")[4]
         assert cid == runner.challenge_ipfs_hash, "field 4 of metadata1 names the challenge"
@@ -149,7 +149,7 @@ def test_each_task_stores_its_challenge_in_the_stored_form(monkeypatch, tmp_path
         assert stored == runner.challenge_line.encode("ascii"), "the bytes carried are the challenge's line"
         assert form_refusal(stored) is None, stored
         result_key = KEM.result_key_pair(runner.request_keys.result_key_seed)[1]
-        assert read_blob(_opened(stored, runner)) == (challenge.decode("ascii"), result_key)
+        assert read_blob(_opened(stored, runner)) == (challenge, result_key)
         assert runner.key_store.find(cid) == runner.request_keys
     assert len(challenges) == TASKS, "every task draws a challenge of its own"
 

@@ -78,6 +78,8 @@ class Replica:
         self.empty_logs = False
         self.empty_ranges = False
         self.hides_pool = False
+        # Where set, what the replica answers a log query with in the place of the logs found.
+        self.logs_of = None
 
 
 class Context:
@@ -426,7 +428,7 @@ class StandInProvider(BaseProvider):
                         continue
                     if self._matches(log["topics"], topics):
                         found.append(log)
-            return self._answer(found)
+            return self._answer(found if replica.logs_of is None else replica.logs_of(found))
         if method == "eth_gasPrice":
             return self._answer(hex(1))
         raise AssertionError(f"unexpected request {method} {params}")
@@ -625,6 +627,38 @@ class Pox:
     def settlementOutcome(self, context, order_id):
         return [self.orders[order_id]["outcome"] if order_id < len(self.orders) else 0]
 
+    def _of(self, order_id, key, default=0):
+        return self.orders[order_id].get(key, default) if order_id < len(self.orders) else default
+
+    def orderStartedAt(self, context, order_id):
+        return [self._of(order_id, "started_at")]
+
+    def orderResultAt(self, context, order_id):
+        return [self._of(order_id, "result_at"), self._of(order_id, "result_block")]
+
+    def orderResultDigest(self, context, order_id):
+        return [self._of(order_id, "digest", b"\x00" * 32)]
+
+    def start(self, context, order_id, task_wallet):
+        """The node's start of the order's session."""
+        o = self._order(order_id)
+        if o["status"] != 1 or o.get("started_at"):
+            raise Revert("order not live")
+        o["started_at"], o["start_block"], o["task_wallet"] = context.timestamp, context.number, task_wallet
+        return []
+
+    def post_result(self, context, order_id, stored):
+        """The node's _addResultToOrderV2: the order CLOSED with the result's time, block and digest, and
+        OrderResult logging the stored result's bytes."""
+        o = self._order(order_id)
+        if o["status"] != 1:
+            raise Revert("order must be processing")
+        o["status"], o["result_at"], o["result_block"] = 2, context.timestamp, context.number
+        o["digest"] = keccak(stored)
+        context.logs.append((context.address, [keccak(text="OrderResult(uint256,string)"),
+                                               int(order_id).to_bytes(32, "big")], encode(["bytes"], [stored])))
+        return []
+
     def place(self, context, node, request_id):
         r = self.requests[request_id]
         if r["status"] != 0:
@@ -811,3 +845,11 @@ class Registry:
 def node_place(chain, pox_address, node, request_id):
     """A node's placement of an order on `request_id`, in the next block."""
     chain.actions.append((pox_address, node, "place", (node, request_id)))
+
+
+def node_result(chain, pox_address, node, order_id, stored, task_wallet=None):
+    """A node's start of `order_id` with `task_wallet` where it is given, and its result `stored` (bytes), in
+    the next block."""
+    if task_wallet is not None:
+        chain.actions.append((pox_address, node, "start", (order_id, task_wallet)))
+    chain.actions.append((pox_address, node, "post_result", (order_id, stored)))

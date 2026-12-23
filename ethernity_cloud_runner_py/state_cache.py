@@ -4,8 +4,17 @@ The enclave executor returns results as a structured envelope:
 
     {"ecld": 1, "type": "json"|"text"|"base64", "data": ..., "esr": {...}|null}
 
-`parse_result_envelope` decodes it (and passes legacy raw-string results
-through untouched), exposing both the typed view and a legacy string view so
+A text is an envelope by spec handover.json objects.plaintexts.result: one
+JSON text of RFC 8259 with only space, tab, LF and CR around its one value,
+no byte order mark, arrays and objects nested at most ENVELOPE_MAX_DEPTH deep
+(the outermost at 1), of a member written twice the last, its outermost
+value an object whose ecld is a number of value 1. A number is read by its
+value from its text, of any length. An envelope of a task's result is bound
+to its order where its order_id is a number of the order's value and its
+challenge a string equal to the run's enclave challenge, as both
+trustedzones read it; nothing else of it is held to anything.
+`parse_result_envelope` decodes it (and passes every other text through
+untouched), exposing both the typed view and a legacy string view so
 existing dApp code that treats results as strings keeps working.
 
 `StateCache` stores the ESR state carried by result envelopes, keyed by
@@ -17,12 +26,97 @@ cached version is current, a read costs zero orders and zero gas.
 import base64
 import json
 import os
+import re
 import threading
 import time
+from decimal import Decimal, InvalidOperation
+from typing import Optional
+
+ENVELOPE_MAX_DEPTH = 512
+# The digits of a whole number int() reads from its text; a longer one is
+# read through Decimal, which int() converts with no bound of digits.
+INT_TEXT_DIGITS = 4000
+_STRUCTURE = re.compile(r'["\[\]{}]')
 
 
-def parse_result_envelope(raw):
-    """Decode a task result; legacy raw strings pass through.
+class _Number(str):
+    """A JSON number's text, kept as it stands."""
+
+
+def _refused(constant):
+    raise ValueError(f"{constant} is no JSON value")
+
+
+def _whole(text: str) -> int:
+    return int(text) if len(text) <= INT_TEXT_DIGITS else int(Decimal(text))
+
+
+def _value(number) -> Optional[Decimal]:
+    """The value a number's text states, None where it is none."""
+    try:
+        return Decimal(number) if isinstance(number, _Number) else None
+    except InvalidOperation:
+        return None
+
+
+def _nested_within(text: str, bound: int) -> bool:
+    """Whether no array or object of the JSON text `text` nests deeper than
+    `bound`, the outermost at 1; strings are passed over, each to its
+    closing quote."""
+    depth, at = 0, 0
+    while True:
+        found = _STRUCTURE.search(text, at)
+        if found is None:
+            return True
+        c = found.group()
+        at = found.end()
+        if c == '"':
+            while True:
+                end = text.find('"', at)
+                if end < 0:
+                    return True
+                slashes = end
+                while slashes > at and text[slashes - 1] == "\\":
+                    slashes -= 1
+                at = end + 1
+                if (end - slashes) % 2 == 0:
+                    break
+        elif c in "[{":
+            depth += 1
+            if depth > bound:
+                return False
+        else:
+            depth -= 1
+
+
+def envelope_members(raw) -> Optional[dict]:
+    """The members of the outermost object of `raw` where it is an envelope
+    (module docstring), each number as its text (a str of the class
+    _Number); None where it is none."""
+    if not isinstance(raw, str) or not _nested_within(raw, ENVELOPE_MAX_DEPTH):
+        return None
+    try:
+        value = json.loads(raw, parse_int=_Number, parse_float=_Number, parse_constant=_refused)
+    except ValueError:
+        return None
+    if not isinstance(value, dict) or _value(value.get("ecld")) != 1:
+        return None
+    return value
+
+
+def envelope_bound(members: dict, order_id: int, challenge: str) -> bool:
+    """Whether an envelope's members bind it to order `order_id` and the
+    run's enclave challenge `challenge`: order_id a number of that value,
+    challenge a string equal to it."""
+    claimed = members.get("challenge")
+    return (_value(members.get("order_id")) == int(order_id) and isinstance(claimed, str)
+            and not isinstance(claimed, _Number) and claimed == challenge)
+
+
+def parse_result_envelope(raw, order_id: Optional[int] = None, challenge: Optional[str] = None):
+    """Decode a task result; every text that is no envelope passes through.
+    Where `order_id` and `challenge` are given, an envelope is taken only
+    where they bind it (envelope_bound).
 
     Returns a dict:
         is_envelope  True when the result was a structured envelope
@@ -40,17 +134,10 @@ def parse_result_envelope(raw):
         "raw": raw,
         "legacy": raw,
     }
-    if not isinstance(raw, str):
+    members = envelope_members(raw)
+    if members is None or (order_id is not None and not envelope_bound(members, order_id, challenge)):
         return out
-    stripped = raw.lstrip()
-    if not stripped.startswith("{"):
-        return out
-    try:
-        env = json.loads(raw)
-    except (ValueError, TypeError):
-        return out
-    if not isinstance(env, dict) or env.get("ecld") != 1:
-        return out
+    env = json.loads(raw, parse_int=_whole, parse_constant=_refused)
     rtype = env.get("type", "text")
     rdata = env.get("data")
     out["is_envelope"] = True
@@ -63,16 +150,26 @@ def parse_result_envelope(raw):
         except Exception:
             out["type"] = "text"
             out["data"] = rdata
-            out["legacy"] = str(rdata)
+            out["legacy"] = _text_view(lambda: str(rdata), raw)
     elif rtype == "json":
         out["type"] = "json"
         out["data"] = rdata
-        out["legacy"] = json.dumps(rdata, separators=(",", ":"))
+        out["legacy"] = _text_view(lambda: json.dumps(rdata, separators=(",", ":")), raw)
     else:
         out["type"] = "text"
-        out["data"] = "" if rdata is None else str(rdata)
+        out["data"] = "" if rdata is None else _text_view(lambda: str(rdata), raw)
         out["legacy"] = out["data"]
     return out
+
+
+def _text_view(view, raw: str) -> str:
+    """`view()`, the text a value is shown as; the envelope's text `raw`
+    where the value holds a whole number Python does not write as text
+    (sys.get_int_max_str_digits)."""
+    try:
+        return view()
+    except ValueError:
+        return raw
 
 
 class StateCache:

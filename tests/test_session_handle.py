@@ -1,14 +1,15 @@
 """A session handle's outputs and its summary. poll_outputs reads the rows in
 one thread at a time, so on_output, wait_output and close in other threads
-take each message once. close(wait=True) reads the summary with the handle's
-own order, challenge, attested task wallet, duration and request fields, so a
-handle attach_session() made, whose runner holds no order, reads it too. No
-chain: the reads, the rows and the runner's result read are stand-ins."""
+take each message once. close(wait=True) reads the summary with the keys and
+the fields of the handle's request: those run_session() holds, or the CID of
+the challenge alone, under which the runner's key store gives the keys, for a
+handle attach_session() made. No chain: the reads, the rows and the runner's
+result read are stand-ins."""
 import logging
 import threading
 from types import SimpleNamespace
 
-from ethernity_cloud_runner_py.runner import EthernityCloudRunner
+from ethernity_cloud_runner_py.result_keys import new_request_keys
 from ethernity_cloud_runner_py.session import EthernityCloudSession
 
 KEY = "0x" + "11" * 32
@@ -44,15 +45,15 @@ class _Reads:
         return ["etny-so", "the output row"]
 
 
-def _handle(challenge=None, request=None):
-    """(handle, runner, reads): a handle of ORDER, of `challenge` and `request`, that attested TASK_WALLET, over
-    a stand-in runner whose close row settles the order and whose get_result_from_order records what it is asked
+def _handle(keys=None, request=None):
+    """(handle, runner, reads): a handle of ORDER, of `keys` and `request`, that attested TASK_WALLET, over a
+    stand-in runner whose close row settles the order and whose get_result_from_order records what it is asked
     for and answers SUMMARY."""
     reads = _Reads()
     asked = []
 
-    def get_result_from_order(order_id, order=None, challenge=None, signer=None, request=None):
-        asked.append((order_id, order, challenge, signer, request))
+    def get_result_from_order(order_id, keys=None, request=None):
+        asked.append((order_id, keys, request))
         return dict(SUMMARY)
 
     def close_row(do_req, key, value):
@@ -73,7 +74,7 @@ def _handle(challenge=None, request=None):
         get_result_from_order=get_result_from_order,
         _release_session=lambda session: None,
         asked=asked)
-    handle = EthernityCloudSession(runner, ORDER, challenge=challenge, request=request)
+    handle = EthernityCloudSession(runner, ORDER, keys=keys, request=request)
     handle._attested_wallet = TASK_WALLET
     return handle, runner, reads
 
@@ -108,26 +109,13 @@ def test_two_threads_polling_the_outputs_take_a_message_once():
     assert verified == ["the output row"]
 
 
-def test_close_reads_the_summary_with_the_handles_order_challenge_task_wallet_duration_and_request():
-    """The order's request is of 1 hour (_Reads._getDORequest)."""
-    for challenge, request in ((b"the session's challenge", REQUEST), (None, None)):
-        handle, runner, _ = _handle(challenge, request)
+def test_close_reads_the_summary_with_the_keys_and_the_fields_of_the_handles_request():
+    """The handle of run_session() holds its request's keys; the handle of attach_session() the CID of its
+    challenge alone, and no task wallet stands in the place of the keys."""
+    keys = new_request_keys()
+    for given, request in ((keys, dict(REQUEST, challenge_cid="bafkreichallenge")),
+                           (None, {"challenge_cid": "bafkreichallenge"})):
+        handle, runner, _ = _handle(given, request)
         handle._verify_output_row = lambda value: None
         assert handle.close(wait=True, timeout=5) == SUMMARY
-        assert runner.asked == [(ORDER, ORDER_STRUCT[:4] + [1], challenge, TASK_WALLET,
-                                 dict(request or {}, duration_hours=1))]
-
-
-def test_the_result_read_of_an_order_given_reads_that_order_and_not_the_runners():
-    """The runner holds no order, as after attach_session(): the read goes to the given order's DP request
-    and on to the result, which does not parse here."""
-    runner = EthernityCloudRunner("POLYGON", "AMOY")
-    runner.running, runner.order = True, None
-    dp_requests = []
-    runner.contract = SimpleNamespace(get_status_from_order=lambda order_id: 2,
-                                      get_result_from_order=lambda order_id: "not a result")
-    runner.protocol_contract = SimpleNamespace(caller=lambda: SimpleNamespace(
-        _getDPRequestMetadata=lambda dp_request: dp_requests.append(dp_request) or [None] * 5))
-    assert runner.get_result_from_order(ORDER, order=ORDER_STRUCT, challenge=None, signer=TASK_WALLET) is None
-    assert dp_requests == [9]
-    assert runner._fault == f"order {ORDER}: operator result could not be parsed"
+        assert runner.asked == [(ORDER, given, request)]

@@ -39,6 +39,7 @@ from ethernity_cloud_runner_py.contract.abi.poxAbi import POX_ABI, REGISTRY_ABI,
 from ethernity_cloud_runner_py.contract.operation.imageRegistryContract import ImageRegistryContract
 from ethernity_cloud_runner_py.contract.operation.protocolContract import protocolContract
 from ethernity_cloud_runner_py.enums import ECNetwork, ECStatus
+from ethernity_cloud_runner_py.result_keys import new_request_keys
 from ethernity_cloud_runner_py.sends import Send
 from suite2_reference import hybrid_key_pair, key_set_value
 from ethernity_cloud_runner_py.runner import EthernityCloudRunner
@@ -387,7 +388,7 @@ def test_a_first_run_after_set_network_reads_and_sends_on_the_network_set(chain,
 @EVERY_SWITCH
 def test_a_session_submitted_after_set_network_reads_and_sends_on_the_network_set(chain, monkeypatch, first, second):
     monkeypatch.setattr(session_module, "EthernityCloudSession",
-                        lambda runner, order_id, challenge=None, request=None: SimpleNamespace(order_id=order_id))
+                        lambda runner, order_id, keys=None, request=None: SimpleNamespace(order_id=order_id))
     runner = _runner(first)
     _switch(runner, second)
     assert runner.run_session(RESOURCES, SECURELOCK, "v3", "code").order_id == ORDER
@@ -452,9 +453,9 @@ def test_a_read_outside_a_run_goes_to_the_pox_of_the_network_set(chain):
 def test_the_network_left_keeps_nothing_of_its_last_run(chain):
     runner = _runner(AMOY)
     _run(runner)
-    # What a request of the runner's own leaves beside the order: its challenge, the block it was sent
-    # at, its hash and the node it names.
-    runner.challenge_hash, runner.request_start_block = b"challenge", 53_000_000
+    # What a request of the runner's own leaves beside the order: its keys and its challenge, its hash and
+    # the node it names.
+    runner.request_keys, runner.challenge_ipfs_hash = new_request_keys(), "bafkreichallenge"
     runner.do_request, runner.do_hash = 40, TX
     runner.node_address = Web3.to_checksum_address("0x" + "22" * 20)
     runner._esr_wallet_memo[SECURELOCK] = WALLET
@@ -464,7 +465,7 @@ def test_the_network_left_keeps_nothing_of_its_last_run(chain):
     assert runner.image_registry_contract is None
     assert runner.release_contracts is None
     assert (runner.order, runner.order_id, runner.do_request, runner.do_hash) == (None, -1, -1, None)
-    assert (runner.challenge_hash, runner.request_start_block) == (b"", None)
+    assert (runner.request_keys, runner.challenge_ipfs_hash) == (None, "")
     assert runner.node_address == ""
     assert (runner.enclave_image_ipfs_hash, runner.enclave_public_key,
             runner.enclave_docker_compose_ipfs_hash) == ("", "", "")
@@ -548,7 +549,7 @@ def test_set_network_is_refused_while_a_run_is_in_progress(chain):
 
 def test_set_network_is_refused_while_a_session_is_open(chain, monkeypatch):
     monkeypatch.setattr(session_module, "EthernityCloudSession",
-                        lambda runner, order_id, challenge=None, request=None: SimpleNamespace(order_id=order_id))
+                        lambda runner, order_id, keys=None, request=None: SimpleNamespace(order_id=order_id))
     runner = _runner(AMOY)
     runner.run_session(RESOURCES, SECURELOCK, "v3", "code")
     held = _held(runner)

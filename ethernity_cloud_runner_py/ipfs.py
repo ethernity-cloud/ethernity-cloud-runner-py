@@ -107,13 +107,27 @@ def owner_signature_message(network: str, do_request: int) -> str:
     lodge blobs with the intake before the request names them."""
     return f"etny-intake|{network}|{int(do_request)}"
 
-# The public gateway a blob is read from when the configured API does not
-# answer: a mirror of the same content, reached without credentials.
+# The gateways an object is read from after an API of the caller's own: the
+# network's, ETHERNITY_GATEWAY where its table entry names none, then
+# PUBLIC_GATEWAY; each is reached without credentials.
+ETHERNITY_GATEWAY = "https://ipfs.ethernity.cloud/ipfs"
 PUBLIC_GATEWAY = "https://ipfs.io/ipfs"
 
 # (connect, read) timeout of one read request; a request past it is abandoned
 # and the next endpoint tried.
 READ_TIMEOUT = (10, 60)
+
+
+def _bounded_body(response, max_bytes: Optional[int]) -> Optional[bytes]:
+    """The body of `response` read in chunks, None once it passes
+    `max_bytes` bytes where that is given."""
+    chunks, total = [], 0
+    for chunk in response.iter_content(BLOCK_SIZE):
+        total += len(chunk)
+        if max_bytes is not None and total > max_bytes:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _b32(cid: bytes) -> str:
@@ -450,21 +464,34 @@ class IPFSClient:
                     time.sleep(delay)
         return delivered, refused
 
-    def get_file_content(self, ipfs_hash: str) -> Optional[str]:
-        """Read one blob as UTF-8: the configured API first, the public
-        gateway second, each request bounded by READ_TIMEOUT. None when
-        neither answered with the content; the caller decides whether to ask
-        again."""
-        reads = (
-            lambda: requests.post(f"{self.api_url}/cat?arg={ipfs_hash}", timeout=READ_TIMEOUT,
-                                  headers=self.headers),
-            lambda: requests.get(f"{PUBLIC_GATEWAY}/{ipfs_hash}", timeout=READ_TIMEOUT),
-        )
+    def get_file_content(self, cid: str, gateway: str = ETHERNITY_GATEWAY,
+                         max_bytes: Optional[int] = None) -> Optional[bytes]:
+        """One round of reads of the object `cid`, in this order: the
+        client's API where it is the caller's own (no intake), POST
+        <api>/cat?arg=<cid> with its token; the gateway `gateway`;
+        PUBLIC_GATEWAY; each request streamed and bounded by READ_TIMEOUT.
+        The first answer of 200 whose body, of at most `max_bytes` bytes
+        where that is given, gives `cid` by the pointer rule (unixfs_cid) is
+        the object's bytes; an answer of another status, other bytes, a
+        longer body and a request that fails are the endpoint's not serving
+        the object yet, and the next one is asked. None where none served it
+        in the round: the caller decides whether to ask again."""
+        reads = []
+        if not self.intake_url:
+            reads.append(lambda: requests.post(f"{self.api_url}/cat", params={"arg": cid}, timeout=READ_TIMEOUT,
+                                               headers=self.headers, stream=True))
+        for base in (gateway, PUBLIC_GATEWAY):
+            reads.append(lambda base=base: requests.get(f"{base.rstrip('/')}/{cid}", timeout=READ_TIMEOUT,
+                                                        stream=True))
         for read in reads:
             try:
                 response = read()
+                try:
+                    body = _bounded_body(response, max_bytes) if response.status_code == 200 else None
+                finally:
+                    response.close()
             except requests.RequestException:
                 continue
-            if response.status_code == 200:
-                return response.content.decode("utf-8")
+            if body is not None and unixfs_cid(body) == cid:
+                return body
         return None

@@ -20,6 +20,7 @@ from eth_account import Account
 
 import ethernity_cloud_runner_py.session as session_module
 from ethernity_cloud_runner_py.enums import ECStatus
+from ethernity_cloud_runner_py.result_keys import new_request_keys
 
 from test_set_network import (  # noqa: F401 (chain is the fixture the cases ask for)
     AMOY, IOTEX, ORDER, RESOURCES, SECURELOCK, SEPOLIA, TESTNET, TESTNET_UNSAFE, TX,
@@ -93,7 +94,7 @@ def test_a_first_run_after_set_private_key_names_the_wallet_left_nowhere(chain, 
 
 def test_a_session_submitted_after_set_private_key_is_the_new_wallets(chain, monkeypatch):
     monkeypatch.setattr(session_module, "EthernityCloudSession",
-                        lambda runner, order_id, challenge=None, request=None: SimpleNamespace(order_id=order_id))
+                        lambda runner, order_id, keys=None, request=None: SimpleNamespace(order_id=order_id))
     runner = _runner(AMOY, key=KEY_A)
     runner.set_private_key(KEY_B)
     assert runner.run_session(RESOURCES, SECURELOCK, "v3", "code").order_id == ORDER
@@ -142,9 +143,9 @@ def test_the_wallet_left_keeps_nothing_in_hand(chain):
     runner.set_max_fee_per_gas(600)
     cache = runner.enable_state_cache(backend={})
     _run(runner)
-    # What a request of the runner's own leaves beside the order: its challenge, the block it was sent
-    # at, its hash and the node it names.
-    runner.challenge_hash, runner.request_start_block = b"challenge", 53_000_000
+    # What a request of the runner's own leaves beside the order: its keys and its challenge, its hash and
+    # the node it names.
+    runner.request_keys, runner.challenge_ipfs_hash = new_request_keys(), "bafkreichallenge"
     runner.do_request, runner.do_hash = 40, TX
     runner.node_address = "0x" + "22" * 20
     runner._esr_wallet_memo[SECURELOCK] = "0x" + "ee" * 20
@@ -154,7 +155,7 @@ def test_the_wallet_left_keeps_nothing_in_hand(chain):
     runner.set_private_key(KEY_B)
     assert runner.image_registry_contract is None
     assert (runner.order, runner.order_id, runner.do_request, runner.do_hash) == (None, -1, -1, None)
-    assert (runner.challenge_hash, runner.request_start_block) == (b"", None)
+    assert (runner.request_keys, runner.challenge_ipfs_hash) == (None, "")
     assert runner.node_address == ""
     # The network's and the enclave's, and the runner's settings and last outcome, stay.
     assert (runner.enclave_image_ipfs_hash, runner.enclave_public_key,
@@ -223,7 +224,7 @@ def test_set_private_key_is_refused_while_a_run_is_in_progress(chain):
 
 def test_set_private_key_is_refused_while_a_session_is_open(chain, monkeypatch):
     monkeypatch.setattr(session_module, "EthernityCloudSession",
-                        lambda runner, order_id, challenge=None, request=None: SimpleNamespace(order_id=order_id))
+                        lambda runner, order_id, keys=None, request=None: SimpleNamespace(order_id=order_id))
     runner = _runner(AMOY, key=KEY_A)
     runner.run_session(RESOURCES, SECURELOCK, "v3", "code")
     held = _held(runner)

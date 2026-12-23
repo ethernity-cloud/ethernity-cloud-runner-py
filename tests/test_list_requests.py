@@ -16,7 +16,8 @@ from chain_standin import node_place
 from ethernity_cloud_runner_py import request_terms
 from ethernity_cloud_runner_py.enums import ZERO_CHECKSUM
 from ethernity_cloud_runner_py.ipfs import unixfs_cid
-from ethernity_cloud_runner_py.runner import LIST_REQUESTS_EXTRA_HOURS, NOT_CONNECTED, EthernityCloudRunner
+from ethernity_cloud_runner_py.runner import (GET_LOGS_MAX_BLOCKS, LIST_REQUESTS_EXTRA_HOURS, NOT_CONNECTED,
+                                              EthernityCloudRunner)
 from runner_world import POX, WALLET
 
 OTHER = Web3.to_checksum_address("0x" + "44" * 20)
@@ -184,3 +185,17 @@ def test_a_runner_without_a_contract_is_refused():
     with pytest.raises(RuntimeError) as refused:
         EthernityCloudRunner("BLOXBERG", "TESTNET").list_requests()
     assert str(refused.value) == NOT_CONNECTED.format(call="list_requests()")
+
+
+def test_the_wallets_logs_are_asked_in_queries_of_at_most_the_zeeve_rpcs_three_thousand_blocks():
+    asked = []
+
+    def get_logs(from_block, to_block, argument_filters):
+        asked.append((from_block, to_block))
+        return [{"args": {"_rowNumber": from_block}}]
+
+    pox = type("Pox", (), {"events": type("Events", (), {"_addDORequestEV": type("Event", (), {
+        "get_logs": staticmethod(get_logs)})})})
+    assert GET_LOGS_MAX_BLOCKS == 3000
+    assert request_terms.added_by(pox, WALLET, 0, 7000, GET_LOGS_MAX_BLOCKS) == [0, 3000, 6000]
+    assert asked == [(0, 2999), (3000, 5999), (6000, 7000)]

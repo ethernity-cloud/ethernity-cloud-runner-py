@@ -86,9 +86,9 @@ def test_each_task_seals_a_challenge_of_its_own_of_64_lowercase_hex_characters(m
         envelope = base64.b64decode(runner.challenge_line, validate=True)
         challenge, result_key = read_blob(open_envelope(envelope, TRUSTEDZONE_PRIVATE_KEY, entry.CHAIN_ID,
                                                         entry.PROTOCOL_ADDRESS).decode("utf-8"))
-        assert challenge.encode("utf-8") == runner.challenge_hash
+        assert challenge == runner.request_keys.client_challenge
         assert result_key == KEM.result_key_pair(runner.request_keys.result_key_seed)[1]
-        challenges.append(runner.challenge_hash)
+        challenges.append(runner.request_keys.client_challenge.encode("utf-8"))
         result_keys.append(result_key)
     assert all(re.fullmatch(rb"[0-9a-f]{64}", challenge) for challenge in challenges), challenges
     assert challenges[0] != challenges[1] and result_keys[0] != result_keys[1]
