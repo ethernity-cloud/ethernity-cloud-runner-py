@@ -1,10 +1,11 @@
 """What the end of an order means (spec verdict-word.json ends;
-result-fields.json v6.run and v6.limits): one row of data for each task code, each class of the securelock where the class
-decides the end (field 17: 0 a developer's own securelock, 1 a listed default
-one), each reading of field 20, the run's block, and each reading of a stored
-result that fails a test (stored_result.READ_TESTS). A row states its
-sentence, who the end lies with, what is paid, whether the runner sends the
-task again by itself, and the ends of verdict-word.json it rests on.
+result-fields.json v6.run and v6.limits): one row of data for each task code,
+each class of the securelock where the class decides the end (field 17: 0 a
+developer's own securelock, 1 a listed default one), each reading of field 20,
+the run's block, and each reading of a stored result that fails a test
+(stored_result.READ_TESTS). A row states its sentence, who the end lies
+with, what is paid, whether the runner sends the task again by itself, and
+the ends of verdict-word.json it rests on.
 
 A row gives the end of a program that began and of a result in time. What
 was decided is the validators' verdict, which the chain holds (the PoX's
