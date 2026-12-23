@@ -115,6 +115,7 @@ POX_ABI = [
                                      ("chainFeeWei", "uint256"), ("gasPriceCapWei", "uint256"),
                                      ("gasAllocated", "uint256"), ("tokenPerPol", "uint256")]),
     _function("settlementOutcome", _ORDER, [("", "uint8")]),
+    _function("verdictOf", _ORDER, [("word", "uint24"), ("judgedAt", "uint40")]),
     _function("sessionOf", _ORDER,
               [("taskWallet", "address"), ("startedAt", "uint64"), ("startBlock", "uint64"), ("status", "uint8"),
                ("outputs", "uint32"), ("inputs", "uint32"), ("lastOutputBlock", "uint64"),
@@ -152,6 +153,8 @@ POX_ABI = [
     _event("OrderRejected", [("orderId", "uint256", True), ("doRequestId", "uint256", True)]),
     _event("OrderResult", [("orderId", "uint256", True), ("result", "string", False)]),
     _event("OrderNoticed", [("orderId", "uint256", True), ("sender", "address", True)]),
+    _event("OrderExpired", [("orderId", "uint256", True), ("refundWei", "uint256", False)]),
+    _event("OrderReclaimed", [("orderId", "uint256", True), ("refundWei", "uint256", False)]),
 ]
 
 TOKEN_ABI = [

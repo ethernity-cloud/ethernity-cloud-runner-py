@@ -476,14 +476,7 @@ class IPFSClient:
         longer body and a request that fails are the endpoint's not serving
         the object yet, and the next one is asked. None where none served it
         in the round: the caller decides whether to ask again."""
-        reads = []
-        if not self.intake_url:
-            reads.append(lambda: requests.post(f"{self.api_url}/cat", params={"arg": cid}, timeout=READ_TIMEOUT,
-                                               headers=self.headers, stream=True))
-        for base in (gateway, PUBLIC_GATEWAY):
-            reads.append(lambda base=base: requests.get(f"{base.rstrip('/')}/{cid}", timeout=READ_TIMEOUT,
-                                                        stream=True))
-        for read in reads:
+        for read in self._reads(cid, gateway):
             try:
                 response = read()
                 try:
@@ -495,3 +488,30 @@ class IPFSClient:
             if body is not None and unixfs_cid(body) == cid:
                 return body
         return None
+
+    def _reads(self, cid: str, gateway: str) -> list:
+        """The requests of the object `cid`, in get_file_content's order."""
+        reads = []
+        if not self.intake_url:
+            reads.append(lambda: requests.post(f"{self.api_url}/cat", params={"arg": cid}, timeout=READ_TIMEOUT,
+                                               headers=self.headers, stream=True))
+        for base in (gateway, PUBLIC_GATEWAY):
+            reads.append(lambda base=base: requests.get(f"{base.rstrip('/')}/{cid}", timeout=READ_TIMEOUT,
+                                                        stream=True))
+        return reads
+
+    def serves(self, cid: str, gateway: str = ETHERNITY_GATEWAY) -> bool:
+        """Whether an endpoint of get_file_content's order serves the object
+        `cid`: an answer of 200 whose first bytes come within READ_TIMEOUT;
+        nothing more of it is read."""
+        for read in self._reads(cid, gateway):
+            try:
+                response = read()
+                try:
+                    if response.status_code == 200 and next(iter(response.iter_content(BLOCK_SIZE)), b""):
+                        return True
+                finally:
+                    response.close()
+            except requests.RequestException:
+                continue
+        return False

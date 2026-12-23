@@ -488,6 +488,13 @@ class Pox:
         self.chain_fee, self.serving_gas = 3 * 10 ** 15, 1_500_000
         # Per node: (recordInForce, bonded, paused, offers).
         self.nodes = {}
+        # endTerms(): bondPerOffer, noticeSeconds, judgingSeconds, unbondSeconds, graceSeconds.
+        self.end_terms = [20 * 10 ** 18, 600, 604_800, 691_200, 600]
+        # The time of each order's notice, and each order's verdictOf (word, judgedAt).
+        self.notices = {}
+        self.verdicts = {}
+        # Each order's gasPriceCapWei (orderTerms' fourth value).
+        self.gas_cap = 2_000_000
 
     def NETWORK_FEE_PERCENT(self, context):
         return [self.network_fee]
@@ -647,6 +654,118 @@ class Pox:
                 0, 0, o.get("last_output_at", 0), 0, b"\x00" * 32, b"\x00" * 32, o.get("node", "0x" + "00" * 20),
                 o.get("owner", "0x" + "00" * 20)]
 
+    def orderTerminatedAt(self, context, order_id):
+        return [self._of(order_id, "terminated_at")]
+
+    def orderTerms(self, context, order_id):
+        return [10 ** 18, 100, self.chain_fee, self.gas_cap, 1_500_000, 10 ** 18]
+
+    def endTerms(self, context):
+        return list(self.end_terms)
+
+    def verdictOf(self, context, order_id):
+        return list(self.verdicts.get(order_id, (0, 0)))
+
+    def _due(self, context, order_id):
+        """The PoX's deadline of a live order (_due): with no start, the second after its approval plus its
+        start time-out; else the earlier of its end and its termination, plus the pricing's epoch."""
+        o = self._order(order_id)
+        if o["status"] not in (0, 1):
+            raise Revert("order not live")
+        epoch = context.models[self.named["pricing"].lower()].values[10]
+        if o.get("started_at") or o["status"] == 0:
+            due = o["placed_at"] + self.requests[o["request"]]["hours"] * 3600 + epoch
+            if o.get("terminated_at") and o["terminated_at"] + epoch < due:
+                due = o["terminated_at"] + epoch
+            return due
+        return o["approved_at"] + o.get("start_timeout", 900) + 1
+
+    def _overdue(self, context, order_id):
+        """_requireOverdue: the deadline, and a session's row judged first and held while a verdict is."""
+        due, o = self._due(context, order_id), self._order(order_id)
+        if context.timestamp < due:
+            raise Revert("order not yet expired")
+        if o["status"] == 1 and o.get("last_output_at"):
+            if context.timestamp < due + self.end_terms[2]:
+                raise Revert("order to be judged")
+            approvals = context.models.get(self.named.get("approvals", "").lower())
+            if approvals is not None and order_id in approvals.held:
+                raise Revert("verdict held")
+        return due
+
+    def _base_fee(self, context):
+        return context.models[self.named["pricing"].lower()].base_fee
+
+    def notice(self, context, order_id):
+        due = self._overdue(context, order_id)
+        if self.end_terms[2] and context.timestamp >= due + self.end_terms[2]:
+            raise Revert("late end")
+        if not self._base_fee(context):
+            raise Revert("no notice on this chain")
+        if self.notices.get(order_id, 0) >= due:
+            raise Revert("order noticed")
+        self.notices[order_id] = context.timestamp
+        context.emit("OrderNoticed", [order_id, context.sender])
+        return []
+
+    def expire(self, context, order_id):
+        due = self._overdue(context, order_id)
+        late = self.end_terms[2] and context.timestamp >= due + self.end_terms[2]
+        noticed = self.notices.get(order_id, 0)
+        if not late and self._base_fee(context) and (noticed < due or context.timestamp < noticed + self.end_terms[1]):
+            raise Revert("notice required")
+        o = self._order(order_id)
+        o["status"], o["outcome"] = 3, 3
+        refund = self.requests[o["request"]]["escrow"]
+        self.ledger[o["owner"].lower()] = self.ledger.get(o["owner"].lower(), 0) + refund
+        context.emit("OrderExpired", [order_id, refund])
+        return []
+
+    def terminateOrder(self, context, order_id):
+        o = self._order(order_id)
+        if o["owner"].lower() != context.sender:
+            raise Revert("allowed only for downer")
+        if o["status"] != 1:
+            raise Revert("order must be processing")
+        if o.get("terminated_at"):
+            raise Revert("already terminated")
+        o["terminated_at"] = context.timestamp
+        return []
+
+    def reclaim(self, context, order_id):
+        o = self._order(order_id)
+        if o["status"] != 2 or o["outcome"] != 0:
+            raise Revert("order not closed")
+        if not self.end_terms[2]:
+            raise Revert("reclaim not set")
+        if context.timestamp < o["result_at"] + self.end_terms[2]:
+            raise Revert("order not yet reclaimable")
+        approvals = context.models.get(self.named.get("approvals", "").lower())
+        if approvals is not None and order_id in approvals.held:
+            raise Revert("verdict held")
+        o["outcome"] = 5
+        refund = self.requests[o["request"]]["escrow"]
+        self.ledger[o["owner"].lower()] = self.ledger.get(o["owner"].lower(), 0) + refund
+        context.emit("OrderReclaimed", [order_id, refund])
+        return []
+
+    def withdraw(self, context, amount):
+        if self.ledger.get(context.sender, 0) < amount:
+            raise Revert("ledger balance exceeded")
+        self.ledger[context.sender] -= amount
+        token = self._token(context)
+        token.balances[context.sender] = token.balances.get(context.sender, 0) + amount
+        return []
+
+    def judge(self, context, order_id, word, outcome):
+        """The validators' verdict: the word, the outcome, and a LIVE refund's CANCELED of a running order."""
+        o = self._order(order_id)
+        self.verdicts[order_id] = (word & 0xFFFFFF, context.timestamp)
+        o["outcome"] = outcome
+        if o["status"] == 1:
+            o["status"] = 3
+        return []
+
     def start(self, context, order_id, task_wallet):
         """The node's start of the order's session."""
         o = self._order(order_id)
@@ -739,6 +858,8 @@ class Reader:
     def __init__(self, pricing, price=10 ** 18):
         self.pricing = pricing
         self.price = price
+        # settlementOf by order: hoursBilled, workWei, feesWei, chainPaidWei, refundWei, outcome.
+        self.settlements = {}
 
     def quote(self, context):
         return [self.price, 10 ** 18, 2_000_000, 0, 0, 0, 1, tuple(self.pricing.values)]
@@ -746,6 +867,22 @@ class Reader:
     def keysOf(self, context, metadata1):
         fields = metadata1.split(":")
         return [keccak(text=fields[2] if len(fields) > 2 else ""), keccak(text=fields[1] if len(fields) > 1 else "")]
+
+    def settlementOf(self, context, order_id):
+        return list(self.settlements.get(order_id, (0, 0, 0, 0, 0, 0)))
+
+
+class Approvals:
+    """The approvals contract: the orders whose sealed verdict it holds (verdictHeld)."""
+
+    def __init__(self):
+        self.held = set()
+
+    def registry(self, context):
+        return ["0x" + "00" * 20]
+
+    def verdictHeld(self, context, order_id):
+        return [order_id in self.held]
 
 
 class Matching:

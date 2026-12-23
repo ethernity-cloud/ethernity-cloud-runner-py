@@ -310,6 +310,57 @@ def test_a_base_fee_above_the_open_sends_fee_signs_it_again_at_the_same_nonce():
     assert _requests(world) == 1
 
 
+def test_a_send_of_a_fee_cap_waits_while_the_base_fee_is_above_it_and_is_never_signed_above_it():
+    pox, token = "0x" + "B1" * 20, "0x" + "C1" * 20
+    world = _world(("POLYGON", "AMOY"), {"pox": pox, "token": token}, 80002, base_fee=50 * 10 ** 9)
+    cap = 45 * 10 ** 9
+    start = world.clock.now
+
+    def lower(now):
+        if now - start >= 60:
+            world.chain.base_fee = 40 * 10 ** 9
+
+    world.clock.waits.append(lower)
+    world.sender.send(_add(world)._replace(fee_cap=cap))
+    [signed] = _ours(world)
+    assert world.chain.transactions[signed]["max_fee"] == cap and _requests(world) == 1
+    assert world.clock.now - start >= 60
+
+
+def test_a_legacy_gas_price_above_a_sends_fee_cap_is_refused_and_nothing_is_sent():
+    world = _world()
+    with pytest.raises(SendRefused) as refused:
+        world.sender.send(_add(world)._replace(fee_cap=1))
+    assert "above the order's cap of 1 wei" in refused.value.reason and _ours(world) == []
+
+
+def test_a_send_that_is_not_sent_again_ends_lost_with_one_transaction():
+    world = _world()
+    _receipts_late(world, blocks=10 ** 6)
+    other = protocolContract(Account.from_key(KEY), "BLOXBERG", "TESTNET")
+    other.provider.provider = world.chain.provider()
+    taken = []
+
+    def take_the_nonce(transaction_hash, handed):
+        if not taken:
+            taken.append(transaction_hash)
+            nonce = world.chain.nonces.get(WALLET.lower(), 0)
+            approval = other.token_contract.functions.approve(NODE, 1).build_transaction(
+                {"from": WALLET, "nonce": nonce, "gas": 60_000, "gasPrice": 3_000_000, "chainId": 8995})
+            signed = Account.sign_transaction(approval, KEY)
+            world.chain.pool["0x" + bytes(signed.hash).hex()] = {
+                "sender": WALLET.lower(), "nonce": nonce, "to": TOKEN, "data": bytes.fromhex(approval["data"][2:]),
+                "max_fee": None, "raw": bytes(signed.raw_transaction)}
+            return {"jsonrpc": "2.0", "id": 1, "result": transaction_hash}
+        return None
+
+    world.chain.send_hooks.append(take_the_nonce)
+    with pytest.raises(SendRefused) as refused:
+        world.sender.send(_add(world)._replace(again=False))
+    assert "it is not sent again" in refused.value.reason
+    assert len(_ours(world)) == 1 and _requests(world) == 0
+
+
 # ---- the reads ----
 
 def test_a_read_at_a_block_a_replica_does_not_hold_is_made_again_at_that_block():

@@ -43,6 +43,9 @@ to its end:
    fee of that base fee, at least 12.5 % above the last, within the ceiling;
    a receipt of any of its hashes lands the send. The wait ends where the run
    ends (`ended()`): errors.RunEndedError naming the hash.
+6. A send of a fee cap (Send.fee_cap) is signed at a gas price at most the
+   cap and is never signed again above it; a send that is not sent again
+   (Send.again False) ends lost with SendRefused.
 """
 import threading
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
@@ -80,11 +83,18 @@ T2 = "{what}: transaction {hash} has no receipt after {s} s; it is waited for an
 class Send(NamedTuple):
     """A purpose: its text, the call that serves it, whether it stands at a
     block, and the depth the wallet's count and the effect are judged at
-    where no receipt decides (0: the head)."""
+    where no receipt decides (0: the head). `fee_cap`, where given, is the
+    highest gas price the purpose takes (an order's gasPriceCapWei): on a
+    network whose fees follow EIP-1559 its maxFeePerGas is at most the cap,
+    and it is waited for while the newest base fee is above the cap; a
+    gasPrice above it is SendRefused. `again` False: a purpose judged lost
+    is SendRefused and not sent again."""
     what: str
     build: Callable[[], Any]
     effect: Callable[[int], Any]
     depth: Any = 0
+    fee_cap: Optional[int] = None
+    again: bool = True
 
 
 class Landed(NamedTuple):
@@ -168,6 +178,9 @@ class Sender:
                 self._close(opened)
             if landed is not None:
                 return landed
+            if not send.again:
+                raise SendRefused(send.what, f"transaction {opened.signed[-1][0]} was lost: another transaction took "
+                                             "its nonce, and it is not sent again")
         raise SendRefused(send.what, f"it was lost {NEXT_NONCE_ATTEMPTS} times")
 
     def _ensure_running(self, transaction_hash: Optional[str] = None) -> None:
@@ -227,7 +240,7 @@ class Sender:
         self.contract._refuse_retired()
         function = send.build()
         gas = self._estimate(send, function)
-        fee = self.contract.fee_fields()
+        fee = self._capped(send, self.contract.fee_fields())
         least = 0
         for _ in range(NEXT_NONCE_ATTEMPTS):
             self._ensure_running()
@@ -243,6 +256,30 @@ class Sender:
             self._close(opened)
             least = opened.nonce + 1
         raise SendRefused(send.what, f"another transaction held each of {NEXT_NONCE_ATTEMPTS} nonces")
+
+    def _capped(self, send: Send, fee: dict) -> dict:
+        """The fee fields `fee` under the send's fee_cap: a gasPrice above it
+        SendRefused; a maxFeePerGas lowered to it, the priority fee at most
+        it, waited for every POLL_SECONDS while the newest base fee is above
+        the cap."""
+        cap = send.fee_cap
+        if cap is None:
+            return fee
+        if "gasPrice" in fee:
+            if fee["gasPrice"] > cap:
+                raise SendRefused(send.what, f"the network's gas price of {fee['gasPrice']} wei is above the "
+                                             f"order's cap of {cap} wei")
+            return fee
+        while True:
+            self._ensure_running()
+            try:
+                base_fee = self.reads.head().base_fee
+            except (NotHeld,) + UNANSWERED:
+                base_fee = None
+            if base_fee is not None and base_fee <= cap:
+                return dict(fee, maxFeePerGas=min(fee["maxFeePerGas"], cap),
+                            maxPriorityFeePerGas=min(fee["maxPriorityFeePerGas"], cap))
+            self.clock.sleep(POLL_SECONDS)
 
     def _hand_over(self, send: Send, transaction_hash: str, raw: bytes, first: bool) -> bool:
         """Hands `raw` to the node: True once a node may hold it, False where
@@ -365,7 +402,8 @@ class Sender:
             if fee is not None:
                 least = -(-last_fee * FEE_STEP[0] // FEE_STEP[1])
                 fee["maxFeePerGas"] = max(fee["maxFeePerGas"], least)
-                if fee["maxFeePerGas"] <= self.contract.fee_ceiling()[0]:
+                if fee["maxFeePerGas"] <= self.contract.fee_ceiling()[0] and (
+                        send.fee_cap is None or fee["maxFeePerGas"] <= send.fee_cap):
                     transaction_hash, raw, _ = self._sign(send.build(), opened, fee)
                     self._hand_over(send, transaction_hash, raw, first=False)
                     opened.rehanded_at = now

@@ -20,7 +20,7 @@ from .errors import (FeeCeilingError, install_web3_friendly_prefix_filter, raw_r
 from .contract.operation.imageRegistryContract import ImageRegistryContract
 from .contract.operation.protocolContract import deployment, protocolContract
 from .contract.operation.esrContract import ESRContract
-from .contract.abi.keySetAbi import POX_APPROVALS_ABI
+from .contract.abi.keySetAbi import APPROVALS_ABI, POX_APPROVALS_ABI
 from .chain_reads import (ChainReads, Clock, Highest, NotHeld, challenge_of, request_of,
                           request_strings as request_strings_of)
 from . import request_terms, result_report, stored_result
@@ -82,6 +82,23 @@ STARTED_LATE = "The program started {s} s after the order's start was recorded."
 SAVES_STAND = ("The order's session holds rows on the chain: its saves stand, and the task is not sent again.")
 LARGE_FILES_KEPT = ("The order's files are above the bound the validators check, so a fault of their delivery is "
                     "the requester's: the task is not sent again.")
+KEYS_NOT_HELD = ("The keys of request {id} are not in {location}: its result could not be opened. Attach where "
+                 "they are, or cancel_request({id}).")
+FILE_NOT_SERVED = ("The file {cid} of request {id} is served by no endpoint (the caller's IPFS API, the network's "
+                   "gateway, the public one): nothing is approved. cancel_request({id}) returns its escrow.")
+TERMINATED = ("Order {order} is terminated: its result counts the hours served, at least one once it started, "
+              "and the rest of its escrow returns to your balance inside the PoX with the validators' verdict.")
+MONEY_BACK = ("The unused escrow returns to your balance inside the PoX when the validators judged the order; the "
+              "next request draws on it, withdraw() takes it out.")
+# The settlement outcomes of an order (settlementOutcome, settlementOf).
+OUTCOMES = {0: "not judged yet", 1: "validated", 2: "invalidated", 3: "expired", 4: "rejected", 5: "reclaimed"}
+OUTCOME_RECLAIMED = 5
+VALIDATORS_JUDGE = "The validators judge this order: it ended without a result."
+VERDICT_HELD = "the approvals contract holds a sealed verdict of the order: it is waited for."
+EXPIRY_OFF = ("Order {order} has no result at its deadline, and the setting expire_orders is off: the order stays "
+              "live, and nothing was sent for it.")
+EXPIRED = ("Order {order} has expired: it ended without a result, and its escrow, less the fixed pay of the notice "
+           "and the expiry, is in the balance inside the PoX{refund}.")
 RESENT_UNCOVERED = ("The task is sent again as a new request with an escrow of its own before the first order's "
                     "comes back with the validators' verdict, and the wallet does not cover it")
 # The readings of a stored result under which its signer and its tag stand,
@@ -350,6 +367,9 @@ class EthernityCloudRunner:
         # Whether the task in hand's sealed payload or input is above the
         # bound of a file the validators check (_seal_artefact).
         self._large_files = False
+        # Whether the runner expires an order of its own past its deadline
+        # (set_expire_orders).
+        self.expire_orders = True
         # The run in progress: the run() whose thread is at work, or the
         # run_session() or attach_session() call under way; None otherwise.
         self._run: Optional[_Run] = None
@@ -638,6 +658,11 @@ class EthernityCloudRunner:
                                                             self.contracts))
                 if not rpc_answers(self.contract.get_provider()):
                     raise ConnectionError("Failed to connect to Web3 provider.")
+    def set_expire_orders(self, on: bool) -> None:
+        """Whether a wait for a result expires the order past its deadline
+        (on by default): with it off the wait ends there and names the order
+        as live."""
+        self.expire_orders = bool(on)
     def set_order_wait(self, seconds: float) -> None:
         """How long a task waits for a node to place an order on its DO
         request before the request is cancelled and its escrow returned
@@ -1345,15 +1370,19 @@ class EthernityCloudRunner:
         CANCELED with no result (head, result_block 0 and its
         settlementOutcome at that block); None where the run stopped. A
         status below one already read is a replica behind and is passed
-        over."""
+        over. A PROCESSING order past its deadline is expired (_overdue,
+        _expire) where expire_orders is on; with it off the wait ends with
+        RequestError naming the order as live."""
         pox = self.contract.pox_contract
-        status, told = Highest(), False
+        status, told, figures, past, judged, held = Highest(), False, None, None, False, False
         while self.is_running():
             head = self._polled(reads.head)
-            read_status, started, (result_at, result_block) = self._polled(lambda: (
+            read_status, started, (result_at, result_block), terminated, session = self._polled(lambda: (
                 int(reads.call_at(head.number, pox.functions.getOrderStatus(order_id))),
                 int(reads.call_at(head.number, pox.functions.orderStartedAt(order_id))),
-                tuple(int(v) for v in reads.call_at(head.number, pox.functions.orderResultAt(order_id)))))
+                tuple(int(v) for v in reads.call_at(head.number, pox.functions.orderResultAt(order_id))),
+                int(reads.call_at(head.number, pox.functions.orderTerminatedAt(order_id))),
+                reads.call_at(head.number, pox.functions.sessionOf(order_id))))
             if read_status < status.keep(read_status):
                 self._clock.sleep(CHAIN_POLL_SECONDS)
                 continue
@@ -1367,8 +1396,140 @@ class EthernityCloudRunner:
                 outcome = int(self._polled(lambda: reads.call_at(head.number,
                                                                  pox.functions.settlementOutcome(order_id))))
                 return SimpleNamespace(head=head.number, result_at=0, result_block=0, outcome=outcome)
+            if read_status == request_terms.ORDER_PROCESSING and not result_block:
+                figures = figures or self._polled(lambda: self._end_figures(reads, head.number, order_id))
+                due, late_at, holds_row = self._overdue(figures, started, terminated, int(session[8]))
+                if head.timestamp >= due:
+                    if not self.expire_orders:
+                        raise self._request_failed(EXPIRY_OFF.format(order=order_id),
+                                                   f"attach_task({order_id}) waits for it again")
+                    if holds_row and late_at is not None and head.timestamp < late_at:
+                        if not judged:
+                            judged = True
+                            self.logger.warning(f"Order {order_id}: {VALIDATORS_JUDGE}")
+                    else:
+                        past = past if past is not None and past[0] == due else (due, head.timestamp)
+                        if head.timestamp >= past[1] + CANCEL_AFTER_SECONDS:
+                            if self._polled(lambda: self._verdict_held(reads, head.number, order_id)):
+                                if not held:
+                                    held = True
+                                    self.logger.info(f"Order {order_id}: {VERDICT_HELD}")
+                            else:
+                                late = late_at is not None and head.timestamp >= late_at
+                                self._expire(reads, order_id, figures, due, late)
             self._clock.sleep(CHAIN_POLL_SECONDS)
         return None
+
+    def _end_figures(self, reads: ChainReads, block: int, order_id: int) -> SimpleNamespace:
+        """What the deadlines of order `order_id` are made of, read at
+        `block`: orderApprovedAt and the start time-out frozen on it
+        (orderDeclared), orderPlacedAt and its request's hours, the pricing's
+        epochSeconds and hasBaseFee(), the end terms' noticeSeconds and
+        judgingSeconds, the order's gasPriceCapWei (orderTerms)."""
+        pox = self.contract.pox_contract
+        terms = self._terms_reads()
+        request_id = int(reads.call_at(block, pox.functions._getOrder(order_id))[2])
+        end_terms = reads.call_at(block, pox.functions.endTerms())
+        return SimpleNamespace(
+            approved_at=int(reads.call_at(block, pox.functions.orderApprovedAt(order_id))),
+            start_timeout=int(reads.call_at(block, pox.functions.orderDeclared(order_id))[2]),
+            placed_at=int(reads.call_at(block, pox.functions.orderPlacedAt(order_id))),
+            seconds=int(reads.call_at(block, pox.functions.getDORequestStamp(request_id))[4]),
+            epoch_seconds=int(terms.params(block)[10]),
+            has_base_fee=bool(reads.call_at(block, terms.pricing.functions.hasBaseFee())),
+            notice_seconds=int(end_terms[1]), judging_seconds=int(end_terms[2]),
+            gas_cap=int(reads.call_at(block, pox.functions.orderTerms(order_id))[3]))
+
+    @staticmethod
+    def _overdue(figures: SimpleNamespace, started: int, terminated: int, last_output_at: int) -> tuple:
+        """(due, late_at, holds_row) of a PROCESSING order, as the PoX counts
+        them (_due, _resultDue, _requireOverdue, _lateEnd): due, with no start,
+        the second after its approval plus its start time-out; with one, its
+        result's deadline, the earlier of its end and its termination plus
+        the epoch. late_at, where judgingSeconds is not 0, the deadline plus
+        it, from which an expiry needs no notice and no gas test; holds_row,
+        whether the session holds an output row, which the PoX does not
+        expire before late_at (its validators judge it)."""
+        if not started:
+            due = figures.approved_at + figures.start_timeout + 1
+        else:
+            due = figures.placed_at + figures.seconds + figures.epoch_seconds
+            if terminated and terminated + figures.epoch_seconds < due:
+                due = terminated + figures.epoch_seconds
+        late_at = due + figures.judging_seconds if figures.judging_seconds else None
+        return due, late_at, last_output_at != 0
+
+    def _approvals(self):
+        """The approvals contract the PoX names (verify_protocol), None for
+        none."""
+        named = self.release_contracts or self.verify_protocol()
+        if int(named["approvals"], 16) == 0:
+            return None
+        return self.contract.get_provider().eth.contract(address=Web3.to_checksum_address(named["approvals"]),
+                                                         abi=APPROVALS_ABI)
+
+    def _verdict_held(self, reads: ChainReads, block: int, order_id: int) -> bool:
+        """Whether the approvals contract holds a sealed verdict of order
+        `order_id` at `block` (verdictHeld); False where the PoX names none."""
+        approvals = self._approvals()
+        return approvals is not None and bool(reads.call_at(block, approvals.functions.verdictHeld(order_id)))
+
+    def _expire(self, reads: ChainReads, order_id: int, figures: SimpleNamespace, due: int, late: bool) -> None:
+        """The expiry of order `order_id`, overdue at `due`: on a chain with a
+        base fee and before its late end, a notice first (_notice) and the
+        expiry noticeSeconds after it, both within the order's
+        gasPriceCapWei; else the expiry alone, at any gas price. Its effect is
+        the order CANCELED. _order_end sends none while the approvals
+        contract holds a sealed verdict of it; a refusal of "verdict held" or "order not live"
+        (another ended it) is no error: the wait reads the order again. Told:
+        EXPIRED, with the refund the OrderExpired log states."""
+        pox = self.contract.pox_contract
+        head = self._polled(reads.head)
+        bounded = figures.has_base_fee and not late
+        cap = (figures.gas_cap or None) if bounded else None
+        if bounded:
+            noticed_at = self._notice(reads, order_id, due, cap)
+            if noticed_at is None or head.timestamp < noticed_at + figures.notice_seconds + CANCEL_AFTER_SECONDS:
+                return
+        try:
+            landed = self._sends().send(Send(
+                f"The expiry of order {order_id}", lambda: pox.functions.expire(order_id),
+                lambda block: int(reads.call_at(block, pox.functions.getOrderStatus(order_id)))
+                == request_terms.ORDER_CANCELED, fee_cap=cap))
+        except (SendRefused, SendReverted) as refused:
+            self.logger.info(f"The expiry of order {order_id} was refused ({refused.reason}); the order is read "
+                             "again.")
+            return
+        refund = None
+        if landed.receipt is not None:
+            logs = pox.events.OrderExpired().process_receipt(landed.receipt, errors=DISCARD)
+            refund = int(logs[0]["args"]["refundWei"]) if logs else None
+        self.logger.warning(EXPIRED.format(order=order_id, refund="" if refund is None else f" of {refund} wei"))
+
+    def _notice(self, reads: ChainReads, order_id: int, due: int, cap: Optional[int]) -> Optional[int]:
+        """The time of the notice of order `order_id` at or after its deadline
+        `due`: the block time of its OrderNoticed log, this wallet's notice
+        sent where none stands (within `cap`); None where none is read yet.
+        A notice refused because one stands ("order noticed") is another's,
+        found by its log."""
+        pox = self.contract.pox_contract
+        head = self._polled(reads.head)
+        first = request_terms.block_at_time(reads, due, head)
+
+        def noticed(block: int) -> Optional[int]:
+            logs = pox.events.OrderNoticed.get_logs(from_block=first, to_block=block,
+                                                    argument_filters={"orderId": order_id})
+            return int(reads.block(int(logs[-1]["blockNumber"])).timestamp) if logs else None
+
+        at = self._polled(lambda: noticed(head.number))
+        if at is not None:
+            return at
+        try:
+            self._sends().send(Send(f"The notice of order {order_id}", lambda: pox.functions.notice(order_id),
+                                    lambda block: noticed(block) is not None, fee_cap=cap))
+        except (SendRefused, SendReverted) as refused:
+            self.logger.info(f"The notice of order {order_id} was refused ({refused.reason}).")
+        return self._polled(lambda: noticed(self._polled(reads.head).number))
 
     def _stored_of(self, reads: ChainReads, order_id: int, block: int, head: int) -> Tuple[bytes, str]:
         """(the stored result, its transaction's hash): the bytes of the one
@@ -1442,13 +1603,244 @@ class EthernityCloudRunner:
             return self._add_request([image_metadata, code_metadata, input_metadata, node])
         finally:
             self._task_blobs = None
-    def attach_task(self, order_id: int) -> Optional[Dict[str, Any]]:
-        """Attach to an existing task."""
-        self.order_id = order_id
-        self.order = self.protocol_contract.caller()._getOrder(self.order_id)
-        self.do_request = self.order[2]  # Assuming request_id is at index 2
-        result = self.get_result_from_order(self.order_id)
-        return result if result else None
+    def attach_task(self, order_id: Optional[int] = None, request_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        """Goes on with a task of this wallet from where its request stands,
+        and never sends the task again: it does not hold its code. Of
+        `order_id`, or of `request_id` for a request without an order. Before
+        anything is approved, read at one block: the request's strings
+        (DORequestData in its createdBlock); the keys the key store gives
+        under field 4 of its metadata1 (else RequestError, KEYS_NOT_HELD);
+        each CID its strings name served by the storage, the first bytes read
+        (IPFSClient.serves; else RequestError, FILE_NOT_SERVED). Then: a
+        request AVAILABLE waits for a node (check_order_for_task); an OPEN
+        order is approved (approve_task), or, where its end lies too near to
+        run (APPROVAL_MARGIN_SECONDS past its start time-out), rejected and
+        its request cancelled (NoNodeError); a PROCESSING or ended order's
+        result is read (get_result_from_order). The call holds the runner's
+        lock and is its run in progress, as attach_session() is. ValueError
+        for neither or both ids and for an order or a request of another
+        wallet; RuntimeError (NOT_CONNECTED) on a runner without a protocol
+        contract; RequestError for a request canceled already."""
+        if (order_id is None) == (request_id is None):
+            raise ValueError("attach_task takes an order_id or a request_id, one of them")
+        if self.contract is None:
+            raise RuntimeError(NOT_CONNECTED.format(call="attach_task()"))
+        with self._run_lock:
+            self._await_closed_run("attach_task()")
+            if self._run is not None:
+                raise RuntimeError("A task is already running.")
+            with self._submission():
+                self.running = True
+                try:
+                    return self._attached(order_id, request_id)
+                finally:
+                    self.running = bool(self._sessions)
+
+    def _attached(self, order_id: Optional[int], request_id: Optional[int]) -> Optional[Dict[str, Any]]:
+        """attach_task's work in the run it holds."""
+        pox, reads = self.contract.pox_contract, self._chain()
+        wallet = self.signer.address.lower()
+        head = self._polled(reads.head)
+        if order_id is not None:
+            order = self._polled(lambda: reads.call_at(head.number, pox.functions._getOrder(order_id)))
+            request_id, owner = int(order[2]), str(order[0])
+        else:
+            owner = str(self._polled(lambda: reads.call_at(head.number, pox.functions._getDORequest(request_id)))[0])
+        if owner.lower() != wallet:
+            raise ValueError(f"Request {request_id} is not of this wallet ({self.signer.address}).")
+        strings = self._polled(lambda: request_strings_of(reads, pox, request_id, head.number))
+        challenge = challenge_of(strings[0])
+        keys = self._found_keys(challenge)
+        if keys is None:
+            location = getattr(self.key_store, "location", lambda: "the key store")()
+            raise RequestError(KEYS_NOT_HELD.format(id=request_id, location=location), request_id, order_id)
+        gateway = getattr(self.network_config, "IPFS_GATEWAY", None) or ETHERNITY_GATEWAY
+        files = [challenge] + [str(text).split(":")[1] for text in strings[1:3]
+                               if len(str(text).split(":")) > 1 and str(text).split(":")[1]]
+        for cid in files:
+            if not self.storage().serves(cid, gateway):
+                raise RequestError(FILE_NOT_SERVED.format(cid=cid, id=request_id), request_id, order_id)
+        self.do_request, self.request_keys, self.challenge_ipfs_hash = request_id, keys, challenge
+        request = {"challenge_cid": challenge}
+        status = int(self._polled(lambda: reads.call_at(head.number, pox.functions.getDORequestStamp(request_id)))[9])
+        if status == request_terms.REQUEST_CANCELED:
+            raise RequestError(f"Request {request_id} is canceled; its escrow is in your balance inside the PoX.",
+                               request_id, order_id)
+        booked, booked_id = self._polled(lambda: reads.call_at(head.number, pox.functions.orderOfDORequest(request_id)))
+        if not booked:
+            if not self.check_order_for_task():
+                return None
+        else:
+            self.order_id = int(booked_id)
+        order_status = int(self._polled(lambda: reads.call_at(
+            self._polled(reads.head).number, pox.functions.getOrderStatus(self.order_id))))
+        if order_status == request_terms.ORDER_OPEN:
+            if self._too_late(reads, self.order_id):
+                self._reject(self.order_id)
+                self._cancel_available(request_id)
+                raise NoNodeError(f"Order {self.order_id} ends too near to run: it is rejected, and request "
+                                  f"{request_id} was cancelled; its escrow is in your balance inside the PoX.",
+                                  request_id, self.order_id)
+            if not self.approve_task():
+                return None
+        return self.get_result_from_order(self.order_id, keys, request)
+
+    def _too_late(self, reads: ChainReads, order_id: int) -> bool:
+        """Whether OPEN order `order_id`'s end, orderPlacedAt plus its
+        request's hours, lies less than its start time-out and
+        APPROVAL_MARGIN_SECONDS ahead of the head's time (approve_task)."""
+        pox = self.contract.pox_contract
+        head = self._polled(reads.head)
+        placed, declared, request_id = self._polled(lambda: (
+            int(reads.call_at(head.number, pox.functions.orderPlacedAt(order_id))),
+            reads.call_at(head.number, pox.functions.orderDeclared(order_id)),
+            int(reads.call_at(head.number, pox.functions._getOrder(order_id))[2])))
+        seconds = int(self._polled(lambda: reads.call_at(head.number,
+                                                         pox.functions.getDORequestStamp(request_id)))[4])
+        return placed + seconds < head.timestamp + int(declared[2]) + APPROVAL_MARGIN_SECONDS
+
+    def terminate_order(self, order_id: int) -> bool:
+        """Terminates order `order_id` of this wallet while it is PROCESSING
+        (terminateOrder, its effect orderTerminatedAt not 0): its result
+        counts the hours served, at least one once it started (TERMINATED).
+        True once terminated, or where it is already. RequestError for an
+        order of another wallet or one not PROCESSING, and for a refusal;
+        RuntimeError (NOT_CONNECTED) on a runner without a protocol
+        contract."""
+        if self.contract is None:
+            raise RuntimeError(NOT_CONNECTED.format(call="terminate_order()"))
+        pox, reads = self.contract.pox_contract, self._chain()
+        head = self._polled(reads.head)
+        order, status, terminated = self._polled(lambda: (
+            reads.call_at(head.number, pox.functions._getOrder(order_id)),
+            int(reads.call_at(head.number, pox.functions.getOrderStatus(order_id))),
+            int(reads.call_at(head.number, pox.functions.orderTerminatedAt(order_id)))))
+        if str(order[0]).lower() != self.signer.address.lower():
+            raise RequestError(f"Order {order_id} is not of this wallet: nothing was sent.", int(order[2]), order_id)
+        if terminated:
+            return True
+        if status != request_terms.ORDER_PROCESSING:
+            raise RequestError(f"Order {order_id} is not running (status {status}): nothing was sent.",
+                               int(order[2]), order_id)
+        try:
+            self._sends().send(Send(f"The termination of order {order_id}",
+                                    lambda: pox.functions.terminateOrder(order_id),
+                                    lambda block: int(reads.call_at(block, pox.functions.orderTerminatedAt(order_id)))
+                                    != 0))
+        except (SendRefused, SendReverted) as refused:
+            raise RequestError(f"The termination of order {order_id} was refused ({refused.reason}).",
+                               int(order[2]), order_id) from refused
+        self.logger.warning(TERMINATED.format(order=order_id))
+        return True
+
+    def settlement(self, order_id: int) -> Dict[str, Any]:
+        """What was decided of order `order_id`, read at one block: the
+        reader's settlementOf (hours_billed, work_wei, fees_wei,
+        chain_paid_wei, refund_wei, outcome: 0 not judged yet, its figures
+        then those a verdict that pays would give, 1 validated, 2
+        invalidated, 3 expired, 4 rejected, 5 reclaimed) and the PoX's
+        verdictOf (verdict_word, the low 24 bits of the verdict's word, and
+        judged_at, its time; 0 and 0 for none). Nothing is sent."""
+        if self.contract is None:
+            raise RuntimeError(NOT_CONNECTED.format(call="settlement()"))
+        terms, reads = self._terms_reads(), self._chain()
+        head = self._polled(reads.head)
+        (hours, work, fees, chain_paid, refund, outcome), (word, judged_at) = self._polled(lambda: (
+            reads.call_at(head.number, terms.reader.functions.settlementOf(order_id)),
+            reads.call_at(head.number, self.contract.pox_contract.functions.verdictOf(order_id))))
+        return {"order_id": order_id, "hours_billed": int(hours), "work_wei": int(work), "fees_wei": int(fees),
+                "chain_paid_wei": int(chain_paid), "refund_wei": int(refund), "outcome": int(outcome),
+                "outcome_name": OUTCOMES.get(int(outcome), str(outcome)), "verdict_word": int(word),
+                "judged_at": int(judged_at)}
+
+    def ledger_balance(self) -> int:
+        """The wallet's balance inside the PoX (balanceOfLedger), in wei, at
+        the head: what refunds and cancels credit and the next request draws
+        on first."""
+        if self.contract is None:
+            raise RuntimeError(NOT_CONNECTED.format(call="ledger_balance()"))
+        reads = self._chain()
+        head = self._polled(reads.head)
+        return int(self._polled(lambda: reads.call_at(
+            head.number, self.contract.pox_contract.functions.balanceOfLedger(self.signer.address))))
+
+    def withdraw(self, amount_wei: Optional[int] = None) -> int:
+        """Takes `amount_wei` of the wallet's balance inside the PoX out to
+        the wallet (withdraw), all of it where None is given; the amount
+        withdrawn, 0 with nothing sent for a balance of 0. ValueError for an
+        amount above the balance or of another form, before anything is
+        sent; a withdrawal judged lost is not sent again (sends.SendRefused)."""
+        if self.contract is None:
+            raise RuntimeError(NOT_CONNECTED.format(call="withdraw()"))
+        if amount_wei is not None and (not isinstance(amount_wei, int) or isinstance(amount_wei, bool)
+                                       or amount_wei < 1):
+            raise ValueError(f"amount_wei is a whole number of wei of 1 or more, not {amount_wei!r}")
+        pox, wallet = self.contract.pox_contract, self.signer.address
+        reads = self._chain()
+        balance = self.ledger_balance()
+        amount = balance if amount_wei is None else amount_wei
+        if amount > balance:
+            raise ValueError(f"The balance inside the PoX holds {balance} wei, less than {amount}: nothing was sent.")
+        if amount == 0:
+            return 0
+        self._sends().send(Send(f"The withdrawal of {amount} wei", lambda: pox.functions.withdraw(amount),
+                                lambda block: int(reads.call_at(block, pox.functions.balanceOfLedger(wallet)))
+                                <= balance - amount, again=False))
+        self.logger.info(f"{amount} wei of the balance inside the PoX are withdrawn to {wallet}.")
+        return amount
+
+    def reclaim(self, order_id: int) -> Dict[str, Any]:
+        """Takes back the whole escrow of order `order_id`, CLOSED with a
+        result no verdict judged within the end terms' judgingSeconds
+        (reclaim, by anyone, its effect settlementOutcome 5); waits while the
+        approvals contract holds a sealed verdict of it, which then decides.
+        The order's settlement once it is reclaimed or judged. RequestError
+        for an order not CLOSED with no outcome, where the end terms set no
+        judging time-out, and before its time, naming it; nothing is sent
+        then."""
+        if self.contract is None:
+            raise RuntimeError(NOT_CONNECTED.format(call="reclaim()"))
+        pox, reads = self.contract.pox_contract, self._chain()
+        told = False
+        while True:
+            head = self._polled(reads.head)
+            status, outcome, (result_at, _), end_terms, held = self._polled(lambda: (
+                int(reads.call_at(head.number, pox.functions.getOrderStatus(order_id))),
+                int(reads.call_at(head.number, pox.functions.settlementOutcome(order_id))),
+                reads.call_at(head.number, pox.functions.orderResultAt(order_id)),
+                reads.call_at(head.number, pox.functions.endTerms()),
+                self._verdict_held(reads, head.number, order_id)))
+            if outcome != 0 and told:
+                return self.settlement(order_id)
+            if status != request_terms.ORDER_CLOSED or outcome != 0:
+                raise RequestError(f"Order {order_id} is not closed with a result no verdict judged (status "
+                                   f"{status}, outcome {outcome}): nothing was sent.", None, order_id)
+            judging = int(end_terms[2])
+            if judging == 0:
+                raise RequestError("The end terms of this PoX set no judging time-out: no order is reclaimed. "
+                                   "Nothing was sent.", None, order_id)
+            opens = int(result_at) + judging
+            if head.timestamp < opens:
+                raise RequestError(f"Order {order_id} is reclaimable from {opens}, its result's time and the "
+                                   f"judging time-out of {judging} s, {opens - head.timestamp} s from now: nothing "
+                                   "was sent.", None, order_id)
+            if held:
+                if not told:
+                    told = True
+                    self.logger.info(f"Order {order_id}: {VERDICT_HELD}")
+                self._clock.sleep(CHAIN_POLL_SECONDS)
+                continue
+            try:
+                self._sends().send(Send(f"The reclaim of order {order_id}", lambda: pox.functions.reclaim(order_id),
+                                        lambda block: int(reads.call_at(block, pox.functions.settlementOutcome(
+                                            order_id))) == OUTCOME_RECLAIMED))
+            except (SendRefused, SendReverted) as refused:
+                self.logger.info(f"The reclaim of order {order_id} was refused ({refused.reason}); the order is "
+                                 "read again.")
+                told = True
+                self._clock.sleep(CHAIN_POLL_SECONDS)
+                continue
+            return self.settlement(order_id)
     def _chain(self) -> ChainReads:
         return ChainReads(self.contract.get_provider(), self._clock, self._ended_run)
 
@@ -1653,8 +2045,8 @@ class EthernityCloudRunner:
                 self._reject(int(order_id))
                 continue
             if order_status == request_terms.ORDER_PROCESSING:
-                raise RequestError(f"Request {request_id}'s order {order_id} is running: the PoX's "
-                                   f"terminateOrder({order_id}) ends it, cancel_request does not.", request_id,
+                raise RequestError(f"Request {request_id}'s order {order_id} is running: "
+                                   f"terminate_order({order_id}) ends it, cancel_request does not.", request_id,
                                    int(order_id))
             raise RequestError(f"Request {request_id}'s order {order_id} has ended (status {order_status}): the "
                                "request is not cancelled.", request_id, int(order_id))
@@ -2387,6 +2779,7 @@ class EthernityCloudRunner:
                 self.result = result
             elif event == ECEvent.FINISHED:
                 self._finish("Task completed successfully.")
+                self.logger.warning(MONEY_BACK)
             self.processed_events.append(event.name)
     def run_session(
         self,

@@ -197,9 +197,9 @@ def row_of(reading: Optional[str], code: Optional[int], sl_class: Optional[int],
 def told(row: Optional[Row], order_id: int, code: Optional[int], name: Optional[str]) -> str:
     """What the runner tells of an order's end by its row."""
     head = f"Order {order_id}" + ("" if code is None else f", task code {code} ({name})")
+    decided = (f"The validators' verdict decides what is paid: settlement({order_id}) reads it (the PoX's "
+               "verdictOf and the reader's settlementOf).")
     if row is None:
-        return (f"{head}: this release holds no row of the code; the validators' verdict decides what is paid "
-                "(verdictOf and settlementOf of the order).")
+        return f"{head}: this release holds no row of the code. {decided}"
     again = "The task is sent again as a new request." if row.sent_again else "The task is not sent again."
-    return (f"{head}: {row.sentence} It lies with {row.lies_with}; the order is {row.pays}. {again} The "
-            "validators' verdict decides what is paid (verdictOf and settlementOf of the order).")
+    return f"{head}: {row.sentence} It lies with {row.lies_with}; the order is {row.pays}. {again} {decided}"

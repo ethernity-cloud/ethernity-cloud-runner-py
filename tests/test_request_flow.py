@@ -466,7 +466,7 @@ def test_cancel_request_of_a_request_a_node_books_between_the_rejection_and_the_
 def test_cancel_request_refuses_a_request_whose_order_runs(monkeypatch):
     w = _world(monkeypatch)
     assert _run(w)["status"] == "SUCCESS"
-    with pytest.raises(runner_module.RequestError, match=r"the PoX's terminateOrder\(0\) ends it") as refused:
+    with pytest.raises(runner_module.RequestError, match=r"terminate_order\(0\) ends it") as refused:
         w.runner.cancel_request(0)
     assert (refused.value.do_request_id, refused.value.order_id) == (0, 0)
 

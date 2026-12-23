@@ -143,7 +143,7 @@ def test_each_code_of_the_table_has_its_row_and_37_none():
 def test_what_is_told_names_the_row_and_the_verdict_and_never_a_refund_in_full():
     for row in ROWS:
         text = told(row, 7, 40, "CAS_ATTESTATION_FAULT")
-        assert row.sentence in text and row.lies_with in text and "verdictOf and settlementOf" in text
+        assert row.sentence in text and row.lies_with in text and "settlement(7) reads it" in text
         assert "refunded in full" not in text
         assert ("sent again as a new request" in text) == row.sent_again
         if not row.paid and row.pays.startswith("refunded"):
