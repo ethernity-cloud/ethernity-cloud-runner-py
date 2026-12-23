@@ -249,37 +249,36 @@ class protocolContract:
         network sends at the entry's GAS_PRICE and reads no ceiling."""
         if nonce is None:
             nonce = self.provider.eth.get_transaction_count(self.signer.address, "pending")
+        return {"nonce": nonce, "chainId": self.chain_id, "from": self.signer.address, **self.fee_fields()}
 
-        if self.network_config.EIP1559 == True:
-            ceiling, source = self.fee_ceiling()
-            latest_block = self.provider.eth.get_block("latest")
-            max_fee_per_gas = int(latest_block.baseFeePerGas * 1.1) + self.provider.to_wei(self.network_config.MAX_PRIORITY_FEE_PER_GAS, self.network_config.GAS_PRICE_MEASURE) # 10% increase in previous block gas price + priority fee
-            if max_fee_per_gas > ceiling:
-                priority_fee = self.provider.to_wei(self.network_config.MAX_PRIORITY_FEE_PER_GAS, self.network_config.GAS_PRICE_MEASURE)
-                raise FeeCeilingError(
-                    f"The network's base fee is {_gwei(latest_block.baseFeePerGas)} gwei; the maxFeePerGas "
-                    f"computed for the transaction, {_gwei(max_fee_per_gas)} gwei (the base fee plus 10 %, "
-                    f"plus the priority fee of {_gwei(priority_fee)} gwei), is above the fee ceiling of "
-                    f"{_gwei(ceiling)} gwei ({source}), so the transaction was not sent. To send at this fee, "
-                    "raise the ceiling with EthernityCloudRunner.set_max_fee_per_gas(gwei) or, where that was "
-                    f"not called, with the environment variable {MAX_FEE_PER_GAS_ENV} (a whole number of gwei).")
+    def priority_fee(self) -> int:
+        """The entry's MAX_PRIORITY_FEE_PER_GAS in wei."""
+        return self.provider.to_wei(self.network_config.MAX_PRIORITY_FEE_PER_GAS, self.network_config.GAS_PRICE_MEASURE)
 
-            transaction_options = {
-                "type": "0x2",
-                "nonce": nonce,
-                "chainId": self.chain_id,
-                "from": self.signer.address,
-                'maxFeePerGas': max_fee_per_gas,
-                'maxPriorityFeePerGas': self.provider.to_wei(self.network_config.MAX_PRIORITY_FEE_PER_GAS, self.network_config.GAS_PRICE_MEASURE),
-            }
-        else:
-            transaction_options = {
-                "nonce": nonce,
-                "chainId": self.chain_id,
-                "from": self.signer.address,
-                "gasPrice": self.provider.to_wei(self.network_config.GAS_PRICE, self.network_config.GAS_PRICE_MEASURE),
-            }
-        return transaction_options
+    def fee_fields(self, base_fee: Optional[int] = None) -> dict:
+        """The fee fields of a transaction. On a network whose table entry
+        says EIP1559: type "0x2", the priority fee and a maxFeePerGas of
+        int(base fee * 1.1) plus the priority fee, at the base fee
+        `base_fee` or, where none is given, the latest block's; a
+        maxFeePerGas above fee_ceiling() raises FeeCeilingError. Elsewhere
+        the entry's GAS_PRICE, and no ceiling is read."""
+        if self.network_config.EIP1559 != True:
+            return {"gasPrice": self.provider.to_wei(self.network_config.GAS_PRICE,
+                                                     self.network_config.GAS_PRICE_MEASURE)}
+        ceiling, source = self.fee_ceiling()
+        if base_fee is None:
+            base_fee = self.provider.eth.get_block("latest").baseFeePerGas
+        priority_fee = self.priority_fee()
+        max_fee_per_gas = int(base_fee * 1.1) + priority_fee
+        if max_fee_per_gas > ceiling:
+            raise FeeCeilingError(
+                f"The network's base fee is {_gwei(base_fee)} gwei; the maxFeePerGas "
+                f"computed for the transaction, {_gwei(max_fee_per_gas)} gwei (the base fee plus 10 %, "
+                f"plus the priority fee of {_gwei(priority_fee)} gwei), is above the fee ceiling of "
+                f"{_gwei(ceiling)} gwei ({source}), so the transaction was not sent. To send at this fee, "
+                "raise the ceiling with EthernityCloudRunner.set_max_fee_per_gas(gwei) or, where that was "
+                f"not called, with the environment variable {MAX_FEE_PER_GAS_ENV} (a whole number of gwei).")
+        return {"type": "0x2", "maxFeePerGas": max_fee_per_gas, "maxPriorityFeePerGas": priority_fee}
 
 
     def _build_sign_send(self, contract_fn: ContractFunction, gas: int) -> HexStr:

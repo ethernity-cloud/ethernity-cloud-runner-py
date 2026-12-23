@@ -1,0 +1,624 @@
+"""A chain of the test's own behind a web3 provider: blocks the test makes,
+the wallets' nonces, a pool, contracts modelled in Python, and replicas that
+serve the requests, of which one may lag the head, answer every log query
+with an empty list or hold no state of a block. A request goes to the replica
+`route(method)` names (by default the two in turn). The contracts are
+addressed by the fragments of contract/abi/poxAbi.py and keySetAbi.py: a
+call or a transaction is decoded from its selector and runs the model's
+method of the function's name, whose state is kept block by block.
+
+The test's Clock stands for the steady clock: its sleep moves the time and,
+where the chain mines on its own (Chain.every), makes the blocks that time
+holds. Nothing listens on a port."""
+import copy
+import itertools
+
+import requests
+import rlp
+from eth_abi import decode, encode
+from eth_account import Account
+from eth_utils import keccak, to_checksum_address
+from web3 import Web3
+from web3.providers.base import BaseProvider
+
+from ethernity_cloud_runner_py.contract.abi import poxAbi
+from ethernity_cloud_runner_py.contract.abi.keySetAbi import (APPROVALS_ABI, KEY_STORE_ABI, POX_APPROVALS_ABI,
+                                                             VALIDATOR_REGISTRY_ABI)
+
+ESTIMATE = 100_000
+NOT_HELD = "header not found"
+
+
+class Revert(Exception):
+    """A model's refusal: the reason a call or a transaction reverts with."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def type_of(parameter):
+    if parameter["type"].startswith("tuple"):
+        return "(" + ",".join(type_of(c) for c in parameter["components"]) + ")" + parameter["type"][5:]
+    return parameter["type"]
+
+
+def signature_of(fragment):
+    return f"{fragment['name']}({','.join(type_of(p) for p in fragment['inputs'])})"
+
+
+class Clock:
+    """The test's steady clock: monotonic() is `now`, and sleep(s) moves it
+    and calls each of `waits` with the new time."""
+
+    def __init__(self, start=1_000.0):
+        self.now = float(start)
+        self.waits = []
+        self.slept = []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.now += seconds
+        for wait in list(self.waits):
+            wait(self.now)
+
+
+class Replica:
+    """A view of the chain: its head is the chain's less `lag`, or `frozen`
+    where set; `empty_logs` answers every log query with an empty list, and
+    `hides_pool` counts no transaction of the pool in a pending count."""
+
+    def __init__(self, lag=0):
+        self.lag = lag
+        self.frozen = None
+        self.empty_logs = False
+        self.hides_pool = False
+
+
+class Context:
+    """What a model's method is given: the models of the state it runs on,
+    the sender, the block it runs in and its time, and emit(address, event,
+    values) for its logs."""
+
+    def __init__(self, chain, sender, number, timestamp, address, models=None):
+        self.chain = chain
+        self.models = chain.models if models is None else models
+        self.sender = sender
+        self.number = number
+        self.timestamp = timestamp
+        self.address = address
+        self.logs = []
+
+    def emit(self, event, values, address=None):
+        fragment = self.chain.events[event]
+        topics = [keccak(text=signature_of(fragment))]
+        kinds, data = [], []
+        for parameter, value in zip(fragment["inputs"], values):
+            if parameter["indexed"]:
+                topics.append(encode([type_of(parameter)], [value]))
+            else:
+                kinds.append(type_of(parameter))
+                data.append(value)
+        self.logs.append((address or self.address, topics, encode(kinds, data)))
+
+
+class Chain:
+    """The chain `chain_id`, its genesis at the clock's time. `base_fee` is
+    the base fee of each block (None: a chain without one); `every`, where
+    set, the seconds between the blocks the clock's sleeps make."""
+
+    def __init__(self, clock, chain_id=8995, base_fee=None):
+        self.clock = clock
+        self.chain_id = chain_id
+        self.base_fee = base_fee
+        self.models = {}
+        self.functions = {}
+        self.events = {}
+        self.nonces = {}
+        self.pool = {}
+        self.receipts = {}
+        self.transactions = {}
+        self.blocks = []
+        self.replicas = [Replica(), Replica()]
+        self._turn = itertools.cycle([0, 1])
+        self.route = lambda method: next(self._turn)
+        self.served = []
+        self.sent = []
+        # Each is called with the transaction's hash and the count of its hand-overs before it is taken; it
+        # raises what the node raises or returns a JSON-RPC error, and None takes it.
+        self.send_hooks = []
+        # What another party does in the next block: (contract, sender, method of its model, arguments).
+        self.actions = []
+        # How many raw transactions the node takes and answers with a read time-out.
+        self.lost_answers = 0
+        # The node's error answers to raw transactions, in order.
+        self.refusals = []
+        self.every = None
+        self._last_auto = clock.now
+        clock.waits.append(self._auto)
+        for abi in (poxAbi.POX_ABI, poxAbi.TOKEN_ABI, poxAbi.PRICING_ABI, poxAbi.READER_ABI, poxAbi.MATCHING_ABI,
+                    poxAbi.MATCH_READER_ABI, poxAbi.REGISTRY_ABI, POX_APPROVALS_ABI, APPROVALS_ABI,
+                    VALIDATOR_REGISTRY_ABI, KEY_STORE_ABI):
+            for fragment in abi:
+                if fragment["type"] == "function":
+                    self.functions.setdefault(keccak(text=signature_of(fragment))[:4], fragment)
+                else:
+                    self.events[fragment["name"]] = fragment
+        self._block([], [])
+
+    # ---- the chain ----
+
+    def deploy(self, address, model):
+        self.models[address.lower()] = model
+        self.blocks[-1]["state"] = copy.deepcopy(self.models)
+        return model
+
+    @property
+    def head(self):
+        return self.blocks[-1]["number"]
+
+    def _block(self, hashes, logs):
+        number = len(self.blocks)
+        timestamp = int(self.clock.now)
+        if self.blocks and timestamp <= self.blocks[-1]["timestamp"]:
+            timestamp = self.blocks[-1]["timestamp"] + 1
+        self.blocks.append({"number": number, "timestamp": timestamp, "base_fee": self.base_fee,
+                            "hashes": hashes, "logs": logs, "state": copy.deepcopy(self.models),
+                            "nonces": dict(self.nonces)})
+
+    def mine(self, count=1):
+        """Makes `count` blocks, each holding the pool's transactions of the
+        next nonce of each sender, in nonce order, whose fee is not below its
+        base fee."""
+        for _ in range(count):
+            number = len(self.blocks)
+            timestamp = max(int(self.clock.now), self.blocks[-1]["timestamp"] + 1)
+            hashes, logs = [], []
+            progressed = True
+            while progressed:
+                progressed = False
+                for transaction_hash, tx in sorted(self.pool.items(), key=lambda item: item[1]["nonce"]):
+                    if tx["nonce"] != self.nonces.get(tx["sender"], 0):
+                        continue
+                    if self.base_fee is not None and tx["max_fee"] is not None and tx["max_fee"] < self.base_fee:
+                        continue
+                    del self.pool[transaction_hash]
+                    self._execute(transaction_hash, tx, number, timestamp, len(hashes), logs)
+                    hashes.append(transaction_hash)
+                    progressed = True
+            for transaction_hash, tx in list(self.pool.items()):
+                if tx["nonce"] < self.nonces.get(tx["sender"], 0):
+                    del self.pool[transaction_hash]
+            for address, sender, method, arguments in self.actions:
+                context = Context(self, sender.lower(), number, timestamp, address)
+                getattr(self.models[address.lower()], method)(context, *arguments)
+                for log_address, topics, data in context.logs:
+                    logs.append({"address": to_checksum_address(log_address),
+                                 "topics": ["0x" + t.hex() for t in topics], "data": "0x" + data.hex(),
+                                 "blockNumber": hex(number), "transactionHash": "0x" + "00" * 32,
+                                 "transactionIndex": "0x0", "blockHash": "0x" + keccak(text=str(number)).hex(),
+                                 "logIndex": hex(len(logs)), "removed": False})
+            self.actions = []
+            self._block(hashes, logs)
+            self.blocks[-1]["timestamp"] = timestamp
+
+    def _execute(self, transaction_hash, tx, number, timestamp, index, block_logs):
+        self.nonces[tx["sender"]] = tx["nonce"] + 1
+        saved = copy.deepcopy(self.models)
+        status, logs = 1, []
+        try:
+            _, logs = self._run(self.models, tx["sender"], tx["to"], tx["data"], number, timestamp)
+        except Revert:
+            self.models = saved
+            status = 0
+        receipt_logs = []
+        for address, topics, data in logs:
+            entry = {"address": to_checksum_address(address), "topics": ["0x" + t.hex() for t in topics],
+                     "data": "0x" + data.hex(), "blockNumber": hex(number), "transactionHash": transaction_hash,
+                     "transactionIndex": hex(index), "blockHash": "0x" + keccak(text=str(number)).hex(),
+                     "logIndex": hex(len(block_logs)), "removed": False}
+            receipt_logs.append(entry)
+            block_logs.append(entry)
+        self.receipts[transaction_hash] = {
+            "transactionHash": transaction_hash, "blockNumber": hex(number), "status": hex(status),
+            "blockHash": "0x" + keccak(text=str(number)).hex(), "transactionIndex": hex(index),
+            "from": to_checksum_address(tx["sender"]), "to": to_checksum_address(tx["to"]), "logs": receipt_logs,
+            "gasUsed": hex(ESTIMATE), "cumulativeGasUsed": hex(ESTIMATE), "contractAddress": None,
+            "logsBloom": "0x" + "00" * 256, "type": "0x0", "effectiveGasPrice": "0x1"}
+
+    def _run(self, models, sender, to, data, number, timestamp):
+        model = models.get(to.lower())
+        fragment = self.functions.get(bytes(data[:4]))
+        if model is None or fragment is None or not hasattr(model, fragment["name"]):
+            raise Revert("no such function")
+        arguments = decode([type_of(p) for p in fragment["inputs"]], bytes(data[4:]))
+        context = Context(self, sender, number, timestamp, to, models)
+        values = getattr(model, fragment["name"])(context, *arguments)
+        kinds = [type_of(p) for p in fragment["outputs"]]
+        return encode(kinds, list(values or [])), context.logs
+
+    def _auto(self, now):
+        if self.every is None:
+            return
+        while now - self._last_auto >= self.every:
+            self._last_auto += self.every
+            self.mine()
+
+    # ---- what the test reads ----
+
+    def model(self, address):
+        return self.models[address.lower()]
+
+    def provider(self):
+        return StandInProvider(self)
+
+    def web3(self):
+        return Web3(self.provider())
+
+
+def _decoded(raw):
+    """(sender, nonce, to, data, maxFeePerGas or None) of a signed transaction."""
+    sender = Account.recover_transaction(raw).lower()
+    if raw[0] == 2:
+        fields = rlp.decode(raw[1:])
+        return sender, int.from_bytes(fields[1], "big"), "0x" + fields[5].hex(), fields[7], \
+            int.from_bytes(fields[3], "big")
+    fields = rlp.decode(raw)
+    return sender, int.from_bytes(fields[0], "big"), "0x" + fields[3].hex(), fields[5], None
+
+
+class StandInProvider(BaseProvider):
+    """The provider of a Chain: each request answered by the replica the
+    chain's route names; chain.served keeps (method, replica)."""
+
+    def __init__(self, chain):
+        super().__init__()
+        self.chain = chain
+
+    def is_connected(self, show_traceback=False):
+        return True
+
+    @staticmethod
+    def _answer(result):
+        return {"jsonrpc": "2.0", "id": 1, "result": result}
+
+    @staticmethod
+    def _error(message, code=-32000, data=None):
+        error = {"code": code, "message": message}
+        if data is not None:
+            error["data"] = data
+        return {"jsonrpc": "2.0", "id": 1, "error": error}
+
+    def _refused(self, message):
+        """The node's error answer to a raw transaction, kept in chain.refusals."""
+        self.chain.refusals.append(message)
+        return self._error(message)
+
+    @staticmethod
+    def _matches(logged, wanted):
+        """Whether a log's topics answer a query's: each wanted position None or holding the logged topic."""
+        for i, want in enumerate(wanted):
+            if want is None:
+                continue
+            if i >= len(logged) or logged[i].lower() not in [w.lower() for w in (want if isinstance(want, list)
+                                                                                  else [want])]:
+                return False
+        return True
+
+    def _head(self, replica):
+        chain = self.chain
+        return replica.frozen if replica.frozen is not None else max(0, chain.head - replica.lag)
+
+    def _number(self, tag, replica):
+        if tag in ("latest", "pending", "safe"):
+            return self._head(replica)
+        if tag == "finalized":
+            return max(0, self._head(replica) - 8)
+        if tag == "earliest":
+            return 0
+        return int(tag, 16) if isinstance(tag, str) else int(tag)
+
+    def make_request(self, method, params):
+        chain = self.chain
+        if method == "eth_chainId":
+            return self._answer(hex(chain.chain_id))
+        index = chain.route(method)
+        replica = chain.replicas[index]
+        chain.served.append((method, index))
+        head = self._head(replica)
+        if method == "eth_blockNumber":
+            return self._answer(hex(head))
+        if method == "eth_getBlockByNumber":
+            number = self._number(params[0], replica)
+            if number > head:
+                return self._answer(None)
+            block = chain.blocks[number]
+            answer = {"number": hex(number), "timestamp": hex(block["timestamp"]),
+                      "hash": "0x" + keccak(text=str(number)).hex(),
+                      "parentHash": "0x" + keccak(text=str(number - 1)).hex(), "extraData": "0x",
+                      "gasLimit": hex(30_000_000), "gasUsed": "0x0", "miner": "0x" + "00" * 20,
+                      "transactions": [], "difficulty": "0x0"}
+            if block["base_fee"] is not None:
+                answer["baseFeePerGas"] = hex(block["base_fee"])
+            return self._answer(answer)
+        if method == "eth_getTransactionCount":
+            account = params[0].lower()
+            if params[1] == "pending":
+                count = chain.blocks[head]["nonces"].get(account, 0)
+                while not replica.hides_pool and any(
+                        tx["sender"] == account and tx["nonce"] == count for tx in chain.pool.values()):
+                    count += 1
+                return self._answer(hex(count))
+            number = self._number(params[1], replica)
+            if number > head:
+                return self._error(NOT_HELD)
+            return self._answer(hex(chain.blocks[number]["nonces"].get(account, 0)))
+        if method in ("eth_call", "eth_estimateGas"):
+            tag = params[1] if len(params) > 1 else "latest"
+            number = self._number(tag, replica)
+            if number > head:
+                return self._error(NOT_HELD)
+            block = chain.blocks[number]
+            tx = params[0]
+            data = bytes.fromhex((tx.get("data") or tx.get("input"))[2:])
+            sender = (tx.get("from") or "0x" + "00" * 20).lower()
+            try:
+                output, _ = chain._run(copy.deepcopy(block["state"]), sender, tx["to"], data, number + 1,
+                                       block["timestamp"])
+            except Revert as revert:
+                reason = "0x08c379a0" + encode(["string"], [revert.reason]).hex()
+                return self._error(f"execution reverted: {revert.reason}", 3, reason)
+            if method == "eth_estimateGas":
+                return self._answer(hex(ESTIMATE))
+            return self._answer("0x" + output.hex())
+        if method == "eth_sendRawTransaction":
+            raw = bytes.fromhex(params[0][2:])
+            transaction_hash = "0x" + keccak(raw).hex()
+            handed = sum(1 for h in chain.sent if h == transaction_hash)
+            chain.sent.append(transaction_hash)
+            for hook in list(chain.send_hooks):
+                answer = hook(transaction_hash, handed)
+                if answer is not None:
+                    return answer
+            sender, nonce, to, data, max_fee = _decoded(raw)
+            if transaction_hash in chain.pool:
+                return self._refused("already known")
+            if nonce < chain.nonces.get(sender, 0):
+                return self._refused("nonce too low")
+            for held_hash, held in list(chain.pool.items()):
+                if held["sender"] == sender and held["nonce"] == nonce:
+                    if max_fee is not None and held["max_fee"] is not None and max_fee * 10 >= held["max_fee"] * 11:
+                        del chain.pool[held_hash]
+                    else:
+                        return self._refused("replacement transaction underpriced")
+            chain.pool[transaction_hash] = {"sender": sender, "nonce": nonce, "to": to, "data": data,
+                                            "max_fee": max_fee, "raw": raw}
+            chain.transactions[transaction_hash] = chain.pool[transaction_hash]
+            if chain.lost_answers:
+                chain.lost_answers -= 1
+                raise requests.exceptions.ReadTimeout("Read timed out.")
+            return self._answer(transaction_hash)
+        if method == "eth_getTransactionReceipt":
+            receipt = chain.receipts.get(params[0])
+            if receipt is None or int(receipt["blockNumber"], 16) > head:
+                return self._answer(None)
+            return self._answer(receipt)
+        if method == "eth_getLogs":
+            query = params[0]
+            if replica.empty_logs:
+                return self._answer([])
+            low = self._number(query.get("fromBlock", "latest"), replica)
+            high = min(self._number(query.get("toBlock", "latest"), replica), head)
+            addresses = query.get("address")
+            addresses = [addresses] if isinstance(addresses, str) else (addresses or [])
+            topics = query.get("topics") or []
+            found = []
+            for number in range(low, high + 1):
+                for log in chain.blocks[number]["logs"]:
+                    if addresses and log["address"].lower() not in [a.lower() for a in addresses]:
+                        continue
+                    if self._matches(log["topics"], topics):
+                        found.append(log)
+            return self._answer(found)
+        if method == "eth_gasPrice":
+            return self._answer(hex(1))
+        raise AssertionError(f"unexpected request {method} {params}")
+
+
+# ---- the contracts ----
+
+class Token:
+    """The token: balances, allowances, transferFrom for the PoX and faucet()."""
+
+    def __init__(self, faucet_amount=1000 * 10 ** 18):
+        self.balances = {}
+        self.allowances = {}
+        self.faucet_amount = faucet_amount
+
+    def balanceOf(self, context, account):
+        return [self.balances.get(account.lower(), 0)]
+
+    def allowance(self, context, owner, spender):
+        return [self.allowances.get((owner.lower(), spender.lower()), 0)]
+
+    def approve(self, context, spender, amount):
+        self.allowances[(context.sender, spender.lower())] = amount
+        return [True]
+
+    def faucet(self, context):
+        self.balances[context.sender] = self.balances.get(context.sender, 0) + self.faucet_amount
+        return [True]
+
+    def pull(self, owner, spender, amount):
+        owner, spender = owner.lower(), spender.lower()
+        if self.allowances.get((owner, spender), 0) < amount or self.balances.get(owner, 0) < amount:
+            raise Revert("token transfer failed")
+        self.allowances[(owner, spender)] -= amount
+        self.balances[owner] -= amount
+
+
+class Pox:
+    """The PoX's requests, orders and ledger, with the views and sends the
+    runner makes; place(node, request) is a node's placement."""
+
+    def __init__(self, token_address, named=None):
+        self.token_address = token_address
+        self.named = dict(named or {})
+        self.requests = []
+        self.orders = []
+        self.ledger = {}
+        self.version = "2.0"
+        self.suites = 2
+        self.escrow_wei = 10 ** 18
+
+    def _token(self, context):
+        return context.models[self.token_address.lower()]
+
+    def VERSION(self, context):
+        return [self.version]
+
+    def erc20Address(self, context):
+        return [self.token_address]
+
+    def suitesAdmitted(self, context):
+        return [self.suites]
+
+    def _named(self, key):
+        return [self.named.get(key, "0x" + "00" * 20)]
+
+    def imageRegistryAddress(self, context):
+        return self._named("image_registry")
+
+    def stateRegistryAddress(self, context):
+        return self._named("state_registry")
+
+    def approvalsAddress(self, context):
+        return self._named("approvals")
+
+    def matchingAddress(self, context):
+        return self._named("matching")
+
+    def pricingAddress(self, context):
+        return self._named("pricing")
+
+    def readerAddress(self, context):
+        return self._named("reader")
+
+    def reservationBrokerAddress(self, context):
+        return self._named("reservation_broker")
+
+    def balanceOfLedger(self, context, account):
+        return [self.ledger.get(account.lower(), 0)]
+
+    def _getDORequestsCount(self, context):
+        return [len(self.requests)]
+
+    def _request(self, request_id):
+        if request_id >= len(self.requests):
+            raise Revert("The request id does not exist")
+        return self.requests[request_id]
+
+    def _getDORequest(self, context, request_id):
+        r = self._request(request_id)
+        return [r["owner"], 1, 1, 1, 1, r["hours"], 0, r["status"]]
+
+    def getDORequestStamp(self, context, request_id):
+        r = self._request(request_id)
+        return [1, 1, 1, 1, r["hours"] * 3600, 1, r["created_at"], r["created_block"], b"\x00" * 22, r["status"]]
+
+    def escrowOf(self, context, request_id):
+        return [self.requests[request_id]["escrow"] if request_id < len(self.requests) else 0]
+
+    def addDORequestV2(self, context, resources, max_gflops, duration, instances, bid, relays, gas_level, commits,
+                       new_keys, metadata1, metadata2, metadata3, metadata4):
+        escrow = self.escrow_wei
+        taken = min(self.ledger.get(context.sender, 0), escrow)
+        self.ledger[context.sender] = self.ledger.get(context.sender, 0) - taken
+        if escrow - taken:
+            self._token(context).pull(context.sender, context.address, escrow - taken)
+        request_id = len(self.requests)
+        self.requests.append({"owner": to_checksum_address(context.sender), "hours": duration, "status": 0,
+                              "created_at": context.timestamp, "created_block": context.number, "escrow": escrow,
+                              "strings": (metadata1, metadata2, metadata3, metadata4), "bid": bid})
+        context.emit("_addDORequestEV", [context.sender, request_id])
+        context.emit("DORequestData", [request_id, metadata1, metadata2, metadata3, metadata4])
+        return [request_id]
+
+    def orderOfDORequest(self, context, request_id):
+        if request_id >= len(self.requests):
+            return [False, 0]
+        r = self.requests[request_id]
+        return [r["status"] == 1, r.get("order", 0)]
+
+    def _order(self, order_id):
+        if order_id >= len(self.orders):
+            raise Revert("The order id does not exist")
+        return self.orders[order_id]
+
+    def _getOrder(self, context, order_id):
+        o = self._order(order_id)
+        return [o["owner"], o["node"], o["request"], 0, o["status"]]
+
+    def getOrderStatus(self, context, order_id):
+        return [self._order(order_id)["status"]]
+
+    def orderPlacedAt(self, context, order_id):
+        return [self.orders[order_id]["placed_at"] if order_id < len(self.orders) else 0]
+
+    def orderApprovedAt(self, context, order_id):
+        return [self.orders[order_id]["approved_at"] if order_id < len(self.orders) else 0]
+
+    def orderDeclared(self, context, order_id):
+        return [0, 0, 900] if order_id < len(self.orders) else [0, 0, 0]
+
+    def settlementOutcome(self, context, order_id):
+        return [self.orders[order_id]["outcome"] if order_id < len(self.orders) else 0]
+
+    def place(self, context, node, request_id):
+        r = self.requests[request_id]
+        if r["status"] != 0:
+            raise Revert("request not available")
+        order_id = len(self.orders)
+        self.orders.append({"owner": r["owner"], "node": to_checksum_address(node), "request": request_id,
+                            "status": 0, "placed_at": context.timestamp, "approved_at": 0, "outcome": 0})
+        r["status"], r["order"] = 1, order_id
+        context.emit("_placeOrderEV", [node, order_id])
+        context.emit("_orderPlacedEV", [order_id, request_id, 0])
+        return [order_id]
+
+    def _approveOrder(self, context, order_id):
+        o = self._order(order_id)
+        if o["owner"].lower() != context.sender:
+            raise Revert("downer or dproc invalid")
+        if o["status"] != 0:
+            raise Revert("order must be open")
+        o["status"], o["approved_at"] = 1, context.timestamp
+        context.emit("_orderApprovedEV", [o["owner"], o["node"], order_id])
+        return [True]
+
+    def rejectOrder(self, context, order_id):
+        o = self._order(order_id)
+        if o["status"] != 0:
+            raise Revert("order must be open")
+        o["status"], o["outcome"] = 3, 4
+        self.requests[o["request"]]["status"] = 0
+        context.emit("OrderRejected", [order_id, o["request"]])
+        return []
+
+    def _cancelDORequest(self, context, request_id):
+        r = self._request(request_id)
+        if r["owner"].lower() != context.sender:
+            raise Revert("Allowed only for delegated owner")
+        if r["status"] != 0:
+            raise Revert("status must be available")
+        r["status"] = 2
+        self.ledger[context.sender] = self.ledger.get(context.sender, 0) + r["escrow"]
+        return []
+
+
+def node_place(chain, pox_address, node, request_id):
+    """A node's placement of an order on `request_id`, in the next block."""
+    chain.actions.append((pox_address, node, "place", (node, request_id)))
