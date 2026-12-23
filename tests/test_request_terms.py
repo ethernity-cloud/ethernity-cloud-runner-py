@@ -142,7 +142,7 @@ def test_a_key_the_release_does_not_read_is_refused_by_its_name(key):
     assert str(refused.value).endswith("Nothing was sent.")
 
 
-def test_the_keys_of_the_brief_and_the_flat_keys_are_read():
+def test_every_setting_the_requests_terms_take_and_the_flat_keys_beside_them_are_read():
     resources = {"cpu": 2, "memory": 3, "storage": 4, "bandwidth": 5, "execution": {"durationHours": 2},
                  "max_price_per_cu_hour_wei": 7, "max_gflops": 200, "required_gflops": 100, "relays_per_hour": 1,
                  "gas_level": 2 * ETHER, "commits": 4, "new_keys": 2, "epc_mib": 128, "escrow_wei": 9 * ETHER,
