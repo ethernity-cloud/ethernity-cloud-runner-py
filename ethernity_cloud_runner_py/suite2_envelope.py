@@ -17,7 +17,7 @@ nonce base_nonce XOR i with the associated data of the header and one byte,
 
 A payload and an input are bound to the account that seals them and sends
 the request, the chain and the PoX the request is sent to, and the request's
-challenge (D304): their info carries the account and the SHA-256 digest the
+challenge: their info carries the account and the SHA-256 digest the
 request's challenge CID names. A challenge, a payload and an input name order
 0; a session input names its order.
 """

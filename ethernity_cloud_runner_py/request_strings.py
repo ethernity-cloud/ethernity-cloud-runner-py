@@ -1,6 +1,5 @@
 """The strings of a suite-2 request and the reading of their prefixes (spec
-reserved-prefixes.json suitePrefix, challenge-blob.json; MATCHING-DESIGN.md
-D306).
+reserved-prefixes.json suitePrefix, challenge-blob.json).
 
 - The image string (metadata1) keeps the prefix v3 and its six fields:
   `v3:<image hash>:<trustedzone>:<compose hash>:<challenge CID>:`, field 5

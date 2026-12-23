@@ -1,5 +1,5 @@
 """An image's suite-2 key set and the runner's gate before it seals (spec
-key-set.json; MATCHING-DESIGN.md D303, D306, D308).
+key-set.json).
 
 The key set of an image stands whole in the Image Registry (ECImageRegistryV4),
 by the image's hash and the suite: imageKeySet(hash, 2) for a securelock
