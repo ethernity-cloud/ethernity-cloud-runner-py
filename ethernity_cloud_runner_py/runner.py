@@ -21,6 +21,8 @@ from .contract.operation.imageRegistryContract import ImageRegistryContract
 from .contract.operation.protocolContract import NO_POX, deployment, protocolContract
 from .contract.operation.esrContract import ESRContract
 from .contract.abi.keySetAbi import POX_APPROVALS_ABI
+from .chain_reads import ChainReads, Clock
+from . import request_terms
 from .key_sets import ChainKeySetReads, KeySet, runner_key_set
 from .rpc import read_again, rpc_answers
 from .state_cache import StateCache, parse_result_envelope
@@ -255,6 +257,8 @@ class EthernityCloudRunner:
         # block: "image_registry", "state_registry", "approvals", "matching",
         # "pricing", "reader", "reservation_broker"; None before.
         self.release_contracts: Optional[Dict[str, str]] = None
+        # The steady clock and the waits of the runner's reads and sends.
+        self._clock = Clock()
         self.private_key: str = ""
         self.signer: Optional[Account] = None
         self.node_address: str = ""
@@ -1653,6 +1657,54 @@ class EthernityCloudRunner:
         as verify_protocol read it."""
         return ImageRegistryContract(self.network_name, self.network_type, self.release_contracts["image_registry"],
                                      self.signer)
+
+    def _terms_reads(self) -> request_terms.TermsReads:
+        """The reads of a request's terms on the runner's PoX and the
+        contracts it names (verify_protocol, read where it was not)."""
+        named = self.release_contracts or self.verify_protocol()
+        w3 = self.contract.get_provider()
+
+        def contract_at(address, abi):
+            return w3.eth.contract(address=Web3.to_checksum_address(address), abi=abi)
+
+        return request_terms.TermsReads(ChainReads(w3, self._clock, self._ended_run), self.contract.pox_contract,
+                                        self.contract.token_contract, contract_at, named)
+
+    def quote_task(self, resources: Optional[Dict[str, Any]], securelock: str,
+                   trustedzone: Optional[str] = None) -> Dict[str, Any]:
+        """What a run of `resources` on the securelock `securelock` and
+        `trustedzone` (the network's by default) would take, read at one
+        block, the head read first, and nothing sent:
+        price_per_cu_hour_wei, the first value of the reader's quote();
+        bid_wei, the bid the settings give or that price and the execution
+        object's headroomPercent of it, rounded down; lowest_bid_wei, the
+        lowest bid at which a listed node matches (None where the PoX names
+        no PoxMatching or no node is listed); escrow_wei and its parts
+        (request_terms.escrow_of); serving_gas, the gas units of the chain
+        fee (chainFeeOf's third value). request_terms.TermsRefused for
+        settings the release does not take; a read that fails raises its
+        error."""
+        terms = request_terms.settings(resources, session=False)
+        trustedzone = self._resolve_trustedzone(trustedzone)
+        reads = self._terms_reads()
+        registry = self._image_registry()
+        image, _, compose, _ = read_again(lambda: registry.get_enclave_details_v3(securelock, trustedzone),
+                                          self._ended_run)
+        block = reads.reads.head().number
+        params = reads.params(block)
+        records, image_units = reads.image(block, registry.get_contract(), image)
+        memory = max(terms.memory, int(records[3]))
+        epc = request_terms.epc_units(image_units, terms.epc_mib)
+        price = reads.price(block)
+        bid = terms.bid if terms.bid is not None else request_terms.bid_of_quote(price, terms.headroom)
+        network_fee, validator_fee, publisher = reads.fees(block, image_string(image, trustedzone, compose, ""))
+        chain_fee, serving_gas = reads.chain_fee(block, terms)
+        escrow, parts = request_terms.escrow_of(bid, terms.max_gflops, int(params[17]), terms.hours, network_fee,
+                                                validator_fee, publisher, chain_fee)
+        page = request_terms.QUOTE_PAGE.get(self.network_config.SPEC_NAME, request_terms.QUOTE_PAGE_DEFAULT)
+        return {"price_per_cu_hour_wei": price, "bid_wei": bid,
+                "lowest_bid_wei": reads.lowest_bid(block, terms, memory, epc, trustedzone, page),
+                "escrow_wei": escrow, "parts": parts, "serving_gas": serving_gas}
 
     def is_node_operator_address(self, node_address: str) -> bool:
         """Whether `node_address` may be named as a run's node: True for no

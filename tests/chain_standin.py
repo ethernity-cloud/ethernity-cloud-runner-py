@@ -472,7 +472,49 @@ class Pox:
         self.ledger = {}
         self.version = "2.0"
         self.suites = 2
+        # The escrow of every add where set; else the PoX's arithmetic over the fees below.
         self.escrow_wei = 10 ** 18
+        self.network_fee, self.validator_fee = 5, 2
+        # (template fee, securelock fee) by (field 2, field 1) of metadata1.
+        self.publisher = {}
+        self.gflops_default = 400
+        # The chain fee of chainFeeOf: a fixed fee and its serving gas.
+        self.chain_fee, self.serving_gas = 3 * 10 ** 15, 1_500_000
+        # Per node: (recordInForce, bonded, paused, offers).
+        self.nodes = {}
+
+    def NETWORK_FEE_PERCENT(self, context):
+        return [self.network_fee]
+
+    def VALIDATOR_FEE_PERCENT(self, context):
+        return [self.validator_fee]
+
+    def _publisher(self, metadata1):
+        fields = metadata1.split(":")
+        key = (fields[2] if len(fields) > 2 else "", fields[1] if len(fields) > 1 else "")
+        return self.publisher.get(key, (0, 0))
+
+    def publisherFees(self, context, metadata1):
+        return list(self._publisher(metadata1))
+
+    def chainFeeOf(self, context, relays, hours, gas_level, session, commits, new_keys):
+        return [self.chain_fee, 2_000_000, self.serving_gas]
+
+    def nodeTermsOf(self, context, node):
+        in_force, bonded, paused, _ = self.nodes.get(node.lower(), (False, False, False, []))
+        return [in_force, bonded, 0, 0, in_force, 0, 0, paused]
+
+    def recordOf(self, context, node):
+        offers = self.nodes.get(node.lower(), (False, False, False, []))[3]
+        return [0, 0, 0, 1, bool(offers), 0, b"\x00" * 32, list(offers)]
+
+    def escrow_of(self, bid, max_gflops, hours, metadata1):
+        if self.escrow_wei is not None:
+            return self.escrow_wei
+        work = bid * (max_gflops or self.gflops_default) * hours // 100
+        template, securelock = self._publisher(metadata1)
+        return (work + work * self.network_fee // 100 + work * self.validator_fee // 100 + work * template // 100
+                + work * securelock // 100 + self.chain_fee)
 
     def _token(self, context):
         return context.models[self.token_address.lower()]
@@ -534,7 +576,7 @@ class Pox:
 
     def addDORequestV2(self, context, resources, max_gflops, duration, instances, bid, relays, gas_level, commits,
                        new_keys, metadata1, metadata2, metadata3, metadata4):
-        escrow = self.escrow_wei
+        escrow = self.escrow_of(bid, max_gflops, duration, metadata1)
         taken = min(self.ledger.get(context.sender, 0), escrow)
         self.ledger[context.sender] = self.ledger.get(context.sender, 0) - taken
         if escrow - taken:
@@ -542,7 +584,9 @@ class Pox:
         request_id = len(self.requests)
         self.requests.append({"owner": to_checksum_address(context.sender), "hours": duration, "status": 0,
                               "created_at": context.timestamp, "created_block": context.number, "escrow": escrow,
-                              "strings": (metadata1, metadata2, metadata3, metadata4), "bid": bid})
+                              "strings": (metadata1, metadata2, metadata3, metadata4), "bid": bid,
+                              "taken": taken, "arguments": (resources, max_gflops, duration, instances, bid, relays,
+                                                            gas_level, commits, new_keys)})
         context.emit("_addDORequestEV", [context.sender, request_id])
         context.emit("DORequestData", [request_id, metadata1, metadata2, metadata3, metadata4])
         return [request_id]
@@ -617,6 +661,139 @@ class Pox:
         r["status"] = 2
         self.ledger[context.sender] = self.ledger.get(context.sender, 0) + r["escrow"]
         return []
+
+
+class Pricing:
+    """The pricing's params(): the cut's figures by default (gflopsMax 6,400, maxOrderHours 168,
+    gflopsMaxDefault 400)."""
+
+    def __init__(self):
+        self.values = [2 * 10 ** 17, 10 ** 18, 8000, 0, 0, 0, 1, 1, 100, 6400, 3600, 168, 24, 0, 3600, 20, 24,
+                       400]
+        self.base_fee = False
+
+    def params(self, context):
+        return [tuple(self.values)]
+
+    def hasBaseFee(self, context):
+        return [self.base_fee]
+
+
+class Reader:
+    """The reader's quote(): the price per CU-hour `price`."""
+
+    def __init__(self, pricing, price=10 ** 18):
+        self.pricing = pricing
+        self.price = price
+
+    def quote(self, context):
+        return [self.price, 10 ** 18, 2_000_000, 0, 0, 0, 1, tuple(self.pricing.values)]
+
+    def keysOf(self, context, metadata1):
+        fields = metadata1.split(":")
+        return [keccak(text=fields[2] if len(fields) > 2 else ""), keccak(text=fields[1] if len(fields) > 1 else "")]
+
+
+class Matching:
+    """PoxMatching: claims, its parameter sets (`sets`, tuples of 40 values), the images it marks, the nodes'
+    standing and its reader."""
+
+    def __init__(self, reader_address):
+        self.claims = False
+        self.sets = []
+        self.marked = set()
+        self.banned = {}
+        self.reader_address = reader_address
+
+    def claimsOn(self, context):
+        return [self.claims]
+
+    def parameterSetCount(self, context):
+        return [len(self.sets)]
+
+    def parameterSet(self, context, index):
+        return [tuple(self.sets[index])]
+
+    def imageHealth(self, context, key):
+        return [0, 0, 0, 0, bytes(key) in self.marked]
+
+    def nodeStanding(self, context, node):
+        return [0, 0, self.banned.get(node.lower(), 0)]
+
+    def reader(self, context):
+        return [self.reader_address]
+
+
+def parameter_set(effect_at, file_max_bytes, claims=False):
+    """A parameter set of 40 values with `effect_at`, `claims` and `file_max_bytes`."""
+    values = [0] * 40
+    values[0], values[1], values[31] = effect_at, claims, file_max_bytes
+    return tuple(values)
+
+
+class Kept(list):
+    """A list a state's copy shares with the model: what a call was asked, kept across the copies a call
+    runs on."""
+
+    def __deepcopy__(self, memo):
+        return self
+
+
+class MatchReader:
+    """bidQuoteFor over `pages`, each (counted, minBidWei): the page a call's `from` names, the last done;
+    `asked` keeps every call's arguments."""
+
+    def __init__(self, pages=((0, 2 ** 256 - 1),)):
+        self.pages = list(pages)
+        self.asked = Kept()
+
+    def bidQuoteFor(self, context, *arguments):
+        self.asked.append(arguments)
+        index = arguments[11]
+        counted, least = self.pages[min(index, len(self.pages) - 1)]
+        done = index >= len(self.pages) - 1
+        return [counted, min(least, arguments[13]) if arguments[13] else least, 0, 0, index + 1, done]
+
+
+class Registry:
+    """ECImageRegistryV4: `images` (name -> (tree, certificate, compose)) and `trustedzones` the same, each
+    tree's records, EPC units, key sets and sessions."""
+
+    def __init__(self):
+        self.images = {}
+        self.trustedzones = {}
+        self.records = {}
+        self.epc = {}
+        self.key_sets = {}
+        self.sessions = {}
+
+    def getLatestImageVersionPublicKey(self, context, name, version):
+        if name not in self.images:
+            raise Revert("Image not found")
+        return list(self.images[name])
+
+    def getLatestTrustedZoneImageCertPublicKey(self, context, name, version):
+        if name not in self.trustedzones:
+            raise Revert("Image not found")
+        return list(self.trustedzones[name])
+
+    def imageRecords(self, context, tree):
+        return [tuple(self.records.get(tree, (0, 0, False, 0, False, 0, b"\x00" * 32, b"\x00" * 32)))]
+
+    def imageEpcUnits(self, context, tree):
+        return [self.epc.get(tree, 0)]
+
+    def imageKeySet(self, context, tree, suite):
+        return [self.key_sets.get(tree, b"")]
+
+    def trustedZoneImageKeySet(self, context, tree, suite):
+        return [self.key_sets.get(tree, b"")]
+
+    def getImageSession(self, context, tree):
+        return [self.sessions.get(tree, "")]
+
+    def getTrustedZoneImageSession(self, context, tree):
+        return [self.sessions.get(tree, "")]
 
 
 def node_place(chain, pox_address, node, request_id):
