@@ -11,7 +11,7 @@ import requests
 from eth_account import Account
 from web3 import Web3
 from web3.contract.contract import Contract
-from web3.exceptions import TransactionNotFound, Web3RPCError
+from web3.exceptions import ContractLogicError, TransactionNotFound, Web3RPCError
 from web3.logs import DISCARD
 from .errors import (FeeCeilingError, install_web3_friendly_prefix_filter, raw_rpc_error_message, provider_message,
                      RunEndedError)
@@ -31,7 +31,7 @@ from . import suite2_envelope
 from .challenge_blob import challenge_line, make_blob
 from .crypto import sha256
 from .request_strings import image_string, input_string, payload_string, raw_cid_digest, reserved_prefix, suite_of
-from .result_keys import FileKeyStore, RequestKeys, ResultKeyStore, new_request_keys
+from .result_keys import FileKeyStore, KeyStoreError, RequestKeys, ResultKeyStore, new_request_keys
 from .result_seal import ResultRefused, open_result, result_text
 from .suite2_envelope import KIND_CHALLENGE, KIND_INPUT, KIND_PAYLOAD, SealOf
 from .suite2_kem import KEM
@@ -99,6 +99,9 @@ CANCEL_ATTEMPTS = 3
 # The chain time back from the head in which the wallet's open requests are
 # told before an add (request_terms.T3).
 OPEN_REQUESTS_SECONDS = 7200
+# The hours list_requests looks back past the longest order where it is given
+# none: a day.
+LIST_REQUESTS_EXTRA_HOURS = 24
 # The requests the runners of this process hold, by ((chain id, PoX), id).
 _HELD_REQUESTS = set()
 # What a run is refused with that names no IPFS API of the caller's own.
@@ -1605,6 +1608,84 @@ class EthernityCloudRunner:
                                request_id, None) from refused
         self.logger.info(f"Request {request_id} was cancelled; its escrow is in your balance inside the PoX.")
         return True
+
+    def list_requests(self, hours: Optional[int] = None) -> List[Dict[str, Any]]:
+        """This wallet's requests added in the last `hours` of chain time, by
+        default the longest order (params().maxOrderHours) and
+        LIST_REQUESTS_EXTRA_HOURS, read at one block B, the head read first,
+        and nothing sent. The ids: the wallet's _addDORequestEV logs from the
+        first block at or past the start time (request_terms.block_at_time)
+        to the network's reading depth below B, in queries of at most
+        GET_LOGS_MAX_BLOCKS blocks (request_terms.added_by), and, of the
+        requests added above that depth (from the count at that block to the
+        count at B), those whose owner at B is the wallet and whose createdAt
+        is at or past the start time. An entry for each, in the order of the
+        ids, read at B: do_request_id; status (getDORequestStamp's:
+        request_terms.REQUEST_AVAILABLE, REQUEST_BOOKED, REQUEST_CANCELED);
+        escrow_wei (escrowOf); order_id, the order orderOfDORequest names
+        where that order is the request's (a request a rejection freed keeps
+        the rejected order's id), else None; order_status (getOrderStatus)
+        and outcome (settlementOutcome) of that order, None without one;
+        session, whether metadata3 of the request's DORequestData, read in
+        its createdBlock, names a session; keys_held, whether the key store
+        gives the keys of the challenge field 4 of its metadata1 names.
+        ValueError for `hours` that is no whole number of 1 or more,
+        RuntimeError (NOT_CONNECTED) on a runner without a protocol contract;
+        a read that fails raises its error."""
+        if hours is not None and (not isinstance(hours, int) or isinstance(hours, bool) or hours < 1):
+            raise ValueError(f"hours is a whole number of 1 or more, not {hours!r}")
+        if self.contract is None:
+            raise RuntimeError(NOT_CONNECTED.format(call="list_requests()"))
+        terms = self._terms_reads()
+        reads, pox, wallet = terms.reads, self.contract.pox_contract, self.signer.address
+        head = reads.head()
+        block = head.number
+        if hours is None:
+            hours = int(terms.params(block)[11]) + LIST_REQUESTS_EXTRA_HOURS
+        since = head.timestamp - hours * 3600
+        depth = self.network_config.READING_DEPTH
+        settled = min(block, reads.judged(depth) if depth == "finalized" else max(0, block - int(depth)))
+        start = request_terms.block_at_time(reads, since, head)
+        ids = request_terms.added_by(pox, wallet, start, settled, GET_LOGS_MAX_BLOCKS) if start <= settled else []
+        first = int(reads.call_at(settled, pox.functions._getDORequestsCount()))
+        for request_id in range(first, int(reads.call_at(block, pox.functions._getDORequestsCount()))):
+            if str(reads.call_at(block, pox.functions._getDORequest(request_id))[0]).lower() != wallet.lower():
+                continue
+            if int(reads.call_at(block, pox.functions.getDORequestStamp(request_id))[6]) >= since:
+                ids.append(request_id)
+        return [self._request_entry(reads, request_id, block) for request_id in sorted(set(ids))]
+
+    def _request_entry(self, reads: ChainReads, request_id: int, block: int) -> Dict[str, Any]:
+        """list_requests' entry of request `request_id`, read at `block`."""
+        pox = self.contract.pox_contract
+        status = int(reads.call_at(block, pox.functions.getDORequestStamp(request_id))[9])
+        escrow = int(reads.call_at(block, pox.functions.escrowOf(request_id)))
+        booked, order_id = reads.call_at(block, pox.functions.orderOfDORequest(request_id))
+        order_id = int(order_id)
+        if not booked:
+            try:
+                order = reads.call_at(block, pox.functions._getOrder(order_id))
+            except ContractLogicError:
+                order = None
+            if order is None or int(order[2]) != request_id:
+                order_id = None
+        order_status = outcome = None
+        if order_id is not None:
+            order_status = int(reads.call_at(block, pox.functions.getOrderStatus(order_id)))
+            outcome = int(reads.call_at(block, pox.functions.settlementOutcome(order_id)))
+        metadata1, _, metadata3, _ = reads.at(block, lambda number: request_strings_of(reads, pox, request_id, number))
+        return {"do_request_id": request_id, "status": status, "escrow_wei": escrow, "order_id": order_id,
+                "order_status": order_status, "outcome": outcome, "session": suite_of(str(metadata3 or ""))[1],
+                "keys_held": self._keys_held(challenge_of(metadata1))}
+
+    def _keys_held(self, challenge_cid: Optional[str]) -> bool:
+        """Whether the key store gives the keys kept under `challenge_cid`."""
+        if not challenge_cid:
+            return False
+        try:
+            return self.key_store.find(challenge_cid) is not None
+        except (KeyStoreError, ValueError):
+            return False
 
     def cancel_request(self, request_id: int) -> bool:
         """Cancels request `request_id` of this wallet, whose escrow returns to

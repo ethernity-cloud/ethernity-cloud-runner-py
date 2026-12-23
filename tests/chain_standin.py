@@ -68,13 +68,15 @@ class Clock:
 
 class Replica:
     """A view of the chain: its head is the chain's less `lag`, or `frozen`
-    where set; `empty_logs` answers every log query with an empty list, and
-    `hides_pool` counts no transaction of the pool in a pending count."""
+    where set; `empty_logs` answers every log query with an empty list,
+    `empty_ranges` every one over more than one block, and `hides_pool`
+    counts no transaction of the pool in a pending count."""
 
     def __init__(self, lag=0):
         self.lag = lag
         self.frozen = None
         self.empty_logs = False
+        self.empty_ranges = False
         self.hides_pool = False
 
 
@@ -410,10 +412,10 @@ class StandInProvider(BaseProvider):
             return self._answer(receipt)
         if method == "eth_getLogs":
             query = params[0]
-            if replica.empty_logs:
-                return self._answer([])
             low = self._number(query.get("fromBlock", "latest"), replica)
             high = min(self._number(query.get("toBlock", "latest"), replica), head)
+            if replica.empty_logs or (replica.empty_ranges and high > low):
+                return self._answer([])
             addresses = query.get("address")
             addresses = [addresses] if isinstance(addresses, str) else (addresses or [])
             topics = query.get("topics") or []

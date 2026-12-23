@@ -47,9 +47,11 @@ class Block(NamedTuple):
 
 def not_held(error: BaseException) -> bool:
     """Whether `error` is the answer of a replica that does not hold the
-    block asked: web3's BlockNotFound or TransactionNotFound, an empty answer
-    to a call (BadFunctionCallOutput), or a text of NOT_HELD_TEXTS."""
-    if isinstance(error, (BlockNotFound, BadFunctionCallOutput)):
+    block asked: web3's BlockNotFound, an empty answer to a call
+    (BadFunctionCallOutput), NotHeld (a read of this module that
+    had no answer, such as a block without the log its state names), or a
+    text of NOT_HELD_TEXTS."""
+    if isinstance(error, (NotHeld, BlockNotFound, BadFunctionCallOutput)):
         return True
     message = provider_message(error).lower()
     return any(text in message for text in NOT_HELD_TEXTS)
