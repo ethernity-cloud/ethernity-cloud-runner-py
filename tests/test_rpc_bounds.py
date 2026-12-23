@@ -294,9 +294,9 @@ def test_a_send_reads_again_after_a_read_the_rpc_did_not_serve(chain, monkeypatc
             raise requests.exceptions.HTTPError("429 Client Error: Too Many Requests")
 
     chain.hooks.append(rate_limited)
-    assert runner.contract.approve_order(ORDER) == TX
+    assert runner.contract.add_metadata_to_request(12, "etny-si", f"v1:close:{ORDER}") == TX
     assert refused == ["eth_getTransactionCount"]
-    assert [entry[4] for entry in chain.log if entry[0] == "send"] == ["_approveOrder"]
+    assert [entry[4] for entry in chain.log if entry[0] == "send"] == ["_addMetadataToRequest"]
 
 
 class _SessionCaller:

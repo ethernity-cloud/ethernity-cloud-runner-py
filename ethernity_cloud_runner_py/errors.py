@@ -120,11 +120,12 @@ class FeeCeilingError(Exception):
     it. Or the environment variable is the ceiling in force and does not hold
     a positive whole number of gwei in at most 30 digits: the message names
     the variable and its value.
-    protocolContract._build_sign_send raises it as it is, with no further
-    attempt, and a DO request it refuses is not sent again
-    (EthernityCloudRunner.create_do_request). The approval of an order, which
-    the placed order waits for, is tried again after it as after any other
-    failed send (EthernityCloudRunner.approve_order)."""
+    protocolContract._build_sign_send (a session's rows) and sends.Sender (a
+    run's faucet draw, token approval, request, rejection and cancel) raise
+    it as it is, before anything is signed, and the run ends with it. The
+    approval of an order, which the placed order waits for, is tried again
+    after it while the order's end lies far enough ahead
+    (EthernityCloudRunner.approve_task)."""
 
 
 class RunEndedError(RuntimeError):

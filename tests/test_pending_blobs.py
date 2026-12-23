@@ -1,37 +1,29 @@
-"""The intake queue after a task or a session input whose transaction was not
-sent. A task's sealed blobs are queued for the intake and delivered once its
-DO request is on chain; when create_task ends none of them is left queued,
-so the request of the next task posts its own blobs alone. A session input
-whose row was not sent, or was mined as reverted, leaves no blob queued
-either. The intake refuses a blob the request it is posted for does not name,
-which fails the delivery of the request that does exist.
+"""The intake queue of the blobs of each operation: a delivery, a signed
+lodge and a drop take the blobs of their own operation alone. A session input
+whose row was not sent, or was mined as reverted, leaves no blob queued. The
+intake refuses a blob the request it is posted for does not name, which fails
+the delivery of the request that does exist. A task's files go to an IPFS
+API of the caller's own before its request names them (test_request_flow.py,
+test_suite2_request.py): no intake serves a network of this release.
 
-No chain and no intake: the contract, the receipt and its event are
-stand-ins, a task's artefacts are sealed by the runner to a key set of the
-test's own, a session's stand-in runner seals with a marker, and requests is
-replaced by a recorder."""
+No chain and no intake: a session's stand-in runner seals with a marker, and
+requests is replaced by a recorder."""
 import logging
 from types import SimpleNamespace
 
 import pytest
 
 from ethernity_cloud_runner_py import ipfs
-from ethernity_cloud_runner_py import runner as runner_module
 from ethernity_cloud_runner_py.errors import FeeCeilingError
-from ethernity_cloud_runner_py.ipfs import IPFSClient, StorageLimitError
-from ethernity_cloud_runner_py.runner import EthernityCloudRunner
+from ethernity_cloud_runner_py.ipfs import IPFSClient
 from ethernity_cloud_runner_py.session import EthernityCloudSession, SessionError
 
-from eth_account import Account
-
 from ethernity_cloud_runner_py.key_sets import KeySet
-from ethernity_cloud_runner_py.suite2_envelope import KIND_SESSION_INPUT, SealOf
 
 from test_ipfs_client import Response, post_answering, record_sleeps
 from test_set_network import TRUSTEDZONE_PUBLIC_KEY
 
 INTAKE = "https://intake.invalid"
-RESOURCES = {"taskPrice": 1, "cpu": 1, "memory": 1, "storage": 1, "bandwidth": 1, "duration": 1, "validators": 1}
 TX = "0x" + "ab" * 32
 KEY = "0x" + "11" * 32
 REQUEST = 12
@@ -45,30 +37,6 @@ def sealed(monkeypatch, tmp_path):
     monkeypatch.setenv("ETHERNITY_CLOUD_KEY_DIR", str(tmp_path / "keys"))
 
 
-def _runner(send, receipt=None, event=True):
-    """A BLOXBERG TESTNET runner over the intake INTAKE whose DO request is `send`: its receipt is `receipt` (a
-    mined one by default) and carries the request event of REQUEST unless `event` is false. Its wallet is
-    KEY's, and the trustedzone's key set the gate took is TRUSTEDZONE_KEY_SET's (test_set_network), to which
-    it seals."""
-    runner = EthernityCloudRunner("BLOXBERG", "TESTNET")
-    runner.set_public_intake(INTAKE)
-    runner.private_key, runner.enclave_public_key = KEY, "certificate"
-    runner.signer = Account.from_key(KEY)
-    runner.trustedzone_key_set = KeySet(1, TRUSTEDZONE_PUBLIC_KEY)
-    runner.resources, runner.running = RESOURCES, True
-    eth = SimpleNamespace(get_transaction_receipt=lambda tx_hash: receipt or {"status": 1}, block_number=1)
-    runner.contract = SimpleNamespace(add_do_request=send, get_provider=lambda: SimpleNamespace(eth=eth),
-                                      get_protocol_address=lambda: runner.network_config.PROTOCOL_ADDRESS)
-    log = SimpleNamespace(args=SimpleNamespace(_rowNumber=REQUEST))
-    runner.protocol_contract = SimpleNamespace(
-        functions=SimpleNamespace(_getOrdersCount=lambda: SimpleNamespace(call=lambda: 0)),
-        w3=SimpleNamespace(eth=eth),
-        events=SimpleNamespace(_addDORequestEV=lambda: SimpleNamespace(
-            process_receipt=lambda receipt, errors: [log] if event else [])))
-    runner.get_reason = lambda contract, tx_hash: "reverted"
-    return runner
-
-
 def _refused(*arguments):
     raise FeeCeilingError("the fee is above the ceiling")
 
@@ -80,67 +48,6 @@ def _sent(*arguments):
 def _posted(calls):
     """The CIDs the intake was posted, with the request each was posted for."""
     return [tuple(url.rsplit("/", 2)[1:]) for url, _ in calls]
-
-
-# ---- a task ----
-
-def test_a_task_whose_request_the_fee_ceiling_refuses_leaves_no_blob_queued(sealed, monkeypatch):
-    calls = post_answering(monkeypatch)
-    runner = _runner(_refused)
-    with pytest.raises(FeeCeilingError):
-        runner.create_task("code")
-    assert runner.storage().pending == {}
-    assert calls == []
-
-
-def test_the_next_task_posts_its_own_blobs_alone(sealed, monkeypatch):
-    calls = post_answering(monkeypatch, Response(200), Response(200), Response(200))
-    runner = _runner(_refused)
-    runner.input_data = "the first task's input"
-    with pytest.raises(FeeCeilingError):
-        runner.create_task("the first task's code")
-    first = {runner.challenge_ipfs_hash, runner.script_hash, runner.file_set_hash}
-    runner.contract.add_do_request = _sent
-    runner.input_data = "the second task's input"
-    assert runner.create_task("the second task's code") is True
-    second = [runner.challenge_ipfs_hash, runner.script_hash, runner.file_set_hash]
-    assert len(first) == 3 and not first & set(second)
-    assert _posted(calls) == [(str(REQUEST), cid) for cid in second]
-    assert runner.storage().pending == {}
-
-
-@pytest.mark.parametrize("receipt, event", [({"status": 0}, True), ({"status": 1}, False)],
-                         ids=["reverted", "without the request event"])
-def test_a_task_whose_request_is_not_on_chain_leaves_no_blob_queued(sealed, monkeypatch, receipt, event):
-    calls = post_answering(monkeypatch)
-    runner = _runner(_sent, receipt, event)
-    assert runner.create_task("code") is False
-    assert runner.storage().pending == {}
-    assert calls == []
-
-
-def test_a_task_one_of_whose_artefacts_the_intake_does_not_take_leaves_no_blob_queued(sealed, monkeypatch):
-    """The input is above the intake's limit: the challenge (a line of 4,568 bytes) and the code, sealed
-    before it, were queued."""
-    calls = post_answering(monkeypatch)
-    sent = []
-    runner = _runner(lambda *arguments: sent.append(arguments) or TX)
-    runner.storage().intake_max_bytes = 4800
-    runner.input_data = "i" * 5000
-    with pytest.raises(StorageLimitError):
-        runner.create_task("code")
-    assert runner.storage().pending == {}
-    assert sent == [] and calls == []
-
-
-def test_a_task_whose_delivery_the_intake_refuses_leaves_no_blob_queued(sealed, monkeypatch):
-    calls = post_answering(monkeypatch, Response(413, text="too large"))
-    runner = _runner(_sent)
-    with pytest.raises(RuntimeError, match="^intake refused "):
-        runner.create_task("code")
-    assert runner.do_request == REQUEST
-    assert len(calls) == 1
-    assert runner.storage().pending == {}
 
 
 def test_drop_pending_passes_over_what_is_not_queued():
@@ -213,22 +120,6 @@ def test_a_blob_another_thread_delivered_meanwhile_is_passed_over(monkeypatch):
     client.flush_pending(REQUEST, operation=operation)
     assert posted == [first, second]
     assert client.pending == {}
-
-
-def test_a_session_inputs_blob_is_not_posted_by_a_task_of_the_same_runner(sealed, monkeypatch):
-    """The intake refuses a blob the request it is posted for does not name: a task's delivery that posted an
-    open session's queued input under the task's request would fail after that request is on chain."""
-    calls = post_answering(monkeypatch, Response(200), Response(200), Response(200))
-    runner = _runner(_sent)
-    session_blobs = object()
-    seal = SealOf(KIND_SESSION_INPUT, runner.trustedzone_key_set, runner.network_config.CHAIN_ID,
-                  runner.network_config.PROTOCOL_ADDRESS, ORDER)
-    held_input, _ = runner._seal_artefact(b"an input whose row is not mined yet", seal, session_blobs)
-    queued = runner.storage().pending[session_blobs][held_input]
-    assert runner.create_task("code") is True
-    task = [runner.challenge_ipfs_hash, runner.script_hash]
-    assert _posted(calls) == [(str(REQUEST), cid) for cid in task]
-    assert runner.storage().pending == {session_blobs: {held_input: queued}}
 
 
 # ---- a session input ----

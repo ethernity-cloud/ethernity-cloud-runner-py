@@ -5,24 +5,24 @@ import threading
 import weakref
 from contextlib import contextmanager
 from queue import Empty, Queue
-from typing import Union, List, Optional, Dict, Any, Literal
-from datetime import datetime
+from types import SimpleNamespace
+from typing import List, Optional, Dict, Any, Tuple
 import requests
 from eth_account import Account
-from eth_typing import Address
 from web3 import Web3
 from web3.contract.contract import Contract
-from web3.exceptions import TimeExhausted, TransactionNotFound, Web3RPCError
+from web3.exceptions import TransactionNotFound, Web3RPCError
 from web3.logs import DISCARD
-from .errors import (install_web3_friendly_prefix_filter, raw_rpc_error_message, provider_message, FeeCeilingError,
+from .errors import (FeeCeilingError, install_web3_friendly_prefix_filter, raw_rpc_error_message, provider_message,
                      RunEndedError)
-from .contract.abi.polygonProtocolAbi import contract as polygonAbi
+from .contract.abi.olderCallsAbi import OLDER_CALLS_ABI
 from .contract.operation.imageRegistryContract import ImageRegistryContract
-from .contract.operation.protocolContract import NO_POX, deployment, protocolContract
+from .contract.operation.protocolContract import deployment, protocolContract
 from .contract.operation.esrContract import ESRContract
 from .contract.abi.keySetAbi import POX_APPROVALS_ABI
-from .chain_reads import ChainReads, Clock
+from .chain_reads import ChainReads, Clock, challenge_of, request_of, request_strings as request_strings_of
 from . import request_terms
+from .sends import Send, SendRefused, SendReverted, Sender
 from .key_sets import ChainKeySetReads, KeySet, runner_key_set
 from .rpc import read_again, rpc_answers
 from .state_cache import StateCache, parse_result_envelope
@@ -30,7 +30,7 @@ from binascii import hexlify
 from . import suite2_envelope
 from .challenge_blob import challenge_line, make_blob
 from .crypto import sha256
-from .request_strings import image_string, input_string, payload_string, raw_cid_digest, suite_of
+from .request_strings import image_string, input_string, payload_string, raw_cid_digest, reserved_prefix, suite_of
 from .result_keys import FileKeyStore, RequestKeys, ResultKeyStore, new_request_keys
 from .result_seal import ResultRefused, open_result, result_text
 from .suite2_envelope import KIND_CHALLENGE, KIND_INPUT, KIND_PAYLOAD, SealOf
@@ -40,7 +40,6 @@ from .enums import (
     ECNetwork,
     ECError,
     ECEvent,
-    ECOrderTaskStatus,
     ECStatus,
     ECLog,
     OPERATOR_FAULT_CODES,
@@ -51,11 +50,8 @@ from .enums import (
 )
 import hashlib
 
-from .ipfs import IPFSClient, INTAKE_NETWORKS, PUBLIC_INTAKE, StorageLimitError, cidv1_raw
+from .ipfs import IPFSClient, PUBLIC_INTAKE, StorageLimitError, cidv1_raw
 from .utils import (
-    format_date,
-    is_address,
-    is_null_or_empty,
     normalize_node_address,
     parse_transaction_bytes_ut,
     generate_wallet,
@@ -80,17 +76,55 @@ def result_unsealed(task_code: int) -> bool:
     """Whether the result of task code `task_code` is given without a
     result.txt read (UNSEALED_RESULT_CODES)."""
     return task_code in UNSEALED_RESULT_CODES
-# How long check_order_for_task waits for a node to place an order on the DO
-# request before cancel_unclaimed_request cancels it; set_order_wait changes it.
-# A mainnet node defers a request by up to (registered nodes / 25) blocks to
-# spread orders.
+# How long, in chain time from the request's createdAt or from a rejection,
+# check_order_for_task waits for a node to place an order on the DO request
+# before it cancels it; set_order_wait changes it.
 DEFAULT_ORDER_WAIT_SECONDS = 1800
-# How often the chain is read while a transaction's receipt, the order a node
-# places on the request, the order's close and the result blob are waited for:
-# each is then seen within seconds of its block, and a wait costs the block
-# time and nothing more. The reads are cheap (eth_getTransactionReceipt,
-# eth_blockNumber and eth_getLogs over the blocks since the request in ranges
-# of at most GET_LOGS_MAX_BLOCKS, one struct read).
+# The chain time past the first block read past a deadline at which the runner
+# sends what it ends by time: the first block after a standstill carries the
+# whole gap, and a node's send held in the pool meanwhile is mined first.
+CANCEL_AFTER_SECONDS = 60
+# How often the wait for a node is told.
+ORDER_WAIT_TOLD_SECONDS = 60
+# The time past the order's start time-out its end must lie ahead of the block
+# for the order to be approved: the trustedzones' stop margin and start
+# allowance (result-fields.json v6.run.networks startAllowanceSeconds).
+APPROVAL_MARGIN_SECONDS = 600
+# settlementOutcome of a rejected order.
+OUTCOME_REJECTED = 4
+# How many times an add refused or reverted is tried again once the escrow or
+# the funds moved, and a cancel_request whose request a node booked.
+ADD_ATTEMPTS = 3
+CANCEL_ATTEMPTS = 3
+# The chain time back from the head in which the wallet's open requests are
+# told before an add (request_terms.T3).
+OPEN_REQUESTS_SECONDS = 7200
+# The requests the runners of this process hold, by ((chain id, PoX), id).
+_HELD_REQUESTS = set()
+# What a run is refused with that names no IPFS API of the caller's own.
+NO_STORAGE = ("No IPFS API of the caller's own is set: a run's files are added to a Kubo RPC API the caller names "
+              "with set_storage_ipfs(url, token) before the run, and no payload intake serves a network of this "
+              "release. Nothing was sent.")
+
+
+class RequestError(RuntimeError):
+    """A run's failure after its request was added: `do_request_id` and,
+    once known, `order_id` name them."""
+
+    def __init__(self, message: str, do_request_id: Optional[int], order_id: Optional[int]) -> None:
+        super().__init__(message)
+        self.do_request_id = do_request_id
+        self.order_id = order_id
+
+
+class NoNodeError(RequestError):
+    """No node placed an order on the request in its wait: it is cancelled,
+    and its escrow is in the wallet's balance inside the PoX."""
+# How often the chain is read while the order a node places on the request
+# (orderOfDORequest at one block), its approval, the order's close, a
+# session row's receipt and the result blob are waited for: each is then seen
+# within seconds of its block, and a wait costs the block time and nothing
+# more.
 CHAIN_POLL_SECONDS = 5
 # The widest block range one eth_getLogs call asks for. The LitVM LiteForge
 # RPC hosted by Zeeve (rpc.testnet.liteforge.zeeve.net) refuses a wider one:
@@ -130,8 +164,8 @@ RUN_ENDED = ("The runner was closed with close() while this run or session submi
 # mined: RUN_ENDED_REQUEST when its id was read from the receipt,
 # RUN_ENDED_REQUEST_SENT when only its transaction was sent; RECOVER is how
 # the escrow comes back.
-RECOVER = ("on a connected runner of the same network and wallet, runner.contract.cancel_do_request(id) returns "
-           "the escrow while no node has taken the request; once a node has placed an order on it, "
+RECOVER = ("on a connected runner of the same network and wallet, runner.cancel_request(id) returns "
+           "the escrow while no order of the request runs; once a node has placed an order on it, "
            "list_sessions() names the order and attach_session(order_id) gives a handle that closes it.")
 RUN_ENDED_REQUEST = " Its DO request {request_id} was sent in transaction {request_hash} and holds its escrow: " + RECOVER
 RUN_ENDED_REQUEST_SENT = (" Its DO request was sent in transaction {request_hash}: once mined, the request holds its "
@@ -213,13 +247,22 @@ class _Run:
     one its transactions go through (EthernityCloudRunner._sender); `ended`
     is set once the thread that works for it has left it. `request_hash` and
     `request_id` are the transaction hash and the id of the DO request it
-    sent, once create_do_request has them; None before."""
+    sent, once the add (_add_request) has them; None before."""
 
     def __init__(self, contract: Optional[protocolContract]) -> None:
         self.contract = contract
         self.ended = threading.Event()
         self.request_hash: Optional[str] = None
         self.request_id: Optional[int] = None
+        # The requests the run added, as _HELD_REQUESTS keeps them, until the
+        # run is over.
+        self.held: set = set()
+
+    def release(self) -> None:
+        """Takes the run's requests out of those the runners of this process
+        hold (_HELD_REQUESTS)."""
+        _HELD_REQUESTS.difference_update(self.held)
+        self.held.clear()
 
 
 class EthernityCloudRunner:
@@ -272,13 +315,14 @@ class EthernityCloudRunner:
         self.key_store: ResultKeyStore = FileKeyStore()
         self.do_hash: Optional[str] = None
         self.do_request: int = -1
+        # The count of requests read before the add of the request in hand,
+        # from which it is looked for again (_held_to_request).
+        self.request_from_id: Optional[int] = None
         self.order: Optional[Any] = None
         self.order_id: int = -1
         self.script_hash: str = ""
         self.file_set_hash: str = ""
         self.input_data: Optional[str] = None
-        self.order_placed_timer: Optional[Any] = None  # Unused? Consider removing
-        self.task_has_been_picked_for_approval: bool = False
         self.get_result_from_order_repeats: int = 1
         # Runner-managed ESR state cache. ON BY DEFAULT: esr_read serves
         # unchanged state after a free on-chain check, so repeat reads cost no
@@ -301,7 +345,6 @@ class EthernityCloudRunner:
         self.event_queue: Queue = Queue()  # Queue to store events
         self.processed_events: List[str] = []  # List to store processed events
         self.task_thread: Optional[threading.Thread] = None
-        self.current_order_index: int = 0
         self.status: ECStatus = ECStatus.RUNNING
         self.progress: ECEvent = ECEvent.INIT
         self.last_error: Optional[str] = None
@@ -343,8 +386,9 @@ class EthernityCloudRunner:
         # are still referenced: close() retires each of them, and
         # set_max_fee_per_gas sets the ceiling of each.
         self._contracts = weakref.WeakSet()
-        # The key under which the task being created queues its blobs for
-        # the intake (create_task); None outside a task's creation.
+        # The operation a task's files are sealed under while create_task
+        # makes them (_seal_artefact holds them to the bound of a file); None
+        # outside a task's creation.
         self._task_blobs: Optional[object] = None
         # The run in progress: the run() whose thread is at work, or the
         # run_session() or attach_session() call under way; None otherwise.
@@ -543,6 +587,7 @@ class EthernityCloudRunner:
             if self._run is run:
                 self._run = None
             del self._calling.run
+            run.release()
             run.ended.set()
     def _hold_session(self, run: _Run, session: Any) -> None:
         """Adds the handle the run_session() or attach_session() call `run`
@@ -568,9 +613,8 @@ class EthernityCloudRunner:
         attach_session(), sends through the contract the runner held when
         that run began, and only while it is the runner's run in progress:
         once close() has ended it, errors.RunEndedError is raised and nothing
-        is sent. Any other thread (a direct call of check_allowance,
-        create_do_request, approve_order or cancel_unclaimed_request) sends
-        through the contract the runner holds."""
+        is sent. Any other thread (a call of cancel_request, or a direct call
+        of a step of a run) sends through the contract the runner holds."""
         run = getattr(self._calling, "run", None)
         if run is None:
             return self.contract
@@ -579,14 +623,15 @@ class EthernityCloudRunner:
         return run.contract
     def _drop_order(self) -> None:
         """Forgets the order in hand: its ids and hashes (reset), its
-        request's challenge, block and order count, and its node."""
+        request's challenge, block and the count of requests read before its
+        add, and its node."""
         self.reset()
         self.challenge_hash = b""
         self.request_keys = None
         self.challenge_ipfs_hash = ""
         self.challenge_line = ""
         self.request_start_block = None
-        self.current_order_index = 0
+        self.request_from_id = None
         self.node_address = ""
     def _protocol_contract(self, network_name: str, network_type: str, signer: Account,
                            contracts: Optional[Dict[str, str]]) -> protocolContract:
@@ -608,7 +653,7 @@ class EthernityCloudRunner:
         """Makes `contract` the one every read and transaction of the runner
         goes through, with its protocol and token contracts."""
         self.contract = contract
-        self.protocol_abi = polygonAbi.get("abi")
+        self.protocol_abi = OLDER_CALLS_ABI
         self.token_contract = contract.token_contract
         self.protocol_contract = contract.protocol_contract
     def connect(self) -> None:
@@ -677,65 +722,6 @@ class EthernityCloudRunner:
         on any exception, and the last exception is raised after that."""
         return self.retry_operation(read, max_retries=PRE_REQUEST_READ_ATTEMPTS,
                                     delay=PRE_REQUEST_READ_RETRY_SECONDS, backoff_factor=1)
-    def check_allowance(self) -> None:
-        """The allowance step before a DO request: the wallet's allowance for
-        the protocol on the token is read (_read_before_request), and when it
-        is below the request's escrow (protocolContract.request_escrow, the
-        amount the PoX pulls with transferFrom) the protocol is approved for
-        exactly the escrow and the approval is waited for; an allowance at or
-        above the escrow is left as it is. Raises RuntimeError naming the
-        token, the wallet, the protocol and the provider's message when no
-        read answers, ValueError when the approval is not mined or
-        reverts."""
-        self.logger.info("Checking allowance on the current wallet...")
-        escrow = protocolContract.request_escrow(self.resources)
-        wallet = self.signer.address
-        protocol = self.contract.get_protocol_address()
-        try:
-            allowance = self._read_before_request(
-                lambda: self.token_contract.functions.allowance(wallet, protocol).call())
-        except Exception as e:
-            raise RuntimeError(
-                f"could not read the {self.network_config.TOKEN_NAME} allowance of {wallet} "
-                f"for {protocol} at {self.contract.get_token_address()}: {provider_message(e)}") from e
-        if allowance < Web3.to_wei(escrow, "ether"):
-            self.logger.info(f"Approving allowance for {escrow} {self.network_config.TOKEN_NAME}")
-            transaction_hash = self._sender().set_allowance(escrow)
-            receipt = self.poll_transaction(transaction_hash, max_attempts=100)
-            if not receipt or receipt["status"] != 1:
-                raise ValueError("Allowance approval failed.")
-            self.logger.info("Allowance approved")
-        self.logger.info("Allowance check completed.")
-    def _check_balance(self) -> None:
-        """The wallet's token balance against the request's escrow
-        (protocolContract.request_escrow): a wallet below it draws the token's
-        faucet and, on an entry that holds TOKEN_FAUCET_BELOW (POLYGON AMOY
-        and AMOY_UNSAFE, whose token is one), while the wallet holds less than
-        that many tokens, the balance below which that faucet gives;
-        elsewhere it raises ValueError naming the token, why its faucet does
-        not serve, the wallet and the amount a transfer has to bring, and no
-        transaction is sent. The balance is read with _read_before_request;
-        the RuntimeError of a read no try answered
-        (protocolContract.get_balance) is raised as it is, and no faucet is
-        drawn on it."""
-        self.logger.info("Checking wallet balance...")
-        balance = int(self._read_before_request(self.contract.get_balance))
-        escrow = protocolContract.request_escrow(self.resources)
-        if balance >= escrow:
-            return
-        token = self.network_config.TOKEN_NAME
-        gives_below = getattr(self.network_config, "TOKEN_FAUCET_BELOW", None)
-        if gives_below is not None and balance >= gives_below:
-            faucet = f"has a faucet that gives to a wallet holding less than {gives_below} {token}"
-        else:
-            self.logger.info("Insufficient wallet balance, using testnet faucet...")
-            self._sender().faucet()
-            return
-        raise ValueError(
-            f"Insufficient wallet balance. Required: {escrow}, Available: {balance}. The token {token} "
-            f"({self.contract.get_token_address()}) of {self.network_name} {self.network_type} {faucet}: "
-            f"the wallet {self.signer.address} needs a transfer of {escrow - balance} {token} or more before "
-            "the request.")
     def _resolve_trustedzone(self, trustedzone_enclave: Optional[str]) -> str:
         """The trustedzone a task runs on: `trustedzone_enclave` when given,
         else the network's. An -unsafe trustedzone runs without a CAS, and
@@ -822,37 +808,15 @@ class EthernityCloudRunner:
                                  (self.securelock_enclave, self.trustedZoneImage), registry.get_contract().address)
         self.logger.info(f"The trustedzone's suite-2 key set: key version {key_set.key_version}")
         return key_set
-    def get_reason(self, contract: Contract, tx_hash: str) -> str:
-        """Get the revert reason for a failed transaction."""
-        try:
-            tx = contract.w3.eth.get_transaction(tx_hash)
-            if not tx:
-                return "Transaction not found"
-            # Simulate call to get revert reason
-            tx_dict = tx.copy()
-            tx_dict.pop('gasPrice', None)  # Use pop to avoid KeyError
-            code = contract.w3.eth.call(tx_dict, tx['blockNumber'])
-            reason = Web3.to_text(hexstr=code[68:])  # Standard revert data offset
-            return reason.strip()
-        except Exception as e:
-            self.logger.error(f"Error getting transaction reason: {e}")
-            return "Unknown error"
-    def poll_transaction(self, tx_hash: str, max_attempts: int = 10) -> Optional[Dict]:
-        """The receipt of `tx_hash`, read every CHAIN_POLL_SECONDS for up to
-        `max_attempts` blocks (max_attempts * block_time seconds). None when
-        the transaction is not mined by then, or the run was cancelled."""
-        provider = self.contract.get_provider().eth if self.contract else None
-        if not provider:
-            raise RuntimeError("No provider available.")
-        return self._poll_receipt(provider, tx_hash, max_attempts, self.is_running)
     def _poll_receipt(self, provider: Any, tx_hash: str, max_attempts: int, in_progress: callable) -> Optional[Dict]:
-        """poll_transaction's wait, through the eth module `provider`, for as
-        long as `in_progress()` holds: the runner's is_running for a run, a
-        session handle's own state for a row of that handle, whose receipt
-        is read through the contract the handle was made with. A read the
-        RPC does not answer (requests.RequestException: no connection, no
-        answer within rpc.RPC_TIMEOUT) is made again at the next poll, as a
-        receipt not found yet is."""
+        """The receipt of a session row's transaction `tx_hash` (session.py),
+        read every CHAIN_POLL_SECONDS through the eth module `provider` for up
+        to `max_attempts` blocks (max_attempts * block_time seconds) and for
+        as long as `in_progress()` holds, the handle's own state; None when
+        it is not mined by then. A read the RPC does not answer
+        (requests.RequestException: no connection, no answer within
+        rpc.RPC_TIMEOUT) is made again at the next poll, as a receipt not
+        found yet is."""
         self.logger.info(f"Submitting transaction {tx_hash}")
         deadline = time.monotonic() + max_attempts * self.block_time
         attempt = 0
@@ -875,15 +839,6 @@ class EthernityCloudRunner:
                 return None
             self.logger.debug(f"Transaction {tx_hash} still processing, check {attempt}")
             time.sleep(min(CHAIN_POLL_SECONDS, left))
-    def wait_for_transaction_to_be_processed(self, contract: Contract, transaction_hash: str, max_attempts: int = 10) -> bool:
-        """Wait for transaction to be mined and check status."""
-        receipt = self.poll_transaction(transaction_hash, max_attempts)
-        if receipt and receipt['status'] == 1:
-            return True
-        if receipt and receipt['status'] == 0:
-            reason = self.get_reason(contract, transaction_hash)
-            self.logger.error(f"Transaction failed: {reason}")
-        return False
     def check_web3_connection(self) -> bool:
         """Whether the RPC answers (rpc.rpc_answers, asked again while it does
         not, and not again in the thread of a run close() ended) and the
@@ -915,23 +870,26 @@ class EthernityCloudRunner:
         request, with the digest of the request's challenge CID."""
         return SealOf(kind, self.trustedzone_key_set, self.network_config.CHAIN_ID,
                       self.contract.get_protocol_address(), 0, self.signer.address, challenge_digest)
-    def _request_challenge(self, payload: bytes) -> tuple:
+    def _request_challenge(self, payload: bytes, input_data: Optional[bytes] = None) -> tuple:
         """(keys, CID, line) of the challenge of the request being made. A
         payload the held cache holds for this enclave key, account, chain and
-        PoX was sealed for the challenge held with it; that challenge is
-        taken where the key store holds its keys, so the request names the
-        held payload. Otherwise the runner draws a request's keys
+        PoX was sealed for the challenge held with it, and so was an input,
+        asked for after the payload; that challenge is taken where the key
+        store holds its keys, so the request names the held object.
+        Otherwise the runner draws a request's keys
         (result_keys.new_request_keys), seals the blob of the client
         challenge and the result key as a challenge (kind 0x01) to the
         trustedzone's key set and makes its stored line, whose CID is that
         of one raw block; the keys are kept under the CID
         (key_store.keep) before anything else of the request is sealed."""
-        held = self.storage().held_cache.held_challenge(
-            self._request_seal(KIND_PAYLOAD, None).reuse_prefix(payload))
-        if held is not None:
-            keys = self.key_store.find(held["cid"])
-            if keys is not None:
-                return keys, held["cid"], held["line"]
+        held_cache = self.storage().held_cache
+        asked = [(KIND_PAYLOAD, payload)] + ([(KIND_INPUT, input_data)] if input_data else [])
+        for kind, plaintext in asked:
+            held = held_cache.held_challenge(self._request_seal(kind, None).reuse_prefix(plaintext))
+            if held is not None:
+                keys = self.key_store.find(held["cid"])
+                if keys is not None:
+                    return keys, held["cid"], held["line"]
         keys = new_request_keys()
         _, result_key = KEM.result_key_pair(keys.result_key_seed)
         key_set = self.trustedzone_key_set
@@ -942,15 +900,15 @@ class EthernityCloudRunner:
         cid = cidv1_raw(line.encode("ascii"))
         self.key_store.keep(cid, keys)
         return keys, cid, line
-    def image_metadata(self, payload: bytes) -> str:
+    def image_metadata(self, payload: bytes, input_data: Optional[bytes] = None) -> str:
         """The image string of the request being made (metadata1): the
         securelock image, the trustedzone, the compose and the challenge's
         CID, field 5 empty (request_strings.image_string). The challenge
-        (_request_challenge) is handed to the storage under the task's key
-        (_task_blobs), and its keys, CID and line are the runner's
-        (request_keys, challenge_ipfs_hash, challenge_line)."""
-        keys, cid, line = self._request_challenge(payload)
-        stored = self.storage().upload_to_ipfs(line.encode("ascii"), operation=self._task_blobs)
+        (_request_challenge) is added to the storage, which is held to its
+        CID, and its keys, CID and line are the runner's (request_keys,
+        challenge_ipfs_hash, challenge_line)."""
+        keys, cid, line = self._request_challenge(payload, input_data)
+        stored = self.storage().upload_to_ipfs(line.encode("ascii"))
         if stored != cid:
             raise ValueError(f"The storage named the challenge {stored}, not {cid}.")
         self.request_keys, self.challenge_ipfs_hash, self.challenge_line = keys, cid, line
@@ -996,77 +954,226 @@ class EthernityCloudRunner:
         self.file_set_hash = self._request_object(input_data.encode("utf-8"), KIND_INPUT)
         self.logger.info(f"Uploaded sealed input to IPFS: {self.file_set_hash}")
         return input_string(self.file_set_hash, input_checksum, False)
-    def create_do_request(self, image_metadata: str, code_metadata: str, input_metadata: str, node_address: Address) -> bool:
-        """Create a DO request on the contract. The run the calling thread
-        works for (a run() or a session submission) records the request's
-        transaction hash once it is sent and its id once read from the
-        receipt (_Run.request_hash, _Run.request_id). A request a hand-over
-        of which went unanswered before close() retired the contract may be
-        mined: the run records its hash from the errors.RunEndedError that
-        names it (transaction_hash), which is raised on."""
-        run = getattr(self._calling, "run", None)
-        if not self.contract:
-            raise RuntimeError("Contract not initialized.")
-        self.logger.info("Submitting transaction for DO request")
-        # An unpinned request must leave Metadata4 EMPTY: the contract's
-        # "any node may take it" path is metadata4.length == 0. The zero
-        # address is a 42-character string, so it takes the delegated branch,
-        # parses to 0x0 and reverts with "node address invalid" for every
-        # caller -- no node can ever place an order. The zero address is
-        # therefore written as the empty string, like no address at all.
-        node_address = normalize_node_address(node_address)
-        node_address = Web3.to_checksum_address(node_address) if node_address else ""
-        def send_tx():
-            return self._sender().add_do_request(image_metadata, code_metadata, input_metadata, node_address, self.resources)
-        # A request the fee ceiling refuses is not sent again: the refusal
-        # ends the tries and the submission.
+    # ---- the request on the PoX ----
+
+    def _sends(self) -> Sender:
+        """The sends of the calling thread's run, through the contract it
+        sends with (_sender), told through the runner's log."""
+        return Sender(self._sender(), self.logger.warning, self._ended_run, self._clock)
+
+    def _check_terms(self, session: bool) -> None:
+        """The reads of the request's terms at one block, the head read first,
+        before anything of the request is sealed or sent (tried as the reads
+        before a request are): claimsOn() of the PoxMatching the PoX names,
+        the pricing's params(), the securelock image's records and EPC units,
+        the matching's mark of the image, a pinned node's standing, the price
+        of quote() and the parameter sets. What is read is told: the image's
+        records, the bid where none was given, and each request of this
+        wallet of the last two hours that is still open (request_terms.T3).
+        Refused before anything is sent (request_terms.TermsRefused, or
+        RuntimeError where the network serves requests by claims): settings
+        the add would revert on, an EPC above its bound, a marked image
+        without allow_marked_image, a pinned node that gets no order. The
+        terms are kept for create_task (_terms)."""
+        terms = request_terms.settings(self.resources, session)
+        reads = self._terms_reads()
+        registry = self.image_registry_contract.get_contract()
+        node = self.node_address
+
+        def read() -> tuple:
+            head = reads.reads.head()
+            block = head.number
+            return (head, reads.claims_on(block), reads.params(block),
+                    reads.image(block, registry, self.enclave_image_ipfs_hash),
+                    reads.marked(block, self.enclave_image_ipfs_hash),
+                    reads.node_refusal(block, Web3.to_checksum_address(node), head.timestamp) if node else None,
+                    reads.price(block), reads.parameter_sets(block))
+
+        head, claims, params, (records, image_units), marked, node_refusal, price, sets = (
+            self._read_before_request(read))
+        if claims:
+            raise RuntimeError(request_terms.CLAIMS_ON)
+        self.logger.info(request_terms.records_text(self.enclave_image_ipfs_hash, records))
+        memory = max(terms.memory, int(records[3]))
+        epc = request_terms.epc_units(image_units, terms.epc_mib)
+        if marked and not terms.allow_marked_image:
+            raise request_terms.TermsRefused(
+                f"the network's matching marks the image {self.enclave_image_ipfs_hash} (imageHealth); "
+                "allow_marked_image=True takes it")
+        if node_refusal is not None:
+            raise request_terms.TermsRefused(node_refusal)
+        bid = terms.bid
+        if bid is None:
+            bid = request_terms.bid_of_quote(price, terms.headroom)
+            self.logger.warning(f"No bid was given: the bid is the quote's price of {price} wei a CU-hour and "
+                                f"{terms.headroom} % of it, {bid} wei.")
+        request_terms.add_terms(terms, epc, memory, bid, ["", "", "", ""], False, int(params[9]), int(params[11]))
+        for key in terms.passed_over:
+            if key == "validators" and terms.instances != 1:
+                continue
+            self.logger.warning(f"The setting {key} is passed over: a request of this release takes neither a task "
+                                "price nor validators of its own.")
+        self._terms = SimpleNamespace(settings=terms, memory=memory, epc=epc, bid=bid, reads=reads,
+                                      gflops_max=int(params[9]), max_order_hours=int(params[11]),
+                                      gflops_default=int(params[17]),
+                                      file_max_bytes=request_terms.file_max_bytes(sets, head.timestamp))
+        self._tell_open_requests(reads, head)
+
+    def _tell_open_requests(self, reads: request_terms.TermsReads, head) -> None:
+        """request_terms.T3 for each request of this wallet added in the last
+        OPEN_REQUESTS_SECONDS of chain time that is AVAILABLE or whose order
+        is OPEN and that no runner of this process holds; a read that fails
+        tells nothing."""
         try:
-            transaction_hash = self.retry_operation(send_tx, max_retries=50, backoff_factor=2,
-                                                    final=(FeeCeilingError,))
-        except RunEndedError as ended:
-            if run is not None and ended.transaction_hash is not None:
-                run.request_hash = ended.transaction_hash
-            raise
-        if not transaction_hash:
-            return False
-        self.do_hash = transaction_hash
-        if run is not None:
-            run.request_hash = transaction_hash
-        # The receipt poll_transaction returns is the one the event is read
-        # from: a second read can land on an RPC replica that has not seen the
-        # transaction yet and raise TransactionNotFound.
-        receipt = self.poll_transaction(transaction_hash, max_attempts=100)
-        if not receipt or receipt['status'] != 1:
-            reason = self.get_reason(self.protocol_contract, transaction_hash) if receipt else "no receipt"
-            self.logger.error(f"Unable to create DO request: {reason}")
-            return False
-        # errors=DISCARD: a DO-request receipt carries other logs (ERC-20
-        # Transfer, other protocol events) besides _addDORequestEV. web3's
-        # default (WARN) prints a MismatchedABI warning for every non-matching
-        # log while still returning the one we want -- pure noise. DISCARD drops
-        # ONLY the non-matching logs; the _addDORequestEV event we depend on is
-        # decoded identically. It never hides a failed tx (that is caught above
-        # by is_processed) nor a missing event (handled explicitly below).
-        processed_logs = self.protocol_contract.events._addDORequestEV().process_receipt(receipt, errors=DISCARD)
-        if not processed_logs:
-            # The tx succeeded but the receipt carries no _addDORequestEV event
-            # -- we cannot know the DO request row number, so DO NOT proceed with
-            # a wrong/unknown value. Fail cleanly instead of crashing or guessing.
-            self.logger.error(
-                f"DO request tx {transaction_hash} confirmed but emitted no "
-                f"_addDORequestEV event; refusing to proceed without the request id.")
-            return False
-        self.do_request = processed_logs[0].args._rowNumber
-        if run is not None:
-            run.request_id = self.do_request
-        self.logger.info(f"{transaction_hash} confirmed!")
-        self.logger.info(f"Request {self.do_request} was created successfully!")
-        # An artefact the held cache carried is referenced on chain now.
-        self.storage().release_held([self.challenge_ipfs_hash, self.script_hash, self.file_set_hash])
-        # With the public intake, the artefacts named in the request, those
-        # its task queued, are delivered now that the request is on chain.
-        self.storage().flush_pending(self.do_request, operation=self._task_blobs)
-        return True
+            start = request_terms.block_at_time(reads.reads, head.timestamp - OPEN_REQUESTS_SECONDS, head)
+            ids = request_terms.added_by(self.contract.pox_contract, self.signer.address, start, head.number,
+                                         GET_LOGS_MAX_BLOCKS)
+            held = {request_id for key, request_id in _HELD_REQUESTS if key == self._requests_key()}
+            for request_id, escrow in reads.open_requests(head.number, self.signer.address, ids, held):
+                self.logger.warning(request_terms.T3.format(id=request_id, e=escrow))
+        except Exception as error:
+            self.logger.debug(f"The open requests of this wallet were not read ({provider_message(error)})")
+
+    def _requests_key(self) -> tuple:
+        """The chain and the PoX a request id of this runner names."""
+        return int(self.network_config.CHAIN_ID), self.contract.get_protocol_address().lower()
+
+    def _funds(self, reads: request_terms.TermsReads, escrow: int) -> Tuple[int, int, int, int]:
+        """(ledger balance, token balance, allowance, block) at one block."""
+        wallet = self.signer.address
+
+        def read() -> tuple:
+            block = reads.reads.head().number
+            return (reads.ledger_balance(block, wallet), reads.token_balance(block, wallet),
+                    reads.allowance(block, wallet), block)
+
+        return self._read_before_request(read)
+
+    def _cover(self, reads: request_terms.TermsReads, escrow: int) -> Tuple[int, int]:
+        """The escrow covered before the add: what the balance inside the PoX
+        pays and what the token's balance pays; a wallet whose token balance
+        does not cover the rest draws the token's faucet (on an entry that
+        holds TOKEN_FAUCET_BELOW only while it holds less), else the run is
+        refused with both figures. The PoX is approved for the whole escrow
+        where the allowance is below the rest (runner-terms.json
+        rules.sends)."""
+        ledger, balance, allowance, _ = self._funds(reads, escrow)
+        taken, pulled = request_terms.ledger_charge(ledger, escrow)
+        token = self.network_config.TOKEN_NAME
+        if balance < pulled:
+            below = getattr(self.network_config, "TOKEN_FAUCET_BELOW", None)
+            if below is None or balance < below * 10 ** 18:
+                self.logger.info(f"The wallet holds {balance} wei of {token}; it draws the token's faucet.")
+                self._sends().send(Send("The faucet", lambda: self.contract.token_contract.functions.faucet(),
+                                        lambda block: True))
+                ledger, balance, allowance, _ = self._funds(reads, escrow)
+                taken, pulled = request_terms.ledger_charge(ledger, escrow)
+            if balance < pulled:
+                raise request_terms.TermsRefused(
+                    f"the escrow is {escrow} wei, and the wallet {self.signer.address} holds {ledger} wei inside the "
+                    f"PoX and {balance} wei of {token}: a transfer of {pulled - balance} wei of {token} or more "
+                    "covers it")
+        if allowance < pulled:
+            pox = self.contract.get_protocol_address()
+            self.logger.info(f"Approving the PoX {pox} for the escrow of {escrow} wei of {token}")
+            token_contract = self.contract.token_contract
+            self._sends().send(Send(
+                "The token's approval", lambda: token_contract.functions.approve(pox, escrow),
+                lambda block: reads.allowance(block, self.signer.address) >= escrow))
+        return taken, pulled
+
+    def _add_request(self, metadata: List[str]) -> bool:
+        """The add of the request whose strings are `metadata`: its terms
+        held to the PoX's bounds (request_terms.add_terms), its escrow at one
+        block, covered (_cover) and held to escrow_wei, and addDORequestV2
+        through a send whose effect is the request of this wallet that names
+        the challenge (chain_reads.request_of), judged at the network's
+        reading depth. An add refused at its estimate or mined reverted
+        took nothing: the escrow and the funds are read again, and where one
+        moved the add is tried again, ADD_ATTEMPTS times at most. The run
+        records the add's hash and the request's id (_Run.request_hash,
+        _Run.request_id); told: the request, its escrow and what came from
+        the balance inside the PoX."""
+        t = self._terms
+        terms = request_terms.add_terms(t.settings, t.epc, t.memory, t.bid, metadata, False, t.gflops_max,
+                                        t.max_order_hours)
+        arguments = request_terms.add_arguments(terms, metadata)
+        pox = self.contract.pox_contract
+        run = getattr(self._calling, "run", None)
+        last = None
+
+        def escrow_now() -> tuple:
+            """(escrow, its parts, the count of requests) at one block."""
+            def read() -> tuple:
+                block = t.reads.reads.head().number
+                network_fee, validator_fee, publisher = t.reads.fees(block, metadata[0])
+                chain_fee, _ = t.reads.chain_fee(block, t.settings)
+                count = int(t.reads.at(block, pox.functions._getDORequestsCount()))
+                return network_fee, validator_fee, publisher, chain_fee, count
+
+            network_fee, validator_fee, publisher, chain_fee, count = self._read_before_request(read)
+            return (*request_terms.escrow_of(t.bid, t.settings.max_gflops, t.gflops_default, t.settings.hours,
+                                             network_fee, validator_fee, publisher, chain_fee), count)
+
+        for _ in range(ADD_ATTEMPTS):
+            escrow, parts, before = escrow_now()
+            if t.settings.escrow_wei is not None and escrow > t.settings.escrow_wei:
+                raise request_terms.TermsRefused(f"the escrow is {escrow} wei, above escrow_wei, "
+                                                 f"{t.settings.escrow_wei} wei")
+            self.logger.info(f"The escrow: {escrow} wei, of which {parts}")
+            taken, _ = self._cover(t.reads, escrow)
+            funds = self._funds(t.reads, escrow)[:3]
+            effect_reads = ChainReads(self.contract.get_provider(), self._clock, self._ended_run)
+            challenge = self.challenge_ipfs_hash
+            send = Send("The request", lambda: pox.functions.addDORequestV2(*arguments),
+                        lambda block: request_of(effect_reads, pox, self.signer.address, challenge, before, block),
+                        self.network_config.READING_DEPTH)
+            try:
+                landed = self._sends().send(send)
+            except (SendRefused, SendReverted) as refused:
+                last = refused
+                if escrow_now()[0] == escrow and self._funds(t.reads, escrow)[:3] == funds:
+                    raise
+                continue
+            except RunEndedError as ended:
+                if run is not None and ended.transaction_hash is not None:
+                    run.request_hash = ended.transaction_hash
+                raise
+            self.do_hash, self.request_from_id = landed.transaction_hash, before
+            logs = []
+            if landed.receipt is not None:
+                logs = pox.events._addDORequestEV().process_receipt(landed.receipt, errors=DISCARD)
+            if logs:
+                self.do_request = int(logs[0]["args"]["_rowNumber"])
+                self.request_start_block = int(landed.receipt["blockNumber"])
+            else:
+                self.do_request = self._request_found(effect_reads, landed, before)
+                self.request_start_block = int(self._polled(lambda: effect_reads.call_at(
+                    effect_reads.head().number, pox.functions.getDORequestStamp(self.do_request)))[7])
+            if run is not None:
+                run.request_hash, run.request_id = landed.transaction_hash, self.do_request
+                run.held.add((self._requests_key(), self.do_request))
+            _HELD_REQUESTS.add((self._requests_key(), self.do_request))
+            self.logger.info(f"Request {self.do_request} is on chain; escrow {escrow} wei, {taken} of it from the "
+                             "balance inside the PoX.")
+            self.storage().release_held([self.challenge_ipfs_hash, self.script_hash, self.file_set_hash])
+            return True
+        raise last
+    def _request_found(self, reads: ChainReads, landed, before: int) -> int:
+        """The id of the request an add landed without its _addDORequestEV:
+        the effect that decided it, or, for a receipt that carries no such
+        log, the request of this wallet that names the challenge among those
+        from `before` at the receipt's block (chain_reads.request_of)."""
+        found = landed.effect
+        if found is None:
+            block = int(landed.receipt["blockNumber"])
+            found = self._polled(lambda: request_of(reads, self.contract.pox_contract, self.signer.address,
+                                                    self.challenge_ipfs_hash, before, block))
+            if found is False:
+                raise RuntimeError(f"The request's transaction {landed.transaction_hash} was mined in block {block}, "
+                                   "and no request of this wallet names its challenge there.")
+        return int(found)
+
     def parse_order_result(self, result: str) -> Dict[str, Any]:
         """Parse order result string."""
         try:
@@ -1381,35 +1488,22 @@ class EthernityCloudRunner:
             self.logger.error(f"The result of order {order_id} does not open ({refused.why}).")
             return None
     def create_task(self, code: str) -> bool:
-        """Create a new task: its challenge, code and input are sealed under
-        suite 2 to the trustedzone's key set (image_metadata,
-        payload_metadata, input_metadata) and its DO request is sent. With an
-        intake storage the sealed blobs are
-        queued under a key of the task's own (_task_blobs) and delivered once
-        the request is on chain (create_do_request); no other operation of
-        the runner posts or drops them, and the task posts no other's. When
-        the call ends none of them is left in the queue: a blob that was not
-        delivered, because the request was not sent or the delivery failed,
-        is dropped (IPFSClient.drop_pending), since the request of a later
-        task does not name it and the intake refuses it there. The order
-        count read is tried as the reads before a request are
-        (_read_before_request)."""
-        storage = self.storage()
-        blobs = self._task_blobs = object()
+        """Create a new task on the terms _check_terms read: its challenge,
+        code and input are sealed under suite 2 to the trustedzone's key set
+        (image_metadata, payload_metadata, input_metadata), each added to the
+        caller's IPFS API and held to the CID the runner gives its bytes
+        before anything names it, and its DO request is added
+        (_add_request); metadata4 names the pinned node, empty for none."""
+        self._task_blobs = object()
         try:
-            image_metadata = self.image_metadata(code.encode("utf-8"))
+            input_data = None if getattr(self, "_session_request", False) else self.input_data
+            image_metadata = self.image_metadata(code.encode("utf-8"),
+                                                 input_data.encode("utf-8") if input_data else None)
             code_metadata = self.payload_metadata(code)
             input_metadata = self.input_metadata()
-            self.current_order_index = self._read_before_request(
-                lambda: self.protocol_contract.functions._getOrdersCount().call())
-            # Anchor for the stateless event-log scans (find_order / result wait).
-            try:
-                self.request_start_block = self.protocol_contract.w3.eth.block_number
-            except Exception:
-                self.request_start_block = None
-            return self.create_do_request(image_metadata, code_metadata, input_metadata, self.node_address)
+            node = Web3.to_checksum_address(self.node_address) if self.node_address else ""
+            return self._add_request([image_metadata, code_metadata, input_metadata, node])
         finally:
-            storage.drop_pending(blobs)
             self._task_blobs = None
     def attach_task(self, order_id: int) -> Optional[Dict[str, Any]]:
         """Attach to an existing task."""
@@ -1418,80 +1512,239 @@ class EthernityCloudRunner:
         self.do_request = self.order[2]  # Assuming request_id is at index 2
         result = self.get_result_from_order(self.order_id)
         return result if result else None
-    def check_order_for_task(self) -> bool:
-        """Check for order creation with backoff."""
-        self.logger.info("Waiting for Ethernity CLOUD network...")
-        initial_delay = self.block_time
-        max_delay = 600
-        backoff_factor = 2
-        current_delay = initial_delay
-        retry_count = 0
-        wait_seconds = getattr(self, "order_wait_seconds", DEFAULT_ORDER_WAIT_SECONDS)
-        deadline = time.monotonic() + wait_seconds
+    def _chain(self) -> ChainReads:
+        return ChainReads(self.contract.get_provider(), self._clock, self._ended_run)
+
+    def _polled(self, read: callable) -> Any:
+        """`read()`, made again while the run lives and it fails, every
+        CHAIN_POLL_SECONDS: a wait's read decides nothing when it fails.
+        errors.RunEndedError once the run has ended."""
+        while True:
+            if self._ended_run():
+                raise RunEndedError(RUN_ENDED)
+            try:
+                return read()
+            except RunEndedError:
+                raise
+            except Exception as error:
+                self.logger.debug(f"A read of the wait failed ({provider_message(error)}); it is made again")
+            self._clock.sleep(CHAIN_POLL_SECONDS)
+
+    def _request_failed(self, text: str, call: str) -> RequestError:
+        return RequestError(f"{text} Request {self.do_request}{'' if self.order_id < 0 else f', order {self.order_id}'}"
+                            f": {call}.", self.do_request, None if self.order_id < 0 else self.order_id)
+
+    def check_order_for_task(self, since: Optional[int] = None) -> bool:
+        """The wait for a node's order on the request: orderOfDORequest at
+        one block every CHAIN_POLL_SECONDS, `booked` deciding (a request a
+        rejection freed keeps the rejected order's id); told every minute.
+        After order_wait_seconds of chain time from `since` (the request's
+        createdAt where None is given) the request is cancelled at a block at
+        least CANCEL_AFTER_SECONDS of chain time after the first one read
+        past that time, once it is held to this run's challenge
+        (_held_to_request: where its id names another request, the wait
+        starts again for the request found again); a cancel a node's
+        placement overtook takes the order.
+        True with self.order_id and self.order once an order is placed;
+        NoNodeError once the request is cancelled; False where the run
+        stopped."""
+        pox = self.contract.pox_contract
+        reads = self._chain()
+        wait = getattr(self, "order_wait_seconds", DEFAULT_ORDER_WAIT_SECONDS)
+        if since is None:
+            since = int(self._polled(lambda: reads.call_at(
+                reads.head().number, pox.functions.getDORequestStamp(self.do_request)))[6])
+        started, told, past = self._clock.monotonic(), self._clock.monotonic(), None
         while self.is_running():
-            if time.monotonic() >= deadline:
-                return self.cancel_unclaimed_request(wait_seconds)
-            try:
-                if self.find_order(self.do_request):
-                    self.logger.info("Connected!")
-                    return True
-                retry_count = 0
-                current_delay = initial_delay
-                time.sleep(CHAIN_POLL_SECONDS)
-            except Web3RPCError as e:
-                error_code = e.code if hasattr(e, 'code') else 'Unknown'
-                error_msg = raw_rpc_error_message(e) if hasattr(e, 'message') else str(e)
-                self.logger.error(f"Web3RPCError: Code {error_code} - {error_msg}. Retrying after {current_delay} seconds...")
-                time.sleep(current_delay)
-                retry_count += 1
-                current_delay = min(initial_delay * (backoff_factor ** retry_count), max_delay)
-            except Exception as e:
-                self.logger.error(f"Unexpected error: {type(e).__name__}: {str(e)}. Retrying after {current_delay} seconds...")
-                time.sleep(current_delay)
-                retry_count += 1
-                current_delay = min(initial_delay * (backoff_factor ** retry_count), max_delay)
+            head = self._polled(reads.head)
+            booked, order_id = self._polled(lambda: reads.call_at(
+                head.number, pox.functions.orderOfDORequest(self.do_request)))
+            if booked:
+                return self._take_order(int(order_id), head.number)
+            if head.timestamp >= since + wait:
+                past = past or head
+                if head.timestamp >= past.timestamp + CANCEL_AFTER_SECONDS:
+                    if not self._held_to_request(reads, head.number):
+                        return self.check_order_for_task()
+                    if self._cancel_available(self.do_request):
+                        raise NoNodeError(f"Request {self.do_request} was cancelled; its escrow is in your balance "
+                                          "inside the PoX.", self.do_request, None)
+                    continue
+            if self._clock.monotonic() - told >= ORDER_WAIT_TOLD_SECONDS:
+                told = self._clock.monotonic()
+                self.logger.info(f"Request {self.do_request}: no node has placed an order on it for "
+                                 f"{int((told - started) // 60)} min.")
+            self._clock.sleep(CHAIN_POLL_SECONDS)
         return False
-    def cancel_unclaimed_request(self, wait_seconds: float) -> bool:
-        """The DO request had no order after the wait: cancel it, which
-        returns its escrow, and return False. The contract refuses the cancel
-        once a node has booked the request; the order that node placed is
-        then taken (True) and the task goes on with it."""
-        self.logger.warning(f"No node took request {self.do_request} within {wait_seconds} s; cancelling it")
-        cancel_error = None
+
+    def _take_order(self, order_id: int, block: int) -> bool:
+        """The order a node placed on the request, read at `block`."""
+        reads = self._chain()
+        self.order_id = order_id
+        self.order = self._polled(lambda: reads.call_at(block, self.contract.pox_contract.functions._getOrder(order_id)))
+        self.logger.info(f"Order {order_id} of node {self.order[1]} is placed on request {self.do_request}.")
+        return True
+
+    def _cancel_available(self, request_id: int) -> bool:
+        """Cancels an AVAILABLE request (_cancelDORequest, its effect the
+        request's status CANCELED): True once cancelled, False where a
+        node's placement booked it first."""
+        pox = self.contract.pox_contract
+        reads = self._chain()
         try:
-            transaction_hash = self._sender().cancel_do_request(self.do_request)
-            if self.wait_for_transaction_to_be_processed(self.contract, transaction_hash, max_attempts=100):
-                self.logger.info(f"Request {self.do_request} cancelled; its escrow is returned")
+            self._sends().send(Send(
+                f"The cancel of request {request_id}", lambda: pox.functions._cancelDORequest(request_id),
+                lambda block: int(reads.call_at(block, pox.functions.getDORequestStamp(request_id))[9])
+                == request_terms.REQUEST_CANCELED))
+        except (SendRefused, SendReverted) as refused:
+            head = self._polled(reads.head)
+            booked, _ = self._polled(lambda: reads.call_at(head.number, pox.functions.orderOfDORequest(request_id)))
+            if booked:
                 return False
-            cancel_error = f"cancel transaction {transaction_hash} failed"
-        except Exception as e:
-            cancel_error = raw_rpc_error_message(e) if isinstance(e, Web3RPCError) else str(e)
-        try:
-            if self.find_order(self.do_request):
-                self.logger.info(f"Request {self.do_request} was booked meanwhile (order {self.order_id}); continuing with it")
+            raise RequestError(f"The cancel of request {request_id} was refused ({refused.reason}).",
+                               request_id, None) from refused
+        self.logger.info(f"Request {request_id} was cancelled; its escrow is in your balance inside the PoX.")
+        return True
+
+    def cancel_request(self, request_id: int) -> bool:
+        """Cancels request `request_id` of this wallet, whose escrow returns to
+        its balance inside the PoX: an AVAILABLE request is cancelled; one
+        BOOKED by an OPEN order has the order rejected and is then
+        cancelled, again where a node placed in between, CANCEL_ATTEMPTS
+        times at most. True once cancelled, or where it is cancelled already.
+        RequestError for a request whose order is running (the PoX's
+        terminateOrder ends it, not this call) or has ended, and after
+        CANCEL_ATTEMPTS placements; RuntimeError (NOT_CONNECTED) on a runner
+        without a protocol contract. Nothing is sent where the request's
+        state refuses."""
+        if self.contract is None:
+            raise RuntimeError(NOT_CONNECTED.format(call="cancel_request()"))
+        pox = self.contract.pox_contract
+        reads = self._chain()
+        for _ in range(CANCEL_ATTEMPTS):
+            head = self._polled(reads.head)
+            status = int(self._polled(lambda: reads.call_at(
+                head.number, pox.functions.getDORequestStamp(request_id)))[9])
+            if status == request_terms.REQUEST_CANCELED:
                 return True
-        except Exception as e:
-            self.logger.error(f"Could not look the order of request {self.do_request} up: {e}")
-        self.logger.error(f"Request {self.do_request} could not be cancelled: {cancel_error}")
+            if status == request_terms.REQUEST_AVAILABLE:
+                if self._cancel_available(request_id):
+                    return True
+                continue
+            _, order_id = self._polled(lambda: reads.call_at(head.number, pox.functions.orderOfDORequest(request_id)))
+            order_status = int(self._polled(lambda: reads.call_at(head.number,
+                                                                    pox.functions.getOrderStatus(order_id))))
+            if order_status == request_terms.ORDER_OPEN:
+                self._reject(int(order_id))
+                continue
+            if order_status == request_terms.ORDER_PROCESSING:
+                raise RequestError(f"Request {request_id}'s order {order_id} is running: the PoX's "
+                                   f"terminateOrder({order_id}) ends it, cancel_request does not.", request_id,
+                                   int(order_id))
+            raise RequestError(f"Request {request_id}'s order {order_id} has ended (status {order_status}): the "
+                               "request is not cancelled.", request_id, int(order_id))
+        raise RequestError(f"Request {request_id} was booked by a node each of {CANCEL_ATTEMPTS} times it was to "
+                           "be cancelled: cancel_request again.", request_id, None)
+
+    def _reject(self, order_id: int) -> None:
+        """Rejects the OPEN order `order_id` (rejectOrder, its effect
+        settlementOutcome 4): its request is AVAILABLE again with its whole
+        escrow. A rejection refused because the order is no longer OPEN
+        decides nothing: its status is read again by the caller."""
+        pox = self.contract.pox_contract
+        reads = self._chain()
+        try:
+            self._sends().send(Send(
+                f"The rejection of order {order_id}", lambda: pox.functions.rejectOrder(order_id),
+                lambda block: int(reads.call_at(block, pox.functions.settlementOutcome(order_id))) == OUTCOME_REJECTED))
+        except (SendRefused, SendReverted) as refused:
+            self.logger.info(f"The rejection of order {order_id} was refused ({refused.reason}).")
+
+    def _held_to_request(self, reads: ChainReads, block: int) -> bool:
+        """Whether the DORequestData of self.do_request, read at `block`,
+        names this run's challenge. Where it names another (a reorganization
+        of the chain gave the id to another add), the request is looked for
+        again among those from the count read before the add
+        (chain_reads.request_of): found, self.do_request is its id, the
+        order in hand is dropped and False is answered; not found, or with
+        no count read before an add, RequestError."""
+        pox = self.contract.pox_contract
+        metadata1 = self._polled(lambda: request_strings_of(reads, pox, self.do_request, block))[0]
+        if challenge_of(metadata1) == self.challenge_ipfs_hash:
+            return True
+        found = False
+        if self.request_from_id is not None:
+            found = self._polled(lambda: request_of(reads, pox, self.signer.address, self.challenge_ipfs_hash,
+                                                    self.request_from_id, block))
+        if found is False:
+            raise self._request_failed("The request's id names another request after a reorganization of the "
+                                       "chain, and no request of this wallet names this run's challenge.",
+                                       "list_requests names this wallet's requests")
+        self.logger.warning(f"Request {self.do_request} names another request after a reorganization of the "
+                            f"chain; this run's request is {found}.")
+        self.do_request, self.order_id, self.order = int(found), -1, None
         return False
+
     def approve_task(self) -> bool:
-        """Approve the task: approve_order's outcome. approve_order is called
-        again, a block time apart and up to 100 times, while it raises a node
-        error (Web3RPCError) before its approval is handed to the node. Once
-        it has handed one over it sends no other for the order, whatever its
-        receipt says: its outcome is returned, and a failure after it is
-        raised as RuntimeError."""
-        self.logger.info(f"Approving task {self.order_id}...")
-        max_attempts = 100
-        retry_count = 0
-        while self.is_running() and retry_count < max_attempts:
-            try:
-                return self.approve_order()
-            except Web3RPCError as e:
-                self.logger.error(f"Approval failed: {raw_rpc_error_message(e)}")
-            time.sleep(self.block_time)
-            retry_count += 1
-        self.logger.error(f"Max attempts ({max_attempts}) reached for task approval.")
+        """The approval of the order a node placed. A pinned request's order
+        is born approved: its status is waited for. Any other order, OPEN at
+        one block, is approved (_approveOrder, its effect orderApprovedAt not
+        0) while its end, orderPlacedAt plus the request's hours, lies at
+        least its start time-out (orderDeclared's third value) and
+        APPROVAL_MARGIN_SECONDS ahead of the block's time; otherwise it is
+        rejected, and the wait for a node goes on (check_order_for_task)
+        from that time, as after a rejection by its node. Before either the
+        request is held to this run's challenge (_held_to_request): where
+        its id names another request, the wait goes on for the request found
+        again. An approval the fee ceiling refuses (FeeCeilingError) is told
+        and tried again CHAIN_POLL_SECONDS later, so a ceiling raised
+        meanwhile holds from the next try. True once the order is
+        PROCESSING; False where the run stopped."""
+        pox = self.contract.pox_contract
+        reads = self._chain()
+        while self.is_running():
+            head = self._polled(reads.head)
+            order_id = self.order_id
+            status = int(self._polled(lambda: reads.call_at(head.number, pox.functions.getOrderStatus(order_id))))
+            if status == request_terms.ORDER_PROCESSING:
+                self.logger.info(f"Order {order_id} is approved.")
+                return True
+            if status != request_terms.ORDER_OPEN or self.node_address:
+                if status != request_terms.ORDER_OPEN:
+                    self.logger.info(f"Order {order_id} ended unapproved; the request waits for another node.")
+                    if not self.check_order_for_task(head.timestamp):
+                        return False
+                    continue
+                self._clock.sleep(CHAIN_POLL_SECONDS)
+                continue
+            if not self._held_to_request(reads, head.number):
+                if not self.check_order_for_task():
+                    return False
+                continue
+            placed, (_, _, start_timeout), stamp = self._polled(lambda: (
+                int(reads.call_at(head.number, pox.functions.orderPlacedAt(order_id))),
+                reads.call_at(head.number, pox.functions.orderDeclared(order_id)),
+                reads.call_at(head.number, pox.functions.getDORequestStamp(self.do_request))))
+            end = placed + int(stamp[4])
+            if end >= head.timestamp + int(start_timeout) + APPROVAL_MARGIN_SECONDS:
+                try:
+                    self._sends().send(Send(
+                        f"The approval of order {order_id}", lambda: pox.functions._approveOrder(order_id),
+                        lambda block: int(reads.call_at(block, pox.functions.orderApprovedAt(order_id))) != 0))
+                except (SendRefused, SendReverted) as refused:
+                    self.logger.info(f"The approval of order {order_id} was refused ({refused.reason}); its status "
+                                     "decides.")
+                except FeeCeilingError as refused:
+                    self.logger.warning(f"The approval of order {order_id} was not sent: {refused} It is tried "
+                                        f"again in {CHAIN_POLL_SECONDS} s while the order's end lies far enough "
+                                        "ahead.")
+                    self._clock.sleep(CHAIN_POLL_SECONDS)
+                continue
+            self.logger.warning(f"Order {order_id} ends at {end}, too near to run its start time-out of "
+                                f"{start_timeout} s: it is rejected, and the request waits for another node.")
+            self._reject(order_id)
+            if not self.check_order_for_task(head.timestamp):
+                return False
         return False
     def process_task(self) -> Optional[Dict[str, Any]]:
         """Process the task and get result."""
@@ -1515,74 +1768,12 @@ class EthernityCloudRunner:
                 "topics": topics,
             }))
         return logs
-    def find_order(self, doreq: int) -> bool:
-        """Find the order by request ID."""
-        # EVENT-FIRST: one _orderPlacedEV log scan since the request block
-        # yields the order number directly -- no struct scanning. The event
-        # has no indexed params, so the request id is matched after decoding.
-        start_block = getattr(self, "request_start_block", None)
-        if start_block is not None:
-            try:
-                w3 = self.protocol_contract.w3
-                for log in self._event_logs("_orderPlacedEV(uint256,uint256,uint256)", start_block):
-                    order_no, do_req_id, _dp_req_id = w3.codec.decode(
-                        ["uint256", "uint256", "uint256"], bytes(log["data"])
-                    )
-                    if do_req_id == doreq:
-                        self.logger.debug(f"_orderPlacedEV: order {order_no} for request {doreq}")
-                        self.order = self.protocol_contract.caller()._getOrder(order_no)
-                        self.order_id = order_no
-                        return True
-                return False
-            except Exception as e:
-                self.logger.debug(f"Event scan unavailable ({type(e).__name__}: {e}); falling back to order scan")
-        # FALLBACK: struct scan over orders created after our request.
-        count = self.protocol_contract.functions._getOrdersCount().call()
-        for i in range(count - 1, self.current_order_index - 1, -1):
-            order = self.protocol_contract.caller()._getOrder(i)
-            if order[2] == doreq:
-                self.order = order
-                self.order_id = i
-                return True
-        return False
-    def approve_order(self) -> bool:
-        """Approve the order with one _approveOrder transaction: True once it
-        is mined, False when it reverts or its receipt is not read within 100
-        blocks. The send is tried again (retry_operation) while it fails
-        before the transaction is handed to the node; the last such failure
-        is raised. A node error of a read after the hand-over (the receipt,
-        the order) is raised as RuntimeError naming the approval."""
-        if self.node_address != "":
-            self.logger.info(f"Transaction is delegated to {self.node_address}, skipping approval")
-            return True
-
-        def send_tx():
-            return self._sender().approve_order(self.order_id)
-
-        transaction_hash = self.retry_operation(send_tx, max_retries=50, backoff_factor=2)
-        try:
-            # wait_for_transaction_to_be_processed returns a bool, not a
-            # receipt.
-            approved = self.wait_for_transaction_to_be_processed(self.contract, transaction_hash, max_attempts=100)
-            if approved:
-                # The receipt came from one RPC replica; the order read can
-                # land on one that has not seen the order yet and revert.
-                self.node_address = self.retry_operation(lambda: self.contract.get_order(self.order_id))[1]
-        except Web3RPCError as e:
-            raise RuntimeError(
-                f"The approval {transaction_hash} of order {self.order_id} was handed to the node, and a read "
-                f"after it failed: {raw_rpc_error_message(e)}") from e
-        if approved:
-            self.logger.info(f"{transaction_hash} confirmed!")
-            self.logger.info(f"Task {self.order_id} approved successfully!")
-            return True
-        self.logger.error(f"Approval failed for transaction {transaction_hash}.")
-        return False
     @property
     def do_request_id(self) -> int:
         """The DO request of the current run: the _rowNumber of its
-        _addDORequestEV (create_do_request), the order's request on
-        attach_task; -1 before the request is on chain and after reset()."""
+        _addDORequestEV, or the request the add's effect found where no
+        receipt decided (create_task), the order's request on attach_task;
+        -1 before the request is on chain and after reset()."""
         return self.do_request
     def reset(self) -> None:
         """Reset state variables."""
@@ -1593,7 +1784,6 @@ class EthernityCloudRunner:
         self.script_hash = ""
         self.file_set_hash = ""
         self.get_result_from_order_repeats = 1
-        self.task_has_been_picked_for_approval = False
     def cleanup(self) -> None:
         """Cleanup resources."""
         self.reset()
@@ -1613,13 +1803,16 @@ class EthernityCloudRunner:
         reads before a request are (_read_before_request); a read no try
         answers raises RuntimeError naming the PoX and the provider's
         message, and each refusal RuntimeError naming what was read. Nothing
-        is sent before it, and each message says so."""
+        is sent before it, and each message says so. In the thread of a run
+        the reads go through the contract the run began with (_sender); a
+        run close() ended raises errors.RunEndedError and keeps nothing."""
         self.logger.info("Checking the protocol contract...")
-        pox = self.contract.get_protocol_address()
-        functions = self.contract.pox_contract.functions
+        contract = self._sender()
+        pox = contract.get_protocol_address()
+        functions = contract.pox_contract.functions
 
         def read() -> tuple:
-            block = self.contract.get_provider().eth.block_number
+            block = contract.get_provider().eth.block_number
             words = (functions.VERSION().call(block_identifier=block),
                      functions.erc20Address().call(block_identifier=block),
                      functions.suitesAdmitted().call(block_identifier=block))
@@ -1633,24 +1826,20 @@ class EthernityCloudRunner:
         except Exception as error:
             raise RuntimeError(f"The PoX {pox} did not answer the reads of its version, its token and its suites "
                                f"({provider_message(error)}). Nothing was sent.") from error
+        if self._ended_run():
+            raise RunEndedError(RUN_ENDED)
         if version != RELEASE_VERSION:
             raise RuntimeError(f"The PoX {pox} answers VERSION() {version!r}, not {RELEASE_VERSION!r}: it is no "
                                "PoX of this release. Nothing was sent.")
-        if token.lower() != self.contract.get_token_address().lower():
+        if token.lower() != contract.get_token_address().lower():
             raise RuntimeError(f"The PoX {pox} names the token {token} (erc20Address()), not "
-                               f"{self.contract.get_token_address()}, the token of {self.network_name} "
+                               f"{contract.get_token_address()}, the token of {self.network_name} "
                                f"{self.network_type}. Nothing was sent.")
         if not int(suites) & SUITE2_BIT:
             raise RuntimeError(f"The PoX {pox} admits the suites {int(suites):#04x} (suitesAdmitted()), and not "
                                "suite 2, which this release seals. Nothing was sent.")
         self.release_contracts = {key: Web3.to_checksum_address(address) for key, address in named.items()}
         return self.release_contracts
-
-    def node_check_failure(self, error: BaseException) -> str:
-        """Why the read of a node's DP requests failed, with the contract and
-        the provider's message."""
-        return (f"Could not verify the node address: the protocol contract {self.contract.protocol_address} "
-                f"did not answer the read of the node's requests ({provider_message(error)}).")
 
     def _image_registry(self) -> ImageRegistryContract:
         """The image registry of the runner's PoX, its imageRegistryAddress()
@@ -1706,28 +1895,6 @@ class EthernityCloudRunner:
                 "lowest_bid_wei": reads.lowest_bid(block, terms, memory, epc, trustedzone, page),
                 "escrow_wei": escrow, "parts": parts, "serving_gas": serving_gas}
 
-    def is_node_operator_address(self, node_address: str) -> bool:
-        """Whether `node_address` may be named as a run's node: True for no
-        address and for an address holding a DP request on the PoX, False for
-        a string that is no address and for an address without a DP request.
-        The read of the requests is asked again while the RPC does not serve
-        it (rpc.read_again); a read that fails after that, or is refused (a
-        revert), raises RuntimeError with node_check_failure's message: it says
-        nothing about the node."""
-        if is_null_or_empty(node_address):
-            return True
-        if not is_address(node_address):
-            self.logger.error("Introduced address is not a valid wallet address.")
-            return False
-        try:
-            is_node = read_again(lambda: self.contract.is_node_operator(node_address), self._ended_run)
-        except Exception as error:
-            message = self.node_check_failure(error)
-            self.logger.error(message)
-            raise RuntimeError(message) from error
-        if not is_node:
-            self.logger.error("The target address is not a valid node operator address")
-        return is_node
     def set_storage_ipfs(self, ipfs_address: str, token: str = ""):
         """Upload and read through a Kubo RPC API: one of your own, or the
         public API (https://ipfs.ethernity.cloud/api/v0) with a writer token
@@ -1761,7 +1928,10 @@ class EthernityCloudRunner:
         plaintext sealed as the same seal resolves to the held ciphertext's
         CID without a new seal, which a new encapsulation would give a new
         CID, and a later request takes the challenge held with it
-        (_request_challenge)."""
+        (_request_challenge). A task's sealed payload or input above the
+        bound of a file its terms read (_check_terms) is refused before it
+        is stored, request_terms.LARGE_FILE its text, unless the settings
+        give allow_large_files, where that text is told."""
         storage = self.storage()
         key = seal.held_key(plaintext)
         held = storage.held_entry(key)
@@ -1776,6 +1946,13 @@ class EthernityCloudRunner:
             self.logger.error(str(refused))
             raise refused
         ciphertext = seal.envelope(plaintext)
+        terms = getattr(self, "_terms", None)
+        if operation is not None and operation is self._task_blobs and terms is not None and (
+                len(ciphertext) > terms.file_max_bytes):
+            if not terms.settings.allow_large_files:
+                raise request_terms.TermsRefused(request_terms.LARGE_FILE,
+                                                 f"a sealed file of {len(ciphertext)} bytes, above {terms.file_max_bytes}")
+            self.logger.warning(request_terms.LARGE_FILE)
         try:
             cid = storage.upload_to_ipfs(ciphertext, held_key=key, operation=operation, held_challenge=held_challenge)
         except StorageLimitError as e:
@@ -1787,14 +1964,12 @@ class EthernityCloudRunner:
     def _data_bytes(value) -> bytes:
         return value if isinstance(value, bytes) else str(value).encode("utf-8")
     def set_public_intake(self, base_url: str = PUBLIC_INTAKE) -> None:
-        """Upload through the bootnode's payload intake and read through its
-        public API: the storage a runner uses when neither this nor
-        set_storage_ipfs() was called. Artefact CIDs are computed locally and
-        the bytes are delivered once the DO request is on chain, under the
-        current network's key. The bootnode's intake serves ipfs.INTAKE_NETWORKS
-        only: a run or session on another network is refused by
-        _resolve_storage before any transaction; an intake of your own, named
-        by `base_url`, serves what its agent runs."""
+        """Read through the public API of the payload intake at `base_url`
+        and queue uploads for its delivery under the current network's key:
+        the client storage() builds when neither this nor set_storage_ipfs()
+        was called. No intake serves a network of this release: a run, a
+        session and attach_session with a securelock are refused with it
+        before anything is sent (_resolve_storage, NO_STORAGE)."""
         self.ipfs_client = self._intake_client(base_url, self._intake_network())
     @staticmethod
     def _intake_client(base_url: str, network: str) -> IPFSClient:
@@ -1808,29 +1983,19 @@ class EthernityCloudRunner:
     def storage(self) -> IPFSClient:
         """The client every upload and read goes through: the one
         set_storage_ipfs() or set_public_intake() configured, else the
-        bootnode's payload intake, built on first use."""
+        bootnode's payload intake, built on first use, whose public API a
+        read goes through."""
         if self.ipfs_client is None:
             self.set_public_intake()
         return self.ipfs_client
     def _resolve_storage(self) -> None:
-        """Resolves the storage a new task's or session's artefacts go through
-        before the first transaction names them (storage() builds the
-        default). A runner whose storage is the bootnode's payload intake,
-        configured or by default, on a network that intake does not serve
-        (ipfs.INTAKE_NETWORKS) is refused here, before any transaction: a
-        delivery refused once the DO request is on chain would leave the
-        request's escrow on an order nobody approves."""
-        network = self._intake_network()
-        if network not in INTAKE_NETWORKS and (
-                self.ipfs_client is None or self.ipfs_client.intake_url == PUBLIC_INTAKE):
-            configured = ("No storage is configured, and the default, the bootnode's payload intake,"
-                          if self.ipfs_client is None else "The bootnode's payload intake")
-            raise RuntimeError(
-                f"{configured} serves {', '.join(INTAKE_NETWORKS)}, not {self.network_name} "
-                f"{self.network_type}: call set_storage_ipfs(url, token) with a Kubo RPC API "
-                "of your own, or with the public API https://ipfs.ethernity.cloud/api/v0 and "
-                "a writer token.")
-        self.storage()
+        """The storage a new task's or session's files go through: an IPFS API
+        of the caller's own (set_storage_ipfs), which is held to the CID the
+        runner gives each file before anything names it. A runner with no such
+        API is refused before anything is sent (NO_STORAGE): no payload intake
+        serves a network of this release."""
+        if self.ipfs_client is None or self.ipfs_client.intake_url:
+            raise RuntimeError(NO_STORAGE)
     def _read_result(self, result_cid: str, deadline: float) -> Optional[str]:
         """Read the result blob until the order's deadline, and for at least
         two minutes after the order closed: a result pinned at close may take
@@ -1934,6 +2099,24 @@ class EthernityCloudRunner:
         finally:
             self._run_lock.release()
 
+    @staticmethod
+    def _refuse_request(resources: Optional[Dict[str, Any]], code: Any, input_data: Optional[str],
+                        session: bool) -> None:
+        """What refuses a request before anything is read or sent: settings
+        the release does not take (request_terms.settings), a code that is no
+        string (TypeError), and a code or an input whose first bytes are a
+        reserved prefix (request_strings.reserved_prefix), which both
+        trustedzones end an order of under 6 or 7, paid."""
+        request_terms.settings(resources, session)
+        if not isinstance(code, str):
+            raise TypeError(f"code must be a string, not {type(code).__name__}")
+        for name, data in (("code", code), ("input", input_data or "")):
+            prefix = reserved_prefix(data.encode("utf-8"))
+            if prefix is not None:
+                raise request_terms.TermsRefused(
+                    f"the {name} begins with the reserved prefix {prefix!r}, the prefix of a statement an enclave "
+                    "signs: an order of it ends under code 6 or 7, and is paid")
+
     def __run_exclusive(
         self,
         resources,
@@ -1953,23 +2136,14 @@ class EthernityCloudRunner:
             raise TypeError("input_data must be a string")
         trustedzone = self._resolve_trustedzone(trustedzone_enclave)
         if not self.local_mode:
-            self._resolve_storage()
+            self._refuse_request(resources, code, input_data, session=False)
             if self.contract is None:
                 raise RuntimeError(NOT_CONNECTED.format(call="run()"))
+            self._resolve_storage()
         self.input_data = input_data
         self.max_retries = max_retries
         self.retry_delay = retry_delay
         self._fault = None
-        if resources is None:
-            resources = {
-                "taskPrice": 10,
-                "cpu": 1,
-                "memory": 1,
-                "storage": 40,
-                "bandwidth": 1,
-                "duration": 1,
-                "validators": 1,
-            }
         self.resources = resources
         self.trustedZoneImage = trustedzone
         # Recorded for every mode, LOCAL included: esr_read() and the ESR
@@ -2044,9 +2218,10 @@ class EthernityCloudRunner:
                     if self._ended_run():
                         self.logger.info(f"The run close() ended has left its thread: {e}")
                         return
+                    note = self._open_request_note(run, e)
                     self.progress = ECEvent.FINISHED
                     self.status = ECStatus.ERROR
-                    self.last_error = str(e)
+                    self.last_error = str(e) + note
                     self.logger.error(f"Error: {self.last_error}")
                     return
         finally:
@@ -2054,7 +2229,18 @@ class EthernityCloudRunner:
                 self._run = None
                 self.running = False
             del self._calling.run
+            run.release()
             run.ended.set()
+
+    def _open_request_note(self, run: _Run, error: Exception) -> str:
+        """What last_error adds for a failure after the run's add and before
+        its order's approval that does not name the request itself (a
+        RequestError does): the request, which holds its escrow, and how it
+        comes back (RECOVER)."""
+        if (run.request_id is None or isinstance(error, RequestError)
+                or self.progress not in (ECEvent.INIT, ECEvent.CREATED, ECEvent.ORDER_PLACED)):
+            return ""
+        return f" Request {run.request_id} holds its escrow: {RECOVER}"
 
     def _finish(self, completed: str) -> None:
         """The FINISHED event: SUCCESS when the enclave's task code is 0. A
@@ -2136,6 +2322,23 @@ class EthernityCloudRunner:
             return self.event_queue.get_nowait()
         except Empty:
             return None
+    def _before_request(self, node_address: str, session: bool) -> None:
+        """What a request's add waits on, nothing sent: the check of the PoX
+        (verify_protocol), the images and their key sets in the PoX's
+        registry (get_enclave_details) and the reads of the terms
+        (_check_terms)."""
+        self.verify_protocol()
+        self.node_address = normalize_node_address(node_address)
+        self.cleanup()
+        self.logger.info(f"Checking the images {self.securelock_enclave} and {self.trustedZoneImage} in the "
+                         "registry...")
+        self.image_registry_contract = self._image_registry()
+        if not self.check_web3_connection():
+            raise ConnectionError("Web3 connection failed.")
+        if not self.get_enclave_details():
+            raise ValueError("The run stopped before the images were read.")
+        self._check_terms(session)
+
     def _run_attempt(self, code: str, node_address: str, resources: Dict[str, int]) -> None:
         """One full submission attempt: INIT through FINISHED."""
         if self.local_mode:
@@ -2146,21 +2349,7 @@ class EthernityCloudRunner:
                 break
             if event == ECEvent.INIT:
                 self.progress = ECEvent.INIT
-                self._check_balance()
-                self.verify_protocol()
-                self.logger.info("Verifying node address...")
-                self.node_address = normalize_node_address(node_address)
-                if not self.is_node_operator_address(self.node_address):
-                    raise ValueError("Node address verification failed.")
-                self.cleanup()
-                image_to_check = self.securelock_enclave if not self.trustedZoneImage else self.trustedZoneImage
-                self.logger.info(f"Checking image {image_to_check} in registry...")
-                self.image_registry_contract = self._image_registry()
-                if not self.check_web3_connection():
-                    raise ConnectionError("Web3 connection failed.")
-                if not self.get_enclave_details():
-                    raise ValueError("Unable to find enclave in registry")
-                self.check_allowance()
+                self._before_request(node_address, session=False)
                 if not self.create_task(code):
                     raise ValueError("Unable to create a DO request")
             elif event == ECEvent.CREATED:
@@ -2228,17 +2417,13 @@ class EthernityCloudRunner:
             if self._run is not None:
                 raise RuntimeError("A task is already running.")
             trustedzone = self._resolve_trustedzone(trustedzone_enclave)
-            self._resolve_storage()
+            self._refuse_request(resources, code, None, session=True)
             if self.contract is None:
                 raise RuntimeError(NOT_CONNECTED.format(call="run_session()"))
+            self._resolve_storage()
             self.trustedZoneImage = trustedzone
             self.input_data = None
             self._fault = None
-            if resources is None:
-                resources = {
-                    "taskPrice": 10, "cpu": 1, "memory": 1, "storage": 40,
-                    "bandwidth": 1, "duration": 1, "validators": 1,
-                }
             self.resources = resources
             self.status = ECStatus.RUNNING
             with self._submission() as run:
@@ -2249,21 +2434,9 @@ class EthernityCloudRunner:
                 # published.
                 self.running = True
                 try:
-                    self._check_balance()
-                    self.verify_protocol()
-                    self.logger.info("Verifying node address...")
-                    self.node_address = normalize_node_address(node_address)
-                    if not self.is_node_operator_address(self.node_address):
-                        raise ValueError("Node address verification failed.")
                     self.securelock_enclave = securelock_enclave
                     self.securelock_version = securelock_version
-                    self.cleanup()
-                    self.image_registry_contract = self._image_registry()
-                    if not self.check_web3_connection():
-                        raise ConnectionError("Web3 connection failed.")
-                    if not self.get_enclave_details():
-                        raise ValueError("Unable to find enclave in registry")
-                    self.check_allowance()
+                    self._before_request(node_address, session=True)
                     self._session_request = True
                     try:
                         if not self.create_task(code):

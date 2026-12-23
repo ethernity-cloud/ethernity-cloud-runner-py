@@ -9,7 +9,7 @@ import pytest
 from eth_account import Account
 from web3 import Web3
 
-from ethernity_cloud_runner_py.contract.abi.polygonProtocolAbi import contract as polygon_abi
+from ethernity_cloud_runner_py.contract.abi.olderCallsAbi import OLDER_CALLS_ABI
 from ethernity_cloud_runner_py.enums import (
     ECOrderTaskStatus,
     OPERATOR_FAULT_CODES,
@@ -54,7 +54,7 @@ def test_session_notice_54_and_the_session_statuses_are_named(result_v5):
 
 
 def _signed_result_transaction(result: str) -> str:
-    data = Web3().eth.contract(abi=polygon_abi["abi"]).encode_abi(
+    data = Web3().eth.contract(abi=OLDER_CALLS_ABI).encode_abi(
         "_addResultToOrder", args=[ORDER_ID, result])
     signed = SIGNER.sign_transaction({
         "nonce": 0, "gasPrice": 1, "gas": 200000, "to": "0x" + "22" * 20,
@@ -69,7 +69,7 @@ def test_parse_transaction_bytes_reads_every_v5_example(result_v5):
     for name, example in examples.items():
         fields = {f["name"]: f["value"] for f in example["fields"]}
         runner = EthernityCloudRunner("LOCAL", "LOCAL")
-        runner.protocol_abi = polygon_abi["abi"]
+        runner.protocol_abi = OLDER_CALLS_ABI
 
         parsed = runner.parse_transaction_bytes(_signed_result_transaction(example["result"]))
 

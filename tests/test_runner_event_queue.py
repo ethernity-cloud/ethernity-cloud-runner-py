@@ -22,10 +22,10 @@ POX = ECNetwork.BLOXBERG.TESTNET.PROTOCOL_ADDRESS
 RESOURCES = {"taskPrice": 5, "cpu": 1, "memory": 1, "storage": 40, "bandwidth": 1, "duration": 1, "validators": 1}
 SUBMISSION = ["INIT", "CREATED", "ORDER_PLACED", "IN_PROGRESS", "FINISHED"]
 # The steps the stand-in runner records, in the order one submission reaches them.
-WALK = ["balance", "enclave", "request", "order", "approval", "result"]
+WALK = ["enclave", "terms", "request", "order", "approval", "result"]
 # (the step that is refused, the error the run ends with, the events processed before it)
 FAILURES = [
-    ("enclave", "Unable to find enclave in registry", []),
+    ("enclave", "The run stopped before the images were read.", []),
     ("request", "Unable to create a DO request", []),
     ("order", "Could not find any available operator matching this task request.", ["INIT"]),
     ("approval", "Task approval failed.", ["INIT", "CREATED"]),
@@ -34,10 +34,9 @@ FAILURES = [
 
 
 def _runner(monkeypatch):
-    """A BLOXBERG TESTNET runner with a funded wallet whose submission steps are stand-ins; runner.calls
-    lists the steps of WALK that are reached. A step named in runner.refused fails, and each wait for the
-    result takes the next entry of runner.faults, while there is one, as the fault of an operator that
-    gave no result."""
+    """A BLOXBERG TESTNET runner whose submission steps are stand-ins; runner.calls lists the steps of WALK
+    that are reached. A step named in runner.refused fails, and each wait for the result takes the next entry
+    of runner.faults, while there is one, as the fault of an operator that gave no result."""
     runner = EthernityCloudRunner("BLOXBERG", "TESTNET")
     runner.signer = SimpleNamespace(address=WALLET)
     runner.calls = []
@@ -57,17 +56,13 @@ def _runner(monkeypatch):
             return None
         return None if "result" in runner.refused else {"success": True}
 
-    runner.contract = SimpleNamespace(
-        protocol_address=POX,
-        get_balance=lambda: runner.calls.append("balance") or 100,
-        get_protocol_address=lambda: POX)
+    runner.contract = SimpleNamespace(protocol_address=POX, get_protocol_address=lambda: POX)
     runner.verify_protocol = lambda: {}
     runner.release_contracts = {"image_registry": POX}
-    runner.token_contract = SimpleNamespace(functions=SimpleNamespace(
-        allowance=lambda owner, spender: SimpleNamespace(call=lambda: 10**30)))
     runner._resolve_storage = lambda: None
     runner.check_web3_connection = lambda: True
     runner.get_enclave_details = step("enclave")
+    runner._check_terms = lambda session: runner.calls.append("terms")
     runner.create_task = step("request")
     runner.check_order_for_task = step("order")
     runner.approve_task = step("approval")

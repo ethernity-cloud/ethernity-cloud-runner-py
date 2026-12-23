@@ -1,10 +1,13 @@
 import base64
 import hashlib
+import secrets
 import threading
 import time
 from typing import Hashable, Optional
 
 import requests  # type: ignore
+
+from .chain_reads import Clock
 
 # Every blob the runner adds (challenge, code, input, session rows) is stored
 # as Kubo's `add --cid-version=1 --raw-leaves` stores it with its default
@@ -50,6 +53,42 @@ OWNER_SIGNATURE_HEADER = "X-Etny-Owner-Signature"
 INTAKE_MAX_BYTES = 100 * 1024 * 1024
 
 
+# How long an add to an IPFS API goes on while the storage takes no chunk of
+# it: the connection, each chunk's send and each read of the answer are
+# bounded by it, and the tries again of an answer of RETRIED_STATUSES or of
+# 5xx end once the waits between them reach it.
+NO_PROGRESS_SECONDS = 600
+RETRIED_STATUSES = (408, 409, 429)
+UPLOAD_RETRY_SECONDS = 5
+
+
+class StorageRefused(RuntimeError):
+    """An IPFS API that refused an add, took no byte of it for
+    NO_PROGRESS_SECONDS, or named its bytes otherwise than the pointer rule
+    does: nothing names the file, and nothing of the request was sent."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"The storage did not take a file: {reason}. Nothing was sent.")
+        self.reason = reason
+
+
+def _multipart(content, boundary: str):
+    """The multipart/form-data body of an add of `content` (bytes, or an open
+    file read as it goes), as chunks of BLOCK_SIZE."""
+    yield (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"file\"\r\n"
+           "Content-Type: application/octet-stream\r\n\r\n").encode("ascii")
+    if isinstance(content, (bytes, bytearray)):
+        for i in range(0, len(content), BLOCK_SIZE):
+            yield bytes(content[i:i + BLOCK_SIZE])
+    else:
+        while True:
+            chunk = content.read(BLOCK_SIZE)
+            if not chunk:
+                break
+            yield chunk
+    yield f"\r\n--{boundary}--\r\n".encode("ascii")
+
+
 class StorageLimitError(RuntimeError):
     """A blob above what the intake takes; held in the runner's held cache."""
 
@@ -67,11 +106,6 @@ def owner_signature_message(network: str, do_request: int) -> str:
     """The text the owner of DO request `do_request` on `network` signs to
     lodge blobs with the intake before the request names them."""
     return f"etny-intake|{network}|{int(do_request)}"
-# The networks the intake serves, by the node agent's name for them: those the
-# bootnode's agent runs (mvp-pox-node registers an intake backend per network
-# handle). A runner on another network configures its storage itself.
-INTAKE_NETWORKS = ("bloxberg_testnet", "bloxberg_testnet_unsafe", "polygon_amoy", "polygon_amoy_unsafe",
-                   "litvm_liteforge", "litvm_liteforge_unsafe", "ethereum_sepolia", "ethereum_sepolia_unsafe")
 
 # The public gateway a blob is read from when the configured API does not
 # answer: a mirror of the same content, reached without credentials.
@@ -175,17 +209,18 @@ class IPFSClient:
         # The blobs the intake does not take (above intake_max_bytes), held on
         # disk for the upload through an API of the application's own.
         self.held_cache = held_cache or HeldCache()
+        # The steady clock and the waits of an add's tries.
+        self.clock = Clock()
 
     def _data_bytes(self, data):
         return data if isinstance(data, bytes) else str(data).encode("utf-8")
 
-    def upload_to_ipfs(self, data: str, attempts: int = 3, delay: float = 5.0,
-                       held_key: Optional[str] = None, operation: Hashable = None,
-                       held_challenge: Optional[dict] = None) -> Optional[str]:
-        """Add one blob and return its CID, or None. An add the API does not
-        answer within the timeout, or answers with a 5xx, is retried
-        `attempts` times. A 401 or 403 raises at once: the API admits only a
-        caller with a writer token, which repeating the add cannot supply.
+    def upload_to_ipfs(self, data: str, held_key: Optional[str] = None, operation: Hashable = None,
+                       held_challenge: Optional[dict] = None) -> str:
+        """Add one blob and return its CID. Through the client's API (_add)
+        the CID the API answers is held to unixfs_cid of the bytes before
+        anything names it: another CID is StorageRefused, since no bytes give
+        a node that CID by the pointer rule.
 
         Through the intake the CID is computed here (unixfs_cid) and the bytes
         are queued under `operation`, for flush_pending or deliver_signed of
@@ -203,7 +238,10 @@ class IPFSClient:
             with self._pending_lock:
                 self.pending.setdefault(operation, {})[cid] = content
             return cid
-        return self._add(content, attempts, delay)
+        answered, own = self._add(content), unixfs_cid(content)
+        if answered != own:
+            raise StorageRefused(f"the API named the bytes {answered}, and the pointer rule gives them {own}")
+        return own
 
     def _queued(self, operation: Hashable, cids=None) -> list:
         """(cid, bytes) of the blobs `operation` has queued, those among
@@ -221,35 +259,56 @@ class IPFSClient:
                 if not queue:
                     del self.pending[operation]
 
-    def _add(self, content, attempts: int = 3, delay: float = 5.0) -> Optional[str]:
+    def _add(self, content) -> str:
         """The API's add of `content` (bytes, or an open file read as it
-        goes); its CID, or None (upload_to_ipfs says how the answers count)."""
+        goes) and its CID. The body goes out in chunks of BLOCK_SIZE, each
+        chunk's send bounded by NO_PROGRESS_SECONDS, as are the connection
+        and each read of the answer (urllib3 holds the connect timeout on the
+        socket while the body is sent, the read timeout while the answer is
+        read): an upload whose bytes run is not ended, and one in which the
+        storage takes no chunk for NO_PROGRESS_SECONDS ends. A try that ends
+        without an answer and the answers of RETRIED_STATUSES and of 5xx are
+        tried again, UPLOAD_RETRY_SECONDS apart, until the waits between the
+        tries and the tries without an answer add up to NO_PROGRESS_SECONDS;
+        every other answer but 200 is the refusal. StorageRefused for each
+        end."""
         add_url = f"{self.api_url}/add"
-        for attempt in range(attempts):
+        quiet = 0.0
+        last = "no answer"
+        while True:
+            boundary = secrets.token_hex(16)
+            if hasattr(content, "seek"):
+                content.seek(0)
+            started = self.clock.monotonic()
             try:
-                response = requests.post(add_url, params=RAW_BLOCK_PARAMS, files={"file": content},
-                                         headers=self.headers, timeout=(10, 60))
+                response = requests.post(
+                    add_url, params=RAW_BLOCK_PARAMS, data=_multipart(content, boundary),
+                    headers={**self.headers, "Content-Type": f"multipart/form-data; boundary={boundary}"},
+                    timeout=(NO_PROGRESS_SECONDS, NO_PROGRESS_SECONDS))
+            except requests.Timeout as e:
+                raise StorageRefused(f"{add_url} took no byte of the add for {NO_PROGRESS_SECONDS} s ({e})") from e
             except requests.RequestException as e:
-                print(f"IPFS upload attempt {attempt + 1}/{attempts} failed: {e}")
+                last = str(e)
+                quiet += self.clock.monotonic() - started
             else:
                 if response.status_code == 200:
                     try:
                         return response.json()["Hash"]
-                    except Exception:
-                        return None
+                    except Exception as e:
+                        raise StorageRefused(f"{add_url} answered the add with no CID ({response.text[:200]})") from e
                 if response.status_code in (401, 403):
-                    raise RuntimeError(
+                    raise StorageRefused(
                         f"{add_url} refused the add ({response.status_code}): this API's add "
                         "takes a writer token, passed as the second argument of "
-                        "set_storage_ipfs(url, token) and sent as the Authorization header; "
-                        "set_public_intake() delivers through the bootnode's payload intake "
-                        "and needs no token.")
-                print(f"Failed to upload to IPFS. Status code: {response.status_code}")
-                if response.status_code < 500:
-                    return None
-            if attempt + 1 < attempts:
-                time.sleep(delay)
-        return None
+                        "set_storage_ipfs(url, token) and sent as the Authorization header")
+                if response.status_code not in RETRIED_STATUSES and response.status_code < 500:
+                    raise StorageRefused(
+                        f"{add_url} refused the add ({response.status_code} {response.text[:200]})")
+                last = f"{response.status_code} {response.text[:200]}"
+            if quiet >= NO_PROGRESS_SECONDS:
+                raise StorageRefused(f"{add_url} took no add for {NO_PROGRESS_SECONDS} s (the last answer: {last})")
+            self.clock.sleep(UPLOAD_RETRY_SECONDS)
+            quiet += UPLOAD_RETRY_SECONDS
 
     def flush_pending(self, do_request: int, attempts: int = 3, delay: float = 5.0,
                       operation: Hashable = None) -> None:

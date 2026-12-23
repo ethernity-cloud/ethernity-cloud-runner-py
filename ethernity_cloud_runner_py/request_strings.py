@@ -32,6 +32,18 @@ RAW_CID_FORM = re.compile(r"bafkrei[a-z2-7]{51}[aeimquy4]")
 RAW_CID_PREFIX = bytes([0x01, 0x55, 0x12, 0x20])
 
 
+# The prefixes of the statements a trustedzone or a probe key signs
+# (reserved-prefixes.json prefixes): client data whose bytes begin with one
+# is refused, and an order of such a payload or input ends under 6 or 7.
+RESERVED_PREFIXES = ("ecld-handover-v2:", "etny-cu|", "etny-sw|", "etny-pb|")
+
+
+def reserved_prefix(data: bytes) -> Optional[str]:
+    """The reserved prefix `data`'s first bytes are, compared byte for byte
+    and case-sensitive, nothing trimmed or decoded; None for none."""
+    return next((p for p in RESERVED_PREFIXES if bytes(data).startswith(p.encode("utf-8"))), None)
+
+
 def suite_of(text: str) -> Tuple[int, bool]:
     """(suite, session) a request string names by its prefix."""
     if len(text) >= 3 and text[0] == "v" and text[1] in "3456789":

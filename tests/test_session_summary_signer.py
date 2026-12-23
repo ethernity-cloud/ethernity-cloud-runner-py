@@ -26,7 +26,7 @@ from eth_account import Account
 from web3 import Web3
 
 import ethernity_cloud_runner_py.runner as runner_module
-from ethernity_cloud_runner_py.contract.abi.polygonProtocolAbi import contract as polygon_abi
+from ethernity_cloud_runner_py.contract.abi.olderCallsAbi import OLDER_CALLS_ABI
 from ethernity_cloud_runner_py.crypto import sha256
 from ethernity_cloud_runner_py.enums import ECNetwork
 from ethernity_cloud_runner_py.ipfs import cidv1_raw
@@ -121,11 +121,11 @@ def _runner(order, signer_key, envelope, code=0):
     its result."""
     runner = EthernityCloudRunner("POLYGON", "AMOY")
     runner.set_private_key(KEY)
-    runner.protocol_abi = polygon_abi["abi"]
+    runner.protocol_abi = OLDER_CALLS_ABI
     runner.securelock_enclave = SECURELOCK
     runner.running = True
     runner.result_reads = []
-    data = Web3().eth.contract(abi=polygon_abi["abi"]).encode_abi(
+    data = Web3().eth.contract(abi=OLDER_CALLS_ABI).encode_abi(
         "_addResultToOrder", args=[ORDER, f"v3:{code}:{sha256(envelope, True)}:{ENCLAVE_CHALLENGE}"])
     signed = Account.sign_transaction({"nonce": 0, "gasPrice": 1, "gas": 300000, "to": PROTOCOL, "value": 0,
                                        "data": data, "chainId": CHAIN_ID}, signer_key)

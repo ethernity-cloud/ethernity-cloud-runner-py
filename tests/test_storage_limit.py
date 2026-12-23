@@ -6,6 +6,7 @@ transaction names them. requests is replaced by a recorder; the cache is a
 directory of its own."""
 import pytest
 
+from ethernity_cloud_runner_py import ipfs
 from ethernity_cloud_runner_py.held_cache import HeldCache
 from ethernity_cloud_runner_py.ipfs import INTAKE_MAX_BYTES, IPFSClient, StorageLimitError, cidv1_raw
 
@@ -45,7 +46,14 @@ def test_a_blob_above_the_limit_is_held_in_the_cache_not_queued_and_the_error_na
 def test_the_held_blobs_are_uploaded_once_an_api_of_the_applications_own_is_set_and_released_when_named(monkeypatch, tmp_path):
     large = b"z" * 20
     cid = cidv1_raw(large)
-    calls = post_answering(monkeypatch, Response(200, body={"Hash": cid}))
+    calls = []
+
+    def post(url, data=None, **kwargs):
+        # The body is read as the request goes, while the held file is open.
+        calls.append((url, b"".join(data)))
+        return Response(200, body={"Hash": cid})
+
+    monkeypatch.setattr(ipfs.requests, "post", post)
     cache = HeldCache(str(tmp_path))
     intake = intake_client(16, cache)
     with pytest.raises(StorageLimitError):
@@ -54,7 +62,7 @@ def test_the_held_blobs_are_uploaded_once_an_api_of_the_applications_own_is_set_
     api = IPFSClient("http://127.0.0.1:5001/api/v0", held_cache=cache)
     assert api.upload_held() == ([cid], {})
     assert calls[0][0] == "http://127.0.0.1:5001/api/v0/add"
-    assert calls[0][1]["files"]["file"].name == cache.path(cid)  # streamed from its file, not loaded
+    assert large in calls[0][1]
     assert api.held_entry("key")["uploaded"] is True
     api.release_held([cid, None])
     assert api.held_entry("key") is None and cache.entries() == []

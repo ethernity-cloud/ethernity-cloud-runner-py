@@ -22,20 +22,28 @@ from queue import Queue
 
 import pytest
 
+import test_request_flow as flow
 import test_set_network
+import ethernity_cloud_runner_py.runner as runner_module
 from ethernity_cloud_runner_py.enums import ECStatus
 from ethernity_cloud_runner_py.errors import FeeCeilingError, RunEndedError
 from ethernity_cloud_runner_py.runner import (CLOSED_WHILE_WAITING, NOT_CONNECTED, RUN_ENDED, RUN_ENDED_REQUEST,
                                               RUN_ENDED_REQUEST_SENT, EthernityCloudRunner, _Run)
-from test_runner_do_request import TX as REQUEST_TX, _runner_with_request_event
 
 from test_set_network import (  # noqa: F401 (chain is the fixture the cases ask for)
     AMOY, IOTEX, KEY, ORDER, RESOURCES, SECURELOCK, WALLET, _expected, _run, _runner, _switch, chain,
 )
 from test_runner_lifetime import (
-    CLOSE, DO_REQUEST, DP_REQUEST, NODE, OTHER_KEY, SWITCHES, _Hold, _held_run, _in_session, _open, _read_of, _row,
-    _sends,
+    CLOSE, DO_REQUEST, DP_REQUEST, HELD_AT, NODE, OTHER_KEY, SWITCHES, _Hold, _held_run, _in_session, _open,
+    _read_of, _row, _sends,
 )
+
+REQUEST_TX = "0x" + "ab" * 32
+
+
+def _a_send(contract):
+    """A send of the protocol contract: a session's close row on DO_REQUEST."""
+    return contract.add_metadata_to_request(DO_REQUEST, "etny-si", CLOSE)
 
 # The three calls that change the runner's contract, network or key, by the name their refusal gives them.
 CHANGES = {
@@ -106,7 +114,7 @@ def test_close_waits_for_a_change_building_its_contract_and_retires_what_it_assi
     assert len(built) == 1 and built[0].retired == "The runner was closed with close()"
     assert _closed_and_keyless(runner)
     with pytest.raises(RunEndedError):
-        built[0].approve_order(ORDER)
+        _a_send(built[0])
     assert _sends(chain) == []
 
 
@@ -137,7 +145,7 @@ def test_close_waits_for_a_set_network_in_its_round_trip_to_the_network_set(chai
     assert built[0].retired == "The runner was closed with close()"
     for contract in (left, built[0]):
         with pytest.raises(RunEndedError):
-            contract.approve_order(ORDER)
+            _a_send(contract)
     assert _sends(chain) == []
 
 
@@ -199,13 +207,13 @@ LOCK_TAKERS = {
 
 @pytest.mark.parametrize("call", list(LOCK_TAKERS))
 def test_a_call_that_waited_behind_a_submission_close_ended_does_nothing(chain, call):
-    """A run_session() of another thread holds the runner's lock, held in its balance read; the call waits for
-    the lock, close() ends the submission, and the call raises once it has the lock. An attach_session() of
-    that kind names no change of the network or the wallet: the runner was closed."""
+    """A run_session() of another thread holds the runner's lock, held in its first read, the PoX's VERSION();
+    the call waits for the lock, close() ends the submission, and the call raises once it has the lock. An
+    attach_session() of that kind names no change of the network or the wallet: the runner was closed."""
     _in_session(chain)
     runner = _runner(AMOY)
     runner.block_time = 0.05
-    hold = _Hold(chain, _read_of("balanceOf"))
+    hold = _Hold(chain, _read_of("VERSION"))
     outcome = {}
     submitting = _in_a_thread(lambda: runner.run_session(RESOURCES, SECURELOCK, "v3", "code"), outcome, "submission")
     try:
@@ -249,9 +257,9 @@ def test_close_waits_for_a_transaction_being_handed_to_the_node_and_none_is_sent
         thread.join(10)
     assert waited
     assert outcome == {"close": None}
-    # The approval was handed over before close() returned, and nothing was sent after it.
+    # The request was handed over before close() returned, and nothing was sent after it.
     assert sent_when_closed == [1]
-    assert [entry[4] for entry in _sends(chain)] == ["approve"]
+    assert [entry[4] for entry in _sends(chain)] == ["addDORequestV2"]
     assert not thread.is_alive()
 
 
@@ -260,7 +268,7 @@ def test_retire_takes_the_lock_a_send_holds_while_it_hands_its_transaction_over(
     contract = runner.contract
     hold = _Hold(chain, lambda url, method, params: method == "eth_sendRawTransaction")
     outcome = {}
-    sending = _in_a_thread(lambda: contract.approve_order(ORDER), outcome, "send")
+    sending = _in_a_thread(lambda: _a_send(contract), outcome, "send")
     try:
         assert hold.reached.wait(10)
         retiring = _in_a_thread(lambda: contract.retire("Retired"), outcome, "retire")
@@ -273,7 +281,7 @@ def test_retire_takes_the_lock_a_send_holds_while_it_hands_its_transaction_over(
     assert waited
     assert outcome == {"send": None, "retire": None}
     with pytest.raises(RunEndedError):
-        contract.approve_order(ORDER)
+        _a_send(contract)
     assert len(_sends(chain)) == 1
 
 
@@ -321,8 +329,10 @@ def test_a_raised_ceiling_reaches_a_handle_made_before_a_connect(chain, monkeypa
 
 
 def test_a_ceiling_set_after_a_connect_is_that_of_a_run_that_began_before_it(chain):
+    """The run is held in its last read before its request; the base fee is 20 gwei, and the request's
+    maxFeePerGas of 54 gwei is above a ceiling of 50 set meanwhile."""
     runner = _runner(AMOY)
-    thread, hold = _held_run(chain, runner, _read_of("allowance"))
+    thread, hold = _held_run(chain, runner, HELD_AT["identityKey"]())
     try:
         runner.connect()
         assert runner._run.contract is not runner.contract
@@ -452,11 +462,19 @@ def test_a_runner_stays_in_progress_for_the_handles_it_still_holds(chain):
 
 def test_the_run_of_the_calling_thread_keeps_the_request_it_sent(monkeypatch, tmp_path):
     monkeypatch.setenv("ETHERNITY_CLOUD_HELD_DIR", str(tmp_path / "held"))
-    runner = _runner_with_request_event(41)
-    run = _Run(runner.contract)
-    runner._calling.run = runner._run = run
-    assert runner.create_do_request("image", "code", "input", "") is True
-    assert (run.request_hash, run.request_id) == (REQUEST_TX, 41)
+    monkeypatch.setenv("ETHERNITY_CLOUD_KEY_DIR", str(tmp_path / "keys"))
+    runs = []
+
+    class Recorded(_Run):
+        def __init__(self, contract):
+            super().__init__(contract)
+            runs.append(self)
+
+    monkeypatch.setattr(runner_module, "_Run", Recorded)
+    w = flow._world(monkeypatch)
+    assert flow._run(w)["status"] == "SUCCESS"
+    [run] = runs
+    assert (run.request_hash, run.request_id) == (w.runner.do_hash, 0)
 
 
 @pytest.mark.parametrize("request_id", [41, None], ids=["read from the receipt", "only sent"])
@@ -476,7 +494,7 @@ def test_a_submission_close_ended_after_its_request_was_sent_names_the_request_a
     assert str(ended.value) == RUN_ENDED + added
     assert (ended.value.request_id, ended.value.request_hash) == (request_id, REQUEST_TX)
     assert ended.value.__cause__ is error
-    assert "runner.contract.cancel_do_request(id)" in str(ended.value) and "list_sessions()" in str(ended.value)
+    assert "runner.cancel_request(id)" in str(ended.value) and "list_sessions()" in str(ended.value)
 
 
 def test_a_submission_close_ended_before_its_request_raises_as_it_did():

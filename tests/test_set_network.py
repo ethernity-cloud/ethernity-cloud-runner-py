@@ -10,9 +10,11 @@ not answer (ConnectionError). No chain: the protocol contracts and the image
 registries the runner builds are the real ones over a provider that answers
 each read from the ABI of the function called and keeps, with the RPC URL of
 the network its contract was built for, every read and every transaction it
-is sent; the steps of a run after its request (the order a node places, the
-task's result) are stand-ins. The registry answers each image's suite-2 key
-set and session, and the validators' key store, reached through the PoX,
+is sent; the reads of the terms, the request's add and the approval are
+stand-ins that send fixed transactions through the runner's sends, and the
+order a node places and the task's result are stand-ins (test_request_flow.py
+runs them over a stand-in chain). The registry answers each image's suite-2
+key set and session, and the validators' key store, reached through the PoX,
 answers each key set's record (suite2_reference)."""
 import hashlib
 import threading
@@ -31,11 +33,13 @@ import ethernity_cloud_runner_py.runner as runner_module
 import ethernity_cloud_runner_py.session as session_module
 from ethernity_cloud_runner_py.contract.abi.keySetAbi import (APPROVALS_ABI, KEY_STORE_ABI, POX_APPROVALS_ABI,
                                                              VALIDATOR_REGISTRY_ABI)
-from ethernity_cloud_runner_py.contract.abi.polygonProtocolAbi import contract as protocol_abi
+from chain_standin import Clock
+from ethernity_cloud_runner_py.contract.abi.olderCallsAbi import OLDER_CALLS_ABI
 from ethernity_cloud_runner_py.contract.abi.poxAbi import POX_ABI, REGISTRY_ABI, TOKEN_ABI
 from ethernity_cloud_runner_py.contract.operation.imageRegistryContract import ImageRegistryContract
 from ethernity_cloud_runner_py.contract.operation.protocolContract import protocolContract
 from ethernity_cloud_runner_py.enums import ECNetwork, ECStatus
+from ethernity_cloud_runner_py.sends import Send
 from suite2_reference import hybrid_key_pair, key_set_value
 from ethernity_cloud_runner_py.runner import EthernityCloudRunner
 
@@ -46,10 +50,9 @@ NONCE = 7
 BASE_FEE = 20 * 10 ** 9
 ORDER = 7
 SECURELOCK = "my-dapp-securelock"
-RESOURCES = {"taskPrice": 3, "cpu": 1, "memory": 1, "storage": 40, "bandwidth": 1, "duration": 1, "validators": 1}
-# The escrow of a request for RESOURCES, in wei, and the request's arguments as the contract takes them.
-ESCROW_WEI = Web3.to_wei(3, "ether")
-REQUEST = (1, 1, 40, 1, 1, 1, 3, "image", "code", "input", "")
+RESOURCES = {"cpu": 1, "memory": 1, "storage": 40, "bandwidth": 1, "max_price_per_cu_hour_wei": 3 * 10 ** 18}
+# The arguments of the add the stand-in of create_task sends.
+ADD = ((1, 1, 40, 1, 1, 1, 0), 100, 1, 1, 3 * 10 ** 18, 0, 10 ** 18, 0, 0, "image", "code", "input", "")
 RESULT = {"success": True, "result_task_code": "SUCCESS", "result_task_code_int": 0, "value": "ok"}
 
 AMOY = ("POLYGON", "AMOY")
@@ -79,7 +82,7 @@ EVERY_SWITCH = pytest.mark.parametrize(
 
 # The functions of the protocol, the token and the image registry, by selector.
 FUNCTIONS = {bytes(function_abi_to_4byte_selector(entry)): entry
-             for abi in (protocol_abi["abi"], POX_ABI, TOKEN_ABI, REGISTRY_ABI, POX_APPROVALS_ABI,
+             for abi in (OLDER_CALLS_ABI, POX_ABI, TOKEN_ABI, REGISTRY_ABI, POX_APPROVALS_ABI,
                          APPROVALS_ABI, VALIDATOR_REGISTRY_ABI, KEY_STORE_ABI)
              for entry in abi if entry.get("type") == "function"}
 # The images' suite-2 key sets the registry answers, their sessions, the road
@@ -218,7 +221,7 @@ class _Rpc(BaseProvider):
             self.wallets.append(("nonce", Web3.to_checksum_address(params[0])))
             return self._answer(hex(NONCE))
         if method == "eth_getBlockByNumber":
-            return self._answer({"number": "0x1", "baseFeePerGas": hex(BASE_FEE)})
+            return self._answer({"number": "0x1", "timestamp": "0x1", "baseFeePerGas": hex(BASE_FEE)})
         if method == "eth_blockNumber":
             return self._answer("0x1")
         if method == "eth_estimateGas":
@@ -265,22 +268,30 @@ def chain(monkeypatch, tmp_path):
 
 
 def _runner(network, connect=True, key=KEY):
-    """A `network` runner with `key` and a Kubo API of its own as storage, connected unless `connect` is
-    false. Its request is add_do_request with fixed metadata through the contract it holds when the request
-    is made; a receipt is a mined one; a node places ORDER on the request; the task's result is RESULT."""
+    """A `network` runner with `key`, a Kubo API of its own as storage and the test's clock, connected
+    unless `connect` is false. The reads of the terms pass; its request is the add of ADD and its approval
+    the approval of ORDER, each sent through the runner's sends to the contract it holds when it is made;
+    a node places ORDER on the request; the task's result is RESULT."""
     runner = EthernityCloudRunner(*network, contracts=DEPLOYMENTS.get(network))
     runner.set_private_key(key)
     runner.set_storage_ipfs("http://kubo.invalid:5001/api/v0", "writer-token")
+    runner._clock = Clock()
     if connect:
         runner.connect()
+
+    def sent(what, call):
+        pox = runner.contract.pox_contract
+        runner._sends().send(Send(what, lambda: call(pox.functions), lambda block: True))
+        return True
 
     def check_order_for_task():
         runner.order_id = ORDER
         return True
 
-    runner.create_task = lambda code: bool(runner.contract.add_do_request("image", "code", "input", "", runner.resources))
-    runner.poll_transaction = lambda tx_hash, max_attempts=10: {"status": 1}
+    runner._check_terms = lambda session: None
+    runner.create_task = lambda code: sent("The request", lambda functions: functions.addDORequestV2(*ADD))
     runner.check_order_for_task = check_order_for_task
+    runner.approve_task = lambda: sent("The approval", lambda functions: functions._approveOrder(ORDER))
     runner.process_task = lambda: dict(RESULT)
     return runner
 
@@ -325,25 +336,20 @@ def _key_set_reads(network):
     ]
 
 
-def _expected(network, wallet=WALLET):
-    """What a run of RESOURCES from `wallet` on `network` reads and sends, in order: every read at the
-    network's token, PoX and image registry, the approval of the PoX on the token where the PoX is apart
-    from it, the request and the approval of the order at the PoX, each at the network's RPC and each
-    transaction signed for its chain."""
+def _expected(network):
+    """What a run of RESOURCES on `network` reads and sends, in order: every read at the network's PoX and
+    image registry, the request and the approval of the order at the PoX, each at the network's RPC and
+    each transaction signed for its chain."""
     entry = _entry(network)
     url, chain_id = entry.RPC_URL, entry.CHAIN_ID
-    (pox, token), registry = _deployment(network), REGISTRY
-    walk = [("read", url, token, "balanceOf", (wallet,))] + [("read", url, pox, name, ()) for name in VERIFY_READS] + [
+    pox, registry = _deployment(network)[0], REGISTRY
+    walk = [("read", url, pox, name, ()) for name in VERIFY_READS] + [
         ("read", url, registry, "getLatestTrustedZoneImageCertPublicKey", (entry.TRUSTEDZONE_IMAGE, "v3")),
         ("read", url, registry, "getLatestImageVersionPublicKey", (SECURELOCK, "v3")),
     ] + _key_set_reads(network)
-    if pox != token:
-        walk += [("read", url, token, "allowance", (wallet, pox)),
-                 ("send", url, chain_id, token, "approve", (pox, ESCROW_WEI))]
     return walk + [
-        ("send", url, chain_id, pox, "_addDORequest", REQUEST),
+        ("send", url, chain_id, pox, "addDORequestV2", ADD),
         ("send", url, chain_id, pox, "_approveOrder", (ORDER,)),
-        ("read", url, pox, "_getOrder", (ORDER,)),
     ]
 
 
@@ -399,12 +405,12 @@ def test_a_switch_to_the_unsafe_twin_runs_on_the_same_contracts_with_the_unsafe_
     # The -unsafe twin's walk: its trustedzone's entry, and the two key sets
     # alone, with no session and no record read.
     walk = _expected(TESTNET_UNSAFE)
-    registry_reads = 1 + len(VERIFY_READS)
+    registry_reads = len(VERIFY_READS)
     assert walk[registry_reads] == walk[registry_reads][:4] + (("etny-pynithy-testnet-pox20-unsafe", "v3"),)
     walk[registry_reads + 1] = walk[registry_reads + 1][:4] + ((f"{SECURELOCK}-unsafe", "v3"),)
     assert [step[3] for step in walk[registry_reads + 2:registry_reads + 4]] == ["imageKeySet",
                                                                                  "trustedZoneImageKeySet"]
-    assert (walk[registry_reads + 4][3], walk[registry_reads + 5][4]) == ("allowance", "approve")
+    assert walk[registry_reads + 4][4] == "addDORequestV2"
     assert chain.log == walk
 
 
@@ -447,18 +453,18 @@ def test_the_network_left_keeps_nothing_of_its_last_run(chain):
     runner = _runner(AMOY)
     _run(runner)
     # What a request of the runner's own leaves beside the order: its challenge, the block it was sent
-    # at, the order count it was sent after and its hash.
-    runner.challenge_hash, runner.request_start_block, runner.current_order_index = b"challenge", 53_000_000, 41
+    # at, its hash and the node it names.
+    runner.challenge_hash, runner.request_start_block = b"challenge", 53_000_000
     runner.do_request, runner.do_hash = 40, TX
+    runner.node_address = Web3.to_checksum_address("0x" + "22" * 20)
     runner._esr_wallet_memo[SECURELOCK] = WALLET
     assert runner.image_registry_contract is not None
     assert (runner.order_id, runner.enclave_image_ipfs_hash) == (ORDER, "QmSecurelock")
-    assert runner.node_address == "0x" + "00" * 20
     _switch(runner, SEPOLIA)
     assert runner.image_registry_contract is None
     assert runner.release_contracts is None
     assert (runner.order, runner.order_id, runner.do_request, runner.do_hash) == (None, -1, -1, None)
-    assert (runner.challenge_hash, runner.request_start_block, runner.current_order_index) == (b"", None, 0)
+    assert (runner.challenge_hash, runner.request_start_block) == (b"", None)
     assert runner.node_address == ""
     assert (runner.enclave_image_ipfs_hash, runner.enclave_public_key,
             runner.enclave_docker_compose_ipfs_hash) == ("", "", "")

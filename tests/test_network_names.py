@@ -4,7 +4,7 @@ deployment, None on every other entry, the figures held to pox-smart-contract-
 litvm at SPEC_COMMIT (result-fields.json v6.run, contract-blocks.json
 networks and readingDepth), the default trustedzones, the words of the PoX
 1.x networks, a deployment's contracts given to the runner, the esrAbi
-address table, ipfs.INTAKE_NETWORKS and what the runner derives from an entry
+address table, ipfs.PUBLIC_INTAKE and what the runner derives from an entry
 (its intake key, is_unsafe, its default trustedzone and its Enclave State
 Registry). No chain: the runners are constructed without a key, and the ones
 that connect have a provider that answers nothing."""
@@ -103,10 +103,6 @@ ESR_TABLE = {
     "address_polygon_amoy": AMOY_ESR,
     "address_polygon_amoy_unsafe": AMOY_ESR,
 }
-
-# The networks the bootnode's payload intake serves, by their intake key.
-INTAKE_NETWORKS = ("bloxberg_testnet", "bloxberg_testnet_unsafe", "polygon_amoy", "polygon_amoy_unsafe",
-                   "litvm_liteforge", "litvm_liteforge_unsafe", "ethereum_sepolia", "ethereum_sepolia_unsafe")
 
 # What the runner derives from each entry: its intake key, is_unsafe() and the Enclave State Registry its
 # free ESR reads go to (None: the network has none).
@@ -239,8 +235,7 @@ def test_the_esr_address_table():
     assert {key: value for key, value in esr_abi.items() if key != "abi"} == ESR_TABLE
 
 
-def test_the_intake_networks():
-    assert ipfs.INTAKE_NETWORKS == INTAKE_NETWORKS
+def test_the_public_intake():
     assert ipfs.PUBLIC_INTAKE == "https://ipfs.ethernity.cloud"
 
 

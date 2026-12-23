@@ -15,24 +15,20 @@ The bytes are made by the runner's own code: create_task draws the request's
 keys (result_keys.new_request_keys), image_metadata seals the blob of the
 challenge and the result key as the envelope ECE2 of kind 0x01 to the
 trustedzone's key set, encodes its line (challenge_blob.challenge_line) and
-hands it to the storage (IPFSClient.upload_to_ipfs), and create_do_request
-delivers what the intake queued (IPFSClient.flush_pending). run() and
-run_session() submit through create_task. Both roads of the storage are
-driven: the intake, whose POST carries the bytes as its body, and an IPFS
-API, whose add carries them as the file part of a multipart body
-(IPFSClient._add).
+adds it to the caller's IPFS API (IPFSClient.upload_to_ipfs), whose add
+carries the bytes as the file part of a multipart body (IPFSClient._add).
+run() and run_session() submit through create_task.
 
 requests.post is a stand-in that prepares each request as requests prepares it
 (requests.Request.prepare, which sends nothing), records the bytes its body
-carries and answers it: no request leaves the process. The chain is the
-stand-in of test_pending_blobs._runner, whose trustedzone key set is
+carries and answers it: no request leaves the process. The runner and its
+add are request_standin.py's, whose trustedzone key set is
 test_set_network's; the held cache and the key store are directories of the
 test's own."""
 import base64
 import re
 from types import SimpleNamespace
 
-import pytest
 import requests
 
 from ethernity_cloud_runner_py import ipfs
@@ -42,14 +38,12 @@ from ethernity_cloud_runner_py.ipfs import unixfs_cid
 from ethernity_cloud_runner_py.suite2_envelope import KIND_CHALLENGE
 from ethernity_cloud_runner_py.suite2_kem import KEM
 
+from request_standin import API, task_runner
 from suite2_reference import open_envelope
 from test_ipfs_client import Response
-from test_pending_blobs import INTAKE, REQUEST, TX, _runner
 from test_set_network import TRUSTEDZONE_PRIVATE_KEY, TRUSTEDZONE_PUBLIC_KEY
 
-API = "http://ipfs-api.invalid:5001/api/v0"
-NETWORK = "bloxberg_testnet"
-# The tasks each road is checked over.
+# The tasks the road is checked over.
 TASKS = 64
 
 # ---- the form ----
@@ -99,20 +93,17 @@ def _file_part(body: bytes, content_type: str) -> bytes:
 
 
 def _recorded_posts(monkeypatch):
-    """requests.post prepares each request and records, in order, (road, url, bytes): `bytes` the
-    content it carries, an intake POST's body or the file part of an add. An add is answered with
-    the CID of its content, an intake POST with 200."""
+    """requests.post prepares each request and records, in order, (url, bytes): `bytes` the file part of
+    an add, which is answered with the CID of its content."""
     uploads = []
 
     def post(url, params=None, data=None, files=None, headers=None, timeout=None):
-        prepared = requests.Request("POST", url, params=params, data=data, files=files, headers=headers).prepare()
+        prepared = requests.Request("POST", url, params=params, data=b"".join(data), files=files,
+                                    headers=headers).prepare()
         if url == f"{API}/add":
             content = _file_part(prepared.body, prepared.headers["Content-Type"])
-            uploads.append(SimpleNamespace(road="api", url=prepared.url, bytes=content))
+            uploads.append(SimpleNamespace(url=prepared.url, bytes=content))
             return Response(200, {"Hash": unixfs_cid(content)})
-        if url.startswith(f"{INTAKE}/payload/"):
-            uploads.append(SimpleNamespace(road="intake", url=prepared.url, bytes=prepared.body))
-            return Response(200)
         raise AssertionError(f"the stand-in for requests.post answers no request to {url}")
 
     monkeypatch.setattr(ipfs.requests, "post", post)
@@ -130,24 +121,20 @@ def _opened(stored: bytes, runner) -> str:
 
 # ---- the tests ----
 
-@pytest.mark.parametrize("road", ["intake", "api"])
-def test_each_task_stores_its_challenge_in_the_stored_form(road, monkeypatch, tmp_path):
-    """Each task create_task makes, on the road `road`: the bytes the road carries for the CID that
-    field 4 of the request's metadata1 names are the task's challenge line (challenge_line), byte for
-    byte, in the stored form, and open under the trustedzone's key to the blob of the task's challenge
-    and the result key of its own keys; every task draws a challenge of its own.
+def test_each_task_stores_its_challenge_in_the_stored_form(monkeypatch, tmp_path):
+    """Each task create_task makes: the bytes added to the caller's API for the CID that field 4 of the
+    request's metadata1 names are the task's challenge line (challenge_line), byte for byte, in the
+    stored form, and open under the trustedzone's key to the blob of the task's challenge and the result
+    key of its own keys; every task draws a challenge of its own.
 
-    The test does not drive the other roads: the held cache's upload (IPFSClient.upload_held), which
-    takes a blob the intake refused, and a session's input lodged under the owner's signature
-    (IPFSClient.deliver_signed). It sees the body requests prepares, not what urllib3 writes to a
-    socket, and not what the intake or the IPFS API stores of the bytes."""
+    The test does not drive the held cache's upload (IPFSClient.upload_held) or a session's input. It
+    sees the body requests prepares, not what urllib3 writes to a socket, and not what the IPFS API
+    stores of the bytes."""
     monkeypatch.setenv("ETHERNITY_CLOUD_HELD_DIR", str(tmp_path / "held"))
     monkeypatch.setenv("ETHERNITY_CLOUD_KEY_DIR", str(tmp_path / "keys"))
     uploads = _recorded_posts(monkeypatch)
     requests_made = []
-    runner = _runner(lambda *arguments: requests_made.append(arguments) or TX)
-    if road == "api":
-        assert runner.set_storage_ipfs(API) == ([], {})
+    runner = task_runner(lambda metadata: requests_made.append(metadata) or True)
     challenges = set()
     for task in range(TASKS):
         first = len(uploads)
@@ -158,9 +145,6 @@ def test_each_task_stores_its_challenge_in_the_stored_form(road, monkeypatch, tm
         assert cid == runner.challenge_ipfs_hash, "field 4 of metadata1 names the challenge"
         carried = [upload for upload in uploads[first:] if unixfs_cid(upload.bytes) == cid]
         assert len(carried) == 1, "one upload carries the bytes the request names"
-        assert carried[0].road == road
-        if road == "intake":
-            assert carried[0].url == f"{INTAKE}/payload/{NETWORK}/{REQUEST}/{cid}"
         stored = carried[0].bytes
         assert stored == runner.challenge_line.encode("ascii"), "the bytes carried are the challenge's line"
         assert form_refusal(stored) is None, stored

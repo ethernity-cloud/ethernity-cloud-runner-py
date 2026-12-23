@@ -221,7 +221,10 @@ class Sender:
         return entry
 
     def _open(self, send: Send) -> _Open:
-        """The send signed at a nonce of its own and handed over."""
+        """The send signed at a nonce of its own and handed over; on a
+        contract retire() ended, errors.RunEndedError before anything is
+        read."""
+        self.contract._refuse_retired()
         function = send.build()
         gas = self._estimate(send, function)
         fee = self.contract.fee_fields()

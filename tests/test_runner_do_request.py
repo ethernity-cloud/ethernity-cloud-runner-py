@@ -1,32 +1,32 @@
 """EthernityCloudRunner: the DO request id of a run, do_request_id, read by
-ecld-run. No chain: the contract, the receipt and its event log are stand-ins."""
+ecld-run: the _rowNumber of the add's _addDORequestEV, or, where the receipt
+carries no such log, the request the add's effect finds; -1 before a request
+and after reset(). Over test_request_flow.py's world; attach_task's case
+stands on a stand-in contract."""
 from types import SimpleNamespace
 
+import pytest
+from web3 import Web3
+
+import test_request_flow as flow
 from ethernity_cloud_runner_py.runner import EthernityCloudRunner
 
-RESOURCES = {"taskPrice": 1, "cpu": 1, "memory": 1, "storage": 1,
-             "bandwidth": 1, "duration": 1, "validators": 1}
-TX = "0x" + "ab" * 32
+OTHER = Web3.to_checksum_address("0x" + "44" * 20)
 
 
-def _runner_with_request_event(row_number):
-    runner = EthernityCloudRunner("BLOXBERG", "TESTNET")
-    runner.resources = RESOURCES
-    runner.running = True
-    runner.receipt_reads = 0
+@pytest.fixture(autouse=True)
+def keys(monkeypatch, tmp_path):
+    monkeypatch.setenv("ETHERNITY_CLOUD_KEY_DIR", str(tmp_path / "keys"))
+    monkeypatch.setenv("ETHERNITY_CLOUD_HELD_DIR", str(tmp_path / "held"))
 
-    def get_transaction_receipt(tx_hash):
-        runner.receipt_reads += 1
-        return {"status": 1}
 
-    eth = SimpleNamespace(get_transaction_receipt=get_transaction_receipt)
-    runner.contract = SimpleNamespace(add_do_request=lambda *args: TX,
-                                      get_provider=lambda: SimpleNamespace(eth=eth))
-    log = SimpleNamespace(args=SimpleNamespace(_rowNumber=row_number))
-    event = SimpleNamespace(process_receipt=lambda receipt, errors: [log])
-    runner.protocol_contract = SimpleNamespace(
-        events=SimpleNamespace(_addDORequestEV=lambda: event))
-    return runner
+def _world_with_two_requests_of_another_wallet(monkeypatch):
+    w = flow._world(monkeypatch)
+    for _ in range(2):
+        w.pox.requests.append({"owner": OTHER, "hours": 1, "status": 2, "created_at": 1, "created_block": 1,
+                               "escrow": 0, "strings": ("", "", "", ""), "bid": 0, "taken": 0, "arguments": ()})
+    w.chain.mine()
+    return w
 
 
 def test_a_runner_without_a_request_reports_minus_one():
@@ -35,29 +35,27 @@ def test_a_runner_without_a_request_reports_minus_one():
     assert runner.do_request_id == -1
 
 
-def test_the_do_request_id_is_the_row_number_of_the_request_event():
-    runner = _runner_with_request_event(12)
-    assert runner.create_do_request("image", "code", "input", "") is True
-    assert runner.do_hash == TX
-    assert runner.do_request == 12
-    assert runner.do_request_id == 12
+def test_the_do_request_id_is_the_row_number_of_the_request_event(monkeypatch):
+    w = _world_with_two_requests_of_another_wallet(monkeypatch)
+    assert flow._run(w)["status"] == "SUCCESS"
+    assert w.runner.do_request_id == w.runner.do_request == 2
+    assert w.runner.do_hash in w.chain.receipts
 
 
-def test_the_receipt_is_read_once_and_the_event_taken_from_it():
-    # A second read can land on an RPC replica that has not seen the
-    # transaction yet (bloxberg testnet, 2026-10-25: TransactionNotFound
-    # failed a task 16 s after its request was mined).
-    runner = _runner_with_request_event(4500)
-    assert runner.create_do_request("image", "code", "input", "") is True
-    assert runner.receipt_reads == 1
+def test_a_receipt_without_the_request_event_gives_the_request_its_effect_finds(monkeypatch):
+    w = _world_with_two_requests_of_another_wallet(monkeypatch)
 
+    def strip_the_add_logs(now):
+        # The add's receipt as a replica gives it without its logs.
+        for transaction_hash in dict.fromkeys(w.chain.sent):
+            data = w.chain.transactions[transaction_hash]["data"]
+            if w.chain.functions[bytes(data[:4])]["name"] == "addDORequestV2" and transaction_hash in w.chain.receipts:
+                w.chain.receipts[transaction_hash]["logs"] = []
 
-def test_a_receipt_without_the_request_event_leaves_no_request_id():
-    runner = _runner_with_request_event(12)
-    runner.protocol_contract.events._addDORequestEV().process_receipt = lambda receipt, errors: []
-    assert runner.create_do_request("image", "code", "input", "") is False
-    assert runner.do_request == -1
-    assert runner.do_request_id == -1
+    w.clock.waits.append(strip_the_add_logs)
+    assert flow._run(w)["status"] == "SUCCESS"
+    assert w.runner.do_request_id == 2
+    assert w.runner.request_start_block == w.pox.requests[2]["created_block"]
 
 
 def test_attach_task_reads_the_orders_request():
@@ -71,9 +69,10 @@ def test_attach_task_reads_the_orders_request():
     assert runner.do_request_id == 13
 
 
-def test_reset_clears_the_do_request_id():
-    runner = _runner_with_request_event(13)
-    runner.create_do_request("image", "code", "input", "")
-    runner.reset()
-    assert runner.do_request == -1
-    assert runner.do_request_id == -1
+def test_reset_clears_the_do_request_id(monkeypatch):
+    w = flow._world(monkeypatch)
+    flow._run(w)
+    assert w.runner.do_request_id == 0
+    w.runner.reset()
+    assert w.runner.do_request == -1
+    assert w.runner.do_request_id == -1

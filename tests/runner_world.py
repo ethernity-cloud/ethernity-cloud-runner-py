@@ -28,10 +28,11 @@ ADDRESSES = {name: Web3.to_checksum_address("0x" + byte * 20) for name, byte in 
     ("reader", "e6"), ("reservation_broker", "e7"), ("match_reader", "e8"))}
 
 
-def world(monkeypatch, matching=True, balance=10 ** 22, allowance=0):
-    """The chain, its contracts' models and the connected runner of WALLET."""
+def world(monkeypatch, matching=True, balance=10 ** 22, allowance=0, base_fee=None):
+    """The chain, its contracts' models and the connected runner of WALLET; the chain's blocks carry
+    `base_fee` where one is given."""
     clock = Clock()
-    chain = Chain(clock)
+    chain = Chain(clock, base_fee=base_fee)
     token = chain.deploy(TOKEN, Token())
     token.balances[WALLET.lower()] = balance
     token.allowances[(WALLET.lower(), POX.lower())] = allowance

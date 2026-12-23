@@ -8,9 +8,9 @@ result key of the request's own in the blob of two fields
 trustedzone's key set; the envelope and its line are test_suite2_envelope.py's
 and test_challenge_form.py's.
 
-No chain and no intake: the contract and the receipt are stand-ins
-(test_pending_blobs._runner), the trustedzone's key is test_set_network's and
-the test's side opens the envelope (suite2_reference.open_envelope)."""
+No chain: the runner, its API and its add are request_standin.py's, the
+trustedzone's key is test_set_network's and the test's side opens the
+envelope (suite2_reference.open_envelope)."""
 import base64
 import hashlib
 import random
@@ -27,9 +27,10 @@ from ethernity_cloud_runner_py.errors import FeeCeilingError
 from ethernity_cloud_runner_py.suite2_kem import KEM
 from ethernity_cloud_runner_py.utils import CLIENT_CHALLENGE_BYTES, generate_client_challenge, generate_wallet
 
+from ethernity_cloud_runner_py import ipfs
+from request_standin import Kubo, task_runner
 from suite2_reference import open_envelope
-from test_ipfs_client import post_answering
-from test_pending_blobs import _refused, _runner
+from test_pending_blobs import _refused
 from test_set_network import TRUSTEDZONE_PRIVATE_KEY
 
 CHALLENGE = re.compile(r"[0-9a-f]{64}")
@@ -70,12 +71,13 @@ def test_the_challenge_does_not_follow_the_random_module(monkeypatch):
 
 def test_each_task_seals_a_challenge_of_its_own_of_64_lowercase_hex_characters(monkeypatch, tmp_path):
     """create_task seals first the blob of the challenge it holds and of a result key of its own (the
-    challenge's line, which opens under the trustedzone's key); the request is refused, so nothing is
-    posted."""
+    challenge's line, which opens under the trustedzone's key) and adds it to the caller's API; the add
+    of the request is refused."""
     monkeypatch.setenv("ETHERNITY_CLOUD_HELD_DIR", str(tmp_path / "held"))
     monkeypatch.setenv("ETHERNITY_CLOUD_KEY_DIR", str(tmp_path / "keys"))
-    calls = post_answering(monkeypatch)
-    runner = _runner(_refused)
+    kubo = Kubo()
+    monkeypatch.setattr(ipfs.requests, "post", kubo.post)
+    runner = task_runner(_refused)
     entry = runner.network_config
     challenges, result_keys = [], []
     for _ in range(2):
@@ -90,7 +92,7 @@ def test_each_task_seals_a_challenge_of_its_own_of_64_lowercase_hex_characters(m
         result_keys.append(result_key)
     assert all(re.fullmatch(rb"[0-9a-f]{64}", challenge) for challenge in challenges), challenges
     assert challenges[0] != challenges[1] and result_keys[0] != result_keys[1]
-    assert calls == []
+    assert len(kubo.added) == 4
 
 
 def test_the_task_wallet_of_a_64_character_challenge_is_the_trustedzones():

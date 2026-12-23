@@ -23,17 +23,19 @@ from types import SimpleNamespace
 
 import pytest
 from eth_account import Account
-from eth_account.messages import encode_defunct
 from web3 import Web3
 
 import ethernity_cloud_runner_py.ipfs as ipfs_module
 import ethernity_cloud_runner_py.runner as runner_module
 import ethernity_cloud_runner_py.session as session_module
+from chain_standin import Clock
 from ethernity_cloud_runner_py.enums import ECNetwork, ZERO_CHECKSUM
 from ethernity_cloud_runner_py.errors import RunEndedError
 from ethernity_cloud_runner_py.key_sets import KeySet
 from ethernity_cloud_runner_py.runner import EthernityCloudRunner
+from ethernity_cloud_runner_py.sends import Send, Sender
 from ethernity_cloud_runner_py.session import EthernityCloudSession, SessionError
+from request_standin import Kubo
 from suite2_reference import hybrid_key_pair, open_envelope
 
 from test_set_network import (  # noqa: F401 (chain is the fixture the cases ask for)
@@ -489,36 +491,24 @@ def test_a_handle_sends_and_reads_through_the_contract_it_was_made_with(chain):
 
 def test_an_input_is_sealed_to_the_key_set_and_signed_with_the_key_the_handle_was_made_with(chain, monkeypatch):
     _in_session(chain)
-    posts = []
-
-    def post(url, **kwargs):
-        posts.append((url, kwargs))
-        return SimpleNamespace(status_code=200, text="")
-
-    monkeypatch.setattr(ipfs_module.requests, "post", post)
+    kubo = Kubo()
+    monkeypatch.setattr(ipfs_module.requests, "post", kubo.post)
     runner = _runner(AMOY)
-    runner.set_public_intake("https://intake.invalid")
     session = _open(runner)
     # What a later submission of the runner for another enclave and wallet would leave it holding.
     runner.trustedzone_key_set, runner.private_key = KeySet(1, hybrid_key_pair(b"\x03" * 32)[1]), OTHER_KEY
-    mark = len(chain.log)
+    mark, signed = len(chain.log), len(chain.wallets)
     assert session.send_input("hello") == 0
-    url, kwargs = posts[0]
-    sealed = kwargs["data"]
+    [sealed] = kubo.added
     cid = ipfs_module.unixfs_cid(sealed)
     assert sealed[:4] == b"ECE2" and sealed[12] == 0x04 and int.from_bytes(sealed[17:25], "big") == ORDER
     assert open_envelope(sealed, TRUSTEDZONE_PRIVATE_KEY, _entry(AMOY).CHAIN_ID, _pox(AMOY)) == b"hello"
-    assert len(posts) == 1
-    assert url == f"https://intake.invalid/payload/polygon_amoy/{DO_REQUEST}/{cid}"
-    signature = kwargs["headers"][ipfs_module.OWNER_SIGNATURE_HEADER]
-    signer = Account.recover_message(encode_defunct(text=f"etny-intake|polygon_amoy|{DO_REQUEST}"),
-                                     signature=bytes.fromhex(signature.removeprefix("0x")))
-    assert signer == WALLET
     row = _sends(chain, mark)
     assert len(row) == 1
     assert row[0][:5] == _row(AMOY, "")[:5]
     assert row[0][5][:2] == (DO_REQUEST, "etny-si")
     assert row[0][5][2].startswith(f"v1:0:{ORDER}:{cid}:")
+    assert [wallet for kind, wallet in chain.wallets[signed:] if kind == "signed"] == [WALLET]
 
 
 # ---- a handle of a closed runner ----
@@ -616,15 +606,16 @@ def test_the_contract_a_change_leaves_sends_nothing(chain, switch, reason):
     left = runner.contract
     SWITCHES[switch][0](runner)
     assert runner.contract is not left and runner.contract.retired is None
-    for send in (left.faucet, lambda: left.set_allowance(3), lambda: left.approve_order(ORDER),
-                 lambda: left.cancel_do_request(DO_REQUEST), lambda: left.add_do_request("i", "c", "d", "", RESOURCES)):
+    run_send = Send("The approval", lambda: left.pox_contract.functions._approveOrder(ORDER), lambda block: True)
+    for send in (lambda: left.add_metadata_to_request(DO_REQUEST, "etny-si", CLOSE),
+                 lambda: Sender(left, lambda text: None, clock=Clock()).send(run_send)):
         with pytest.raises(RunEndedError) as refusal:
             send()
         assert str(refusal.value) == (f"{reason}, and the protocol contract it held until then sends nothing "
                                       "after that: the transaction was not sent.")
     assert chain.log == [] and chain.wallets == []
     # The contract the runner holds sends.
-    runner.contract.approve_order(ORDER)
+    runner.contract.add_metadata_to_request(DO_REQUEST, "etny-si", CLOSE)
     assert len(_sends(chain)) == 1
 
 
@@ -662,7 +653,7 @@ def test_close_retires_the_contract_a_run_began_with_before_a_connect(chain):
         runner.close()
         del chain.wallets[:]
         with pytest.raises(RunEndedError) as refusal:
-            began_with.approve_order(ORDER)
+            began_with.add_metadata_to_request(DO_REQUEST, "etny-si", CLOSE)
         assert str(refusal.value) == CLOSED_CONTRACT
         assert chain.wallets == []
     finally:
@@ -677,7 +668,7 @@ def test_a_contract_retired_between_the_signature_and_the_send_does_not_send(cha
     contract = runner.contract
     chain.hooks.append(lambda url, method, params: method == "eth_estimateGas" and contract.retire("Retired"))
     with pytest.raises(RunEndedError):
-        contract.approve_order(ORDER)
+        contract.add_metadata_to_request(DO_REQUEST, "etny-si", CLOSE)
     assert _sends(chain) == []
 
 
@@ -754,14 +745,32 @@ def test_a_call_after_close_waits_for_the_closed_runs_thread_within_the_bound(ch
     assert _sends(chain) == []
 
 
-@pytest.mark.parametrize("held_at", ["reservationBrokerAddress", "allowance"])
+def _second_read_of(name):
+    """Picks the second read of the function `name`."""
+    picks, seen = _read_of(name), []
+
+    def second(url, method, params):
+        if picks(url, method, params):
+            seen.append(method)
+            return len(seen) == 2
+        return False
+    return second
+
+
+# What picks the reads a run or a session submission is held in: the last read of the PoX's check, followed
+# by the enclave's registry entry, and the key store's record of the trustedzone's key set, followed by the
+# request.
+HELD_AT = {"reservationBrokerAddress": lambda: _read_of("reservationBrokerAddress"),
+           "identityKey": lambda: _second_read_of("identityKey")}
+
+
+@pytest.mark.parametrize("held_at", list(HELD_AT))
 def test_a_closed_runs_thread_sends_nothing_through_a_contract_the_runner_holds_later(chain, held_at):
     """What the runner would hold were a connect() on another network taken while the thread is at work: the
-    thread goes on from its read, stops at its next check (the last read of the PoX's check is followed by
-    the enclave's registry entry, which a run that has ended does not read) or at its next send (the
-    allowance read is followed by the approval), and sends and reads nothing."""
+    thread goes on from its read, stops at its next check (the enclave's registry entry, which a run that has
+    ended does not read) or at its next send (the request), and sends and reads nothing."""
     runner = _runner(AMOY)
-    thread, hold = _held_run(chain, runner, _read_of(held_at))
+    thread, hold = _held_run(chain, runner, HELD_AT[held_at]())
     try:
         runner.close()
         signer = Account.from_key(KEY)
@@ -778,15 +787,14 @@ def test_a_closed_runs_thread_sends_nothing_through_a_contract_the_runner_holds_
     assert runner.last_error is None
 
 
-@pytest.mark.parametrize("held_at, cause", [("balanceOf", ValueError), ("allowance", type(None))])
-def test_a_session_submission_the_runner_was_closed_during_sends_nothing(chain, held_at, cause):
-    """The submission goes on from the read it was held in and ends at its next step: after the balance
-    read that is the enclave's registry entry, which a submission that has ended does not read, and its
-    "Unable to find enclave in registry" is the cause of the RunEndedError raised; after the allowance read
-    it is the approval, which raises the RunEndedError itself."""
+@pytest.mark.parametrize("held_at", list(HELD_AT))
+def test_a_session_submission_the_runner_was_closed_during_sends_nothing(chain, held_at):
+    """The submission goes on from the read it was held in and ends at its next step, which raises the
+    RunEndedError itself: after the PoX's check the read of the enclave's registry entry, which a
+    submission that has ended does not make, and after the key store's record the request's send."""
     runner = _runner(AMOY)
     runner.block_time = 0.05
-    hold = _Hold(chain, _read_of(held_at))
+    hold = _Hold(chain, HELD_AT[held_at]())
     outcome = {}
 
     def submit():
@@ -810,7 +818,7 @@ def test_a_session_submission_the_runner_was_closed_during_sends_nothing(chain, 
     assert list(outcome) == ["raised"]
     assert isinstance(outcome["raised"], RunEndedError)
     assert str(outcome["raised"]) == RUN_ENDED
-    assert type(outcome["raised"].__cause__) is cause
+    assert outcome["raised"].__cause__ is None
     assert _sends(chain) == []
     assert not runner._run_lock.locked()
     assert not runner.is_running()

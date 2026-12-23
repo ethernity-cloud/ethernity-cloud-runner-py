@@ -1,18 +1,22 @@
 """What the runner asks again of an RPC that does not serve a request, now
 that web3 sends each request once (rpc.rpc_provider).
 
-A send hands its signed transaction to the node again, the same bytes, while
-the hand-over is not answered: an HTTP 429 or 503, a connection reset, an
-HTTP 504, a read timeout or a body that is no JSON-RPC answer after the node
-took it. A node that holds the
-transaction already gives its hash back, and so does any answer after a
-hand-over that lost its answer, an answer that the nonce is used among them,
-and five hand-overs none of which is answered: no second transaction is built
-for the intent, by the send, by the DO request's and the approval's tries,
-or by the approval step. attach_session()'s reads of the order and its
-request, esr_version and esr_nonce, the node check and the question whether
-the RPC answers (connect, set_network, check_web3_connection) are asked again
-while the RPC does not serve them; a revert is raised at once.
+A session's row (protocolContract._build_sign_send) hands its signed
+transaction to the node again, the same bytes, while the hand-over is not
+answered: an HTTP 429 or 503, a connection reset, an HTTP 504, a read timeout
+or a body that is no JSON-RPC answer after the node took it. A node that
+holds the transaction already gives its hash back, and so does any answer
+after a hand-over that lost its answer, an answer that the nonce is used
+among them, and five hand-overs none of which is answered: no second
+transaction is built for the row. A run's send (sends.Sender) over the same
+node hands its bytes over until a node takes them, is refused where no node
+received them, lands by its receipt or, where the receipt lags, by the count
+and its effect, and is sent again at the next nonce only where another
+sender took its nonce and its purpose does not stand. attach_session()'s
+reads of the order and its request, esr_version and esr_nonce and the
+question whether the RPC answers (connect, set_network,
+check_web3_connection) are asked again while the RPC does not serve them; a
+revert is raised at once.
 
 No chain: the node of the send cases is a provider that keeps a pool of the
 transactions it took; the other cases use test_set_network.py's chain."""
@@ -32,15 +36,16 @@ from web3.providers.base import BaseProvider
 import ethernity_cloud_runner_py.contract.operation.protocolContract as protocol_module
 import ethernity_cloud_runner_py.rpc as rpc_module
 import ethernity_cloud_runner_py.runner as runner_module
+from chain_standin import Clock
 from ethernity_cloud_runner_py.contract.operation.protocolContract import protocolContract
 from ethernity_cloud_runner_py.errors import RunEndedError
 from ethernity_cloud_runner_py.key_sets import KeySet
-from ethernity_cloud_runner_py.runner import RUN_ENDED, RUN_ENDED_REQUEST_SENT, EthernityCloudRunner
+from ethernity_cloud_runner_py.runner import EthernityCloudRunner
+from ethernity_cloud_runner_py.sends import Send, Sender, SendRefused
 from ethernity_cloud_runner_py.session import EthernityCloudSession, SessionError
 
 from test_set_network import (  # noqa: F401 (chain is the fixture the cases ask for)
-    AMOY, DEPLOYMENTS, SEPOLIA, ORDER, RESOURCES, REVERTS, WALLET, _called, _deployment, _entry, _runner, _switch,
-    chain,
+    AMOY, DEPLOYMENTS, SEPOLIA, ORDER, REVERTS, WALLET, _called, _entry, _runner, _switch, chain,
 )
 from test_runner_lifetime import _in_session
 
@@ -49,6 +54,8 @@ NONCE = 7
 GWEI = 10 ** 9
 DO_REQUEST = 41
 NODE_ADDRESS = "0x" + "22" * 20
+# A session's input row: the send of protocolContract the hand-over cases make.
+ROW = (DO_REQUEST, "etny-si", "v1:0:7:c:d")
 TESTNET = ("BLOXBERG", "TESTNET")
 GETH_HELD = {"code": -32000, "message": "already known"}
 PARITY_HELD = {"code": -32010, "message": "Transaction with the same hash was already imported."}
@@ -129,7 +136,7 @@ class _Node(BaseProvider):
         if method == "eth_getTransactionCount":
             return self._answer(hex(self.count()))
         if method == "eth_getBlockByNumber":
-            return self._answer({"number": "0x1", "baseFeePerGas": hex(20 * GWEI)})
+            return self._answer({"number": "0x1", "timestamp": "0x1", "baseFeePerGas": hex(20 * GWEI)})
         if method == "eth_estimateGas":
             return self._answer(hex(50_000))
         if method == "eth_getTransactionByHash":
@@ -207,7 +214,7 @@ def _taken(node):
 @pytest.mark.parametrize("refusal", ["429", "503", "reset"])
 def test_a_hand_over_the_rpc_did_not_take_is_made_again_with_the_same_transaction(refusal):
     node = _Node(80002, [refusal])
-    assert _contract(node).approve_order(ORDER) == _taken(node)
+    assert _contract(node).add_metadata_to_request(*ROW) == _taken(node)
     assert len(node.handed) == 2 and node.handed[0] == node.handed[1]
     assert node.reads.count("eth_getTransactionCount") == 1
 
@@ -217,7 +224,7 @@ def test_a_hand_over_whose_answer_was_lost_is_followed_by_no_second_transaction(
     """The node took the transaction and its answer did not reach the runner; the same bytes go to it again,
     and its "already known" gives the hash back."""
     node = _Node(80002, [lost])
-    assert _contract(node).set_allowance(3) == _taken(node)
+    assert _contract(node).add_metadata_to_request(*ROW) == _taken(node)
     assert len(node.handed) == 2 and node.handed[0] == node.handed[1]
     assert node.reads.count("eth_getTransactionCount") == 1
 
@@ -226,26 +233,15 @@ def test_a_hand_over_whose_answer_was_lost_is_followed_by_no_second_transaction(
 def test_a_hand_over_whose_answer_cannot_be_read_is_followed_by_no_second_transaction(unreadable):
     """The node took the transaction and the RPC answered a body that is no JSON-RPC answer."""
     node = _Node(80002, [unreadable])
-    assert _contract(node).approve_order(ORDER) == _taken(node)
+    assert _contract(node).add_metadata_to_request(*ROW) == _taken(node)
     assert len(node.handed) == 2 and node.handed[0] == node.handed[1]
     assert node.reads.count("eth_getTransactionCount") == 1
 
 
 def test_bloxbergs_answer_for_a_transaction_it_holds_gives_its_hash_back():
     node = _Node(8995, ["504"], held=PARITY_HELD)
-    assert _contract(node, TESTNET).approve_order(ORDER) == _taken(node)
+    assert _contract(node, TESTNET).add_metadata_to_request(*ROW) == _taken(node)
     assert len(node.handed) == 2
-
-
-# The sends of the protocol contract, by the name of their method.
-SENDS = {
-    "set_allowance": lambda contract: contract.set_allowance(3),
-    "faucet": lambda contract: contract.faucet(),
-    "add_do_request": lambda contract: contract.add_do_request("image", "code", "input", "", RESOURCES),
-    "add_metadata_to_request": lambda contract: contract.add_metadata_to_request(DO_REQUEST, "etny-si", "v1:0:7:c:d"),
-    "approve_order": lambda contract: contract.approve_order(ORDER),
-    "cancel_do_request": lambda contract: contract.cancel_do_request(DO_REQUEST),
-}
 
 
 def _first_hash(node):
@@ -255,13 +251,12 @@ def _first_hash(node):
 
 @pytest.mark.parametrize("gettx", ["ok", "429", "null"])
 @pytest.mark.parametrize("client", list(NONCE_USED))
-@pytest.mark.parametrize("send", list(SENDS))
-def test_a_transaction_mined_before_its_answer_was_lost_gives_its_hash_back_and_no_second_one(send, client, gettx):
+def test_a_transaction_mined_before_its_answer_was_lost_gives_its_hash_back_and_no_second_one(client, gettx):
     """The node took and mined the transaction, and the answer of its hand-over was lost. The same bytes go to
     it again and it answers that their nonce is used: the send takes the hash whether the transaction is found
     by its hash, not found (null, a replica that has not seen it) or not read (an HTTP 429)."""
     node = _Node(80002, ["mined 504"], nonce_used=NONCE_USED[client], gettx=gettx)
-    assert SENDS[send](_contract(node)) == _taken(node)
+    assert _contract(node).add_metadata_to_request(*ROW) == _taken(node)
     assert len(node.handed) == 2 and node.handed[0] == node.handed[1]
     assert node.reads.count("eth_getTransactionCount") == 1
 
@@ -270,7 +265,7 @@ def test_any_answer_after_a_lost_answer_gives_the_hash_back_and_no_transaction_i
     """The hand-over's connection was reset, and the next hand-over is answered that another transaction holds
     the nonce in the pool: the first may be held by another replica, and the receipt decides."""
     node = _Node(80002, ["reset", {"code": -32000, "message": "replacement transaction underpriced"}])
-    assert _contract(node).approve_order(ORDER) == _first_hash(node)
+    assert _contract(node).add_metadata_to_request(*ROW) == _first_hash(node)
     assert len(node.handed) == 2 and len(set(node.handed)) == 1
     assert node.pool == {}
     assert node.reads.count("eth_getTransactionCount") == 1
@@ -281,31 +276,11 @@ def test_a_send_none_of_whose_hand_overs_is_answered_gives_its_hash_back_and_bui
     """A gateway answers each hand-over with an HTTP 504 or 503: it may have passed the request on, and the
     receipt decides."""
     node = _Node(80002, [status] * protocol_module.HANDOVER_ATTEMPTS)
-    assert _contract(node).approve_order(ORDER) == _first_hash(node)
+    assert _contract(node).add_metadata_to_request(*ROW) == _first_hash(node)
     assert len(node.handed) == protocol_module.HANDOVER_ATTEMPTS
     assert len(set(node.handed)) == 1
     assert node.pool == {}
     assert node.reads.count("eth_getTransactionCount") == 1
-
-
-def test_a_request_every_hand_over_of_which_is_answered_503_is_not_built_again(submitting):
-    """The gateway passes none of the five hand-overs on and answers each HTTP 503: the transaction may be
-    held, its receipt does not come, and the request ends without another transaction."""
-    node = _Node(80002, ["503"] * protocol_module.HANDOVER_ATTEMPTS)
-    runner = submitting(node)
-    assert runner.create_do_request("image", "code", "input", "") is False
-    assert len(node.handed) == protocol_module.HANDOVER_ATTEMPTS and len(set(node.handed)) == 1
-    assert node.pool == {}
-
-
-def test_a_request_mined_behind_a_gateways_503_is_sent_once(submitting):
-    """The gateway passes the request on, the node mines it, and the gateway answers HTTP 503; the same bytes
-    go to the node again, which answers that their nonce is used: one request, mined, and its receipt read."""
-    node = _Node(80002, ["mined 503"])
-    runner = submitting(node)
-    assert runner.create_do_request("image", "code", "input", "") is True
-    assert runner.do_hash == _taken(node) and runner.do_request == DO_REQUEST
-    assert len(node.handed) == 2 and len(set(node.handed)) == 1
 
 
 UNTAKEN = ["429", "refused", "connect timeout"]
@@ -316,7 +291,7 @@ def test_a_send_every_hand_over_of_which_was_refused_untaken_raises(refusal):
     """No node took the request: the send raises, and the transaction is the runner's to build again."""
     node = _Node(80002, [refusal] * protocol_module.HANDOVER_ATTEMPTS)
     with pytest.raises(Exception, match="^Unable to send transaction: "):
-        _contract(node).approve_order(ORDER)
+        _contract(node).add_metadata_to_request(*ROW)
     assert len(node.handed) == protocol_module.HANDOVER_ATTEMPTS and len(set(node.handed)) == 1
     assert node.pool == {}
 
@@ -327,7 +302,7 @@ def test_a_hand_over_that_went_unanswered_among_refusals_gives_the_hash_back(ref
     handovers = [refusal] * protocol_module.HANDOVER_ATTEMPTS
     handovers[2] = "lost 504"
     node = _Node(80002, handovers)
-    assert _contract(node).approve_order(ORDER) == _first_hash(node)
+    assert _contract(node).add_metadata_to_request(*ROW) == _first_hash(node)
     assert len(set(node.handed)) == 1 and node.pool == {}
 
 
@@ -350,7 +325,7 @@ def test_the_errors_that_show_no_node_took_the_request(error, untaken):
                          ids=["geth", "geth before 1.9", "nethermind", "openethereum"])
 def test_a_node_that_answers_it_holds_the_transaction_gives_its_hash(answer):
     node = _Node(80002, [answer])
-    assert _contract(node).approve_order(ORDER) == _first_hash(node)
+    assert _contract(node).add_metadata_to_request(*ROW) == _first_hash(node)
     assert len(node.handed) == 1
 
 
@@ -359,116 +334,111 @@ def test_an_answer_that_holds_a_held_phrase_inside_a_word_is_the_nodes_refusal()
     its error."""
     node = _Node(80002, [{"code": -32000, "message": "rlp: unknown transaction type 7"}] * 20)
     with pytest.raises(Web3RPCError):
-        _contract(node).approve_order(ORDER)
+        _contract(node).add_metadata_to_request(*ROW)
     assert node.pool == {}
 
 
-# ---- no second transaction at the steps that call a send ----
+# ---- a run's send over the node: one transaction for one purpose (sends.Sender) ----
 
-@pytest.fixture
-def submitting(monkeypatch, tmp_path):
-    """A POLYGON AMOY runner of SIGNER whose protocol contract is a real one over a node of its own: call it with
-    the node. No wait takes time, a receipt is polled for a tenth of a second (a hundred blocks of 1 ms), the
-    request's receipt carries the event of request DO_REQUEST and the order read after an approval names
-    NODE_ADDRESS. The held cache is a directory of the test's own."""
-    monkeypatch.setenv("ETHERNITY_CLOUD_HELD_DIR", str(tmp_path / "held"))
-    monkeypatch.setattr(runner_module.time, "sleep", lambda seconds: None)
-
-    def build(node):
-        runner = EthernityCloudRunner(*AMOY)
-        runner.signer, runner.resources, runner.running, runner.block_time = SIGNER, RESOURCES, True, 0.001
-        runner.contract = _contract(node)
-        runner.contract.get_order = lambda order_id: [WALLET, NODE_ADDRESS, DO_REQUEST, 9, 1]
-        log = SimpleNamespace(args=SimpleNamespace(_rowNumber=DO_REQUEST))
-        runner.protocol_contract = SimpleNamespace(events=SimpleNamespace(_addDORequestEV=lambda: SimpleNamespace(
-            process_receipt=lambda receipt, errors: [log])))
-        runner.order_id = ORDER
-        return runner
-    return build
+def _purpose(contract, effect=lambda block: True):
+    """A run's send through `contract`: the approval of ORDER, whose purpose stands where `effect` says."""
+    return Send("The approval", lambda: contract.pox_contract.functions._approveOrder(ORDER), effect)
 
 
-def test_a_request_none_of_whose_hand_overs_is_answered_is_sent_once(submitting):
-    """The node takes the request at the first of five hand-overs and none of their answers comes."""
-    node = _Node(80002, ["504"] * protocol_module.HANDOVER_ATTEMPTS)
-    runner = submitting(node)
-    assert runner.create_do_request("image", "code", "input", "") is True
-    assert runner.do_hash == _taken(node) and runner.do_request == DO_REQUEST
+def _sender(contract, ended=lambda: False):
+    return Sender(contract, lambda text: None, ended, Clock())
+
+
+def test_a_send_whose_hand_overs_are_answered_503_hands_the_same_transaction_over_until_it_is_taken():
+    """The gateway passes none of the first hand-overs on and answers each HTTP 503: the transaction may be
+    held, so its bytes go to the node again until it takes them, and no other transaction is built."""
+    node = _Node(80002, ["503"] * protocol_module.HANDOVER_ATTEMPTS)
+    landed = _sender(_contract(node)).send(_purpose(_contract(node)))
+    assert landed.transaction_hash == _taken(node)
+    assert len(set(node.handed)) == 1 and len(node.handed) > protocol_module.HANDOVER_ATTEMPTS
+
+
+def test_a_send_mined_behind_a_gateways_503_is_sent_once():
+    """The gateway passes the transaction on, the node mines it, and the gateway answers HTTP 503: its receipt
+    lands the send."""
+    node = _Node(80002, ["mined 503"])
+    contract = _contract(node)
+    landed = _sender(contract).send(_purpose(contract))
+    assert landed.receipt is not None and landed.transaction_hash == _taken(node)
     assert len(set(node.handed)) == 1
 
 
 @pytest.mark.parametrize("refusal", UNTAKEN)
-def test_a_request_refused_untaken_at_every_hand_over_is_sent_again_at_its_nonce(submitting, refusal):
-    """The first transaction reached no node: retry_operation signs the request again at the same nonce, so
-    no second escrow can be mined, and the step goes on without waiting for a receipt."""
+def test_a_send_no_node_received_is_refused_and_nothing_of_it_is_on_chain(refusal):
     node = _Node(80002, [refusal] * protocol_module.HANDOVER_ATTEMPTS)
-    runner = submitting(node)
-    assert runner.create_do_request("image", "code", "input", "") is True
-    assert runner.do_hash == _taken(node) and runner.do_request == DO_REQUEST
-    assert [_nonce_of(raw) for raw in node.handed] == [NONCE] * (protocol_module.HANDOVER_ATTEMPTS + 1)
-    assert node.reads.count("eth_getTransactionReceipt") == 1
+    contract = _contract(node)
+    with pytest.raises(SendRefused, match="no node received it"):
+        _sender(contract).send(_purpose(contract))
+    assert len(set(node.handed)) == 1 and node.pool == {}
 
 
-def test_an_approval_none_of_whose_hand_overs_is_answered_is_sent_once(submitting):
-    node = _Node(80002, ["504"] * protocol_module.HANDOVER_ATTEMPTS)
-    runner = submitting(node)
-    assert runner.approve_task() is True
-    assert runner.node_address == NODE_ADDRESS
-    _taken(node)
+@pytest.mark.parametrize("receipts", ["null", "503"])
+def test_a_mined_transaction_whose_receipt_and_lookup_lag_lands_by_its_effect_and_is_not_sent_again(receipts):
+    """The node mines the transaction; its receipt is answered null or HTTP 503 and its lookup by hash null,
+    while the wallet's transaction count is current: the count past the nonce and the effect land it."""
+    node = _Node(80002, [], gettx="null", receipts=receipts)
+    contract = _contract(node)
+    landed = _sender(contract).send(_purpose(contract))
+    assert landed.receipt is None and landed.effect is True
+    assert landed.transaction_hash == _taken(node) and len(node.handed) == 1
+
+
+def test_a_send_whose_nonce_another_sender_took_is_sent_again_where_its_purpose_does_not_stand():
+    """Another sender of the wallet mines a transaction at the nonce while the hand-over's answer is lost: the
+    count passes the nonce and the effect does not stand, so the purpose is sent again at the next nonce."""
+    node = _Node(80002, ["stolen 504"])
+    contract = _contract(node)
+    effects = [False, True]
+    landed = _sender(contract).send(_purpose(contract, lambda block: effects.pop(0)))
+    assert landed.transaction_hash == _taken(node) and _nonce_of(node.pool[landed.transaction_hash]) == NONCE + 1
+    assert len(set(node.handed)) == 2 and node.stolen == 1
+
+
+def test_a_send_the_run_ended_while_its_hand_over_answers_were_lost_names_its_transaction():
+    """The node takes the transaction at its first hand-over, whose answer is lost; the run ends in the wait
+    for its receipt."""
+    node = _Node(80002, ["504"], mines=False)
+    contract = _contract(node)
+    ended = []
+    sender = _sender(contract, lambda: bool(ended))
+    sender.clock.waits.append(lambda now: ended.append(now))
+    with pytest.raises(RunEndedError) as stopped:
+        sender.send(_purpose(contract, lambda block: None))
+    tx = _taken(node)
+    assert stopped.value.transaction_hash == tx and tx in str(stopped.value)
     assert len(set(node.handed)) == 1
 
 
-def test_an_approval_whose_receipt_does_not_come_is_not_followed_by_another(submitting):
-    """The node takes the approval and its receipt is not read within the hundred blocks."""
-    node = _Node(80002, [], mines=False)
-    runner = submitting(node)
-    assert runner.approve_task() is False
-    _taken(node)
-    assert len(node.handed) == 1
+def test_a_send_whose_nonce_another_sender_took_after_a_refusal_is_signed_at_the_next_nonce():
+    """The hand-over is answered HTTP 429, not passed on, while another sender of the wallet mines a
+    transaction at the nonce: the next hand-over is answered that the nonce is used, and the purpose, which
+    does not stand, is sent again at the next nonce."""
+    node = _Node(80002, ["stolen 429"])
+    contract = _contract(node)
+    effects = [False, True]
+    landed = _sender(contract).send(_purpose(contract, lambda block: effects.pop(0)))
+    assert _nonce_of(node.pool[landed.transaction_hash]) == NONCE + 1
 
 
-def test_an_approval_whose_order_read_fails_after_it_is_mined_is_not_followed_by_another(submitting):
-    node = _Node(80002, [])
-    runner = submitting(node)
-
-    def order_not_read(order_id):
-        raise Web3RPCError("header not found", rpc_response={"jsonrpc": "2.0", "id": 1, "error": {
-            "code": -32000, "message": "header not found"}})
-
-    runner.contract.get_order = order_not_read
-    with pytest.raises(RuntimeError) as failed:
-        runner.approve_task()
-    tx = _taken(node)
-    assert str(failed.value) == (f"The approval {tx} of order {ORDER} was handed to the node, and a read after it "
-                                 "failed: header not found")
-    assert len(node.handed) == 1
-
-
-def test_a_submission_close_ended_while_its_requests_hand_over_answers_were_lost_names_the_request(submitting,
-                                                                                                    monkeypatch):
-    """The node takes the request at its first hand-over, whose answer is lost; close() is called in the wait
-    before the next hand-over."""
-    node = _Node(80002, ["504"])
-    runner = submitting(node)
-    monkeypatch.setattr(protocol_module, "time", SimpleNamespace(sleep=lambda seconds: runner.close()))
+def test_a_contract_retired_between_two_hand_overs_of_a_runs_send_hands_nothing_more_over():
+    """The hand-over is answered HTTP 503 and the contract is retired before the next: nothing more goes out
+    and the error names the transaction the node may hold."""
+    node = _Node(80002, ["503"], mines=False)
+    contract = _contract(node)
+    sender = _sender(contract)
+    sender.clock.waits.append(lambda now: contract.retire("Retired"))
     with pytest.raises(RunEndedError) as ended:
-        with runner._submission():
-            runner.create_do_request("image", "code", "input", "")
-    tx = _taken(node)
-    assert ended.value.request_hash == tx and ended.value.request_id is None
-    assert str(ended.value) == RUN_ENDED + RUN_ENDED_REQUEST_SENT.format(request_hash=tx)
-    assert isinstance(ended.value.__cause__, RunEndedError) and ended.value.__cause__.transaction_hash == tx
-    assert tx in str(ended.value.__cause__)
-    assert len(node.handed) == 1
+        sender.send(_purpose(contract, lambda block: None))
+    assert len(node.handed) == 1 and node.pool == {}
+    assert ended.value.transaction_hash == _first_hash(node)
 
 
-# ---- a transaction whose receipt does not come is not sent again ----
-
-def _allowance_unset(runner):
-    """The wallet's allowance for the PoX reads 0: check_allowance approves."""
-    runner.token_contract = SimpleNamespace(functions=SimpleNamespace(
-        allowance=lambda owner, spender: SimpleNamespace(call=lambda: 0)))
-    return runner
-
+# ---- a session's row whose receipt does not come is not sent again ----
 
 class _SessionReads:
     """The reads of session order ORDER on DO request DO_REQUEST, PROCESSING within its hour."""
@@ -498,53 +468,46 @@ def _session_of(runner):
     return EthernityCloudSession(stand_in, ORDER)
 
 
-# Each step whose receipt wait ends without a receipt, and the outcome it ends with.
-STEPS = {
-    "the DO request": lambda runner: runner.create_do_request("image", "code", "input", "") is False,
-    "the token approval": lambda runner: pytest.raises(ValueError, _allowance_unset(runner).check_allowance),
-    "the order's approval": lambda runner: runner.approve_task() is False,
+@pytest.fixture
+def rows(monkeypatch):
+    """A POLYGON AMOY runner of SIGNER whose protocol contract is a real one over a node of its own: call it with
+    the node. No wait takes time, and a receipt is polled for a tenth of a second (a hundred blocks of 1 ms)."""
+    monkeypatch.setattr(runner_module.time, "sleep", lambda seconds: None)
+
+    def build(node):
+        runner = EthernityCloudRunner(*AMOY, contracts=DEPLOYMENTS[AMOY])
+        runner.signer, runner.running, runner.block_time = SIGNER, True, 0.001
+        runner.contract = _contract(node)
+        return runner
+    return build
+
+
+# Each row whose receipt wait ends without a receipt, and the outcome it ends with.
+ROWS = {
     "a session's input row": lambda runner: pytest.raises(SessionError, _session_of(runner).send_input, "hello"),
     "a session's close row": lambda runner: _session_of(runner).close(wait=False) is None,
 }
 
 
 @pytest.mark.parametrize("receipts", ["null", "503"])
-@pytest.mark.parametrize("step", list(STEPS))
-def test_a_mined_transaction_whose_receipt_and_lookup_lag_is_not_sent_again(submitting, step, receipts):
-    """The node mines the transaction; for the whole receipt wait its receipt is answered null or HTTP 503 and
-    its lookup by hash null, while the wallet's transaction count is current."""
+@pytest.mark.parametrize("row", list(ROWS))
+def test_a_mined_row_whose_receipt_and_lookup_lag_is_not_sent_again(rows, row, receipts):
+    """The node mines the row; for the whole receipt wait its receipt is answered null or HTTP 503 and its
+    lookup by hash null, while the wallet's transaction count is current."""
     node = _Node(80002, [], gettx="null", receipts=receipts)
-    runner = submitting(node)
-    assert STEPS[step](runner)
+    assert ROWS[row](rows(node))
     _taken(node)
     assert len(node.handed) == 1 and node.count() == NONCE + 1
 
 
-@pytest.mark.parametrize("step", list(STEPS) + ["the cancel of a request"])
-def test_a_transaction_whose_nonce_another_sender_took_is_not_sent_again(submitting, step):
+@pytest.mark.parametrize("row", list(ROWS))
+def test_a_row_whose_nonce_another_sender_took_is_not_sent_again(rows, row):
     """Another sender of the wallet mines a transaction at the nonce while the hand-over's answer is lost; the
-    next hand-over is answered that the nonce is used. The transaction can never be mined, and the step ends
-    when its receipt wait does."""
+    next hand-over is answered that the nonce is used. The row can never be mined, and the step ends when its
+    receipt wait does."""
     node = _Node(80002, ["stolen 504"])
-    runner = submitting(node)
-    if step == "the cancel of a request":
-        runner.do_request = DO_REQUEST
-        runner.find_order = lambda do_request: False
-        assert runner.cancel_unclaimed_request(1800) is False
-    else:
-        assert STEPS[step](runner)
+    assert ROWS[row](rows(node))
     assert node.pool == {} and len(set(node.handed)) == 1 and node.stolen == 1
-
-
-def test_a_transaction_whose_nonce_another_sender_took_after_a_refusal_is_built_again(submitting):
-    """The hand-over is answered HTTP 429, not passed on, while another sender of the wallet mines a
-    transaction at the nonce: the node's answer that the nonce is used refuses the runner's transaction, and
-    the request is built again at the next nonce."""
-    node = _Node(80002, ["stolen 429"])
-    runner = submitting(node)
-    assert runner.create_do_request("image", "code", "input", "") is True
-    tx = _taken(node)
-    assert runner.do_hash == tx and _nonce_of(node.pool[tx]) == NONCE + 1
 
 
 def test_a_contract_retired_between_two_hand_overs_hands_nothing_more_over(monkeypatch):
@@ -552,7 +515,7 @@ def test_a_contract_retired_between_two_hand_overs_hands_nothing_more_over(monke
     contract = _contract(node)
     monkeypatch.setattr(protocol_module, "time", SimpleNamespace(sleep=lambda seconds: contract.retire("Retired")))
     with pytest.raises(RunEndedError):
-        contract.approve_order(ORDER)
+        contract.add_metadata_to_request(*ROW)
     assert len(node.handed) == 1 and node.pool == {}
 
 
@@ -621,21 +584,6 @@ def test_esr_version_and_esr_nonce_read_again_after_a_read_the_rpc_did_not_serve
     assert runner.esr_version("counter", enclave_wallet=wallet)["version"] == 4
     assert runner.esr_nonce("counter", enclave_wallet=wallet)["nonce"] == 9
     assert _Registry.missed == ["state", "nonce"]
-
-
-def test_the_node_check_reads_the_nodes_requests_again_after_a_read_the_rpc_did_not_serve():
-    answers = [requests.exceptions.ReadTimeout("Read timed out."), True]
-
-    def is_node_operator(account):
-        answer = answers.pop(0)
-        if isinstance(answer, Exception):
-            raise answer
-        return answer
-
-    runner = EthernityCloudRunner(*TESTNET)
-    runner.contract = SimpleNamespace(protocol_address="0x" + "33" * 20, is_node_operator=is_node_operator)
-    assert runner.is_node_operator_address("0x" + "22" * 20) is True
-    assert answers == []
 
 
 def _unanswered_once(chain, network):

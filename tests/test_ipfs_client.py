@@ -1,10 +1,18 @@
 """IPFSClient: its construction, the add's answer handling, the intake queue.
 
-requests is replaced by a recorder; no request leaves the process."""
-import pytest
+requests is replaced by a recorder, but in the cases of a slow line, whose
+storage is a socket of the test's own on a port the system gives."""
+import json
+import socket
+import threading
+import time
 
+import pytest
+import urllib3.connection
+
+from chain_standin import Clock
 from ethernity_cloud_runner_py import ipfs
-from ethernity_cloud_runner_py.ipfs import IPFSClient, RAW_BLOCK_PARAMS, cidv1_raw, unixfs_cid
+from ethernity_cloud_runner_py.ipfs import IPFSClient, RAW_BLOCK_PARAMS, StorageRefused, cidv1_raw, unixfs_cid
 
 
 class Response:
@@ -36,6 +44,15 @@ def record_sleeps(monkeypatch):
     return slept
 
 
+def _client(*args, **kwargs):
+    client = IPFSClient(*args, **kwargs)
+    client.clock = Clock()
+    return client
+
+
+OWN = Response(200, body={"Hash": unixfs_cid(b"payload")})
+
+
 def test_api_url_is_required():
     with pytest.raises(TypeError):
         IPFSClient()
@@ -47,47 +64,185 @@ def test_token_is_the_authorization_header():
     assert IPFSClient("http://kubo:5001/api/v0").headers == {}
 
 
-def test_add_403_stops_at_once_and_names_the_remedies(monkeypatch):
+def test_add_403_stops_at_once_and_names_the_writer_token(monkeypatch):
     calls = post_answering(monkeypatch, Response(403, text="forbidden"))
-    slept = record_sleeps(monkeypatch)
-    client = IPFSClient("https://ipfs.ethernity.cloud/api/v0")
-    with pytest.raises(RuntimeError) as failure:
+    client = _client("https://ipfs.ethernity.cloud/api/v0")
+    with pytest.raises(StorageRefused) as failure:
         client.upload_to_ipfs(b"payload")
     message = str(failure.value)
     assert "https://ipfs.ethernity.cloud/api/v0/add" in message
     assert "403" in message
     assert "writer token" in message
     assert "set_storage_ipfs(url, token)" in message
-    assert "set_public_intake()" in message
+    assert message.endswith("Nothing was sent.")
     assert len(calls) == 1
-    assert slept == []
+    assert client.clock.slept == []
 
 
 def test_add_401_stops_at_once(monkeypatch):
     calls = post_answering(monkeypatch, Response(401))
-    record_sleeps(monkeypatch)
-    with pytest.raises(RuntimeError):
-        IPFSClient("http://kubo:5001/api/v0", "stale").upload_to_ipfs(b"payload")
+    with pytest.raises(StorageRefused):
+        _client("http://kubo:5001/api/v0", "stale").upload_to_ipfs(b"payload")
     assert len(calls) == 1
 
 
-def test_add_5xx_is_retried_then_gives_up(monkeypatch):
-    calls = post_answering(monkeypatch, Response(502), Response(502), Response(502))
-    slept = record_sleeps(monkeypatch)
-    client = IPFSClient("http://kubo:5001/api/v0")
-    assert client.upload_to_ipfs(b"payload", attempts=3, delay=7) is None
-    assert len(calls) == 3
-    assert slept == [7, 7]
+@pytest.mark.parametrize("status", [400, 404, 413])
+def test_every_other_4xx_is_the_refusal(monkeypatch, status):
+    calls = post_answering(monkeypatch, Response(status, text="no"))
+    client = _client("http://kubo:5001/api/v0")
+    with pytest.raises(StorageRefused, match=f"refused the add \\({status} no\\)"):
+        client.upload_to_ipfs(b"payload")
+    assert len(calls) == 1 and client.clock.slept == []
 
 
-def test_add_returns_the_hash(monkeypatch):
-    calls = post_answering(monkeypatch, Response(200, body={"Hash": "bafkreigh2akiscaildc"}))
-    client = IPFSClient("http://kubo:5001/api/v0", "writer-token")
-    assert client.upload_to_ipfs(b"payload") == "bafkreigh2akiscaildc"
+@pytest.mark.parametrize("status", [408, 409, 429, 500, 502, 503])
+def test_a_status_of_the_tries_again_is_tried_again(monkeypatch, status):
+    calls = post_answering(monkeypatch, Response(status, text="busy"), OWN)
+    client = _client("http://kubo:5001/api/v0")
+    assert client.upload_to_ipfs(b"payload") == unixfs_cid(b"payload")
+    assert len(calls) == 2 and client.clock.slept == [ipfs.UPLOAD_RETRY_SECONDS]
+
+
+def test_the_tries_again_end_once_their_waits_reach_the_bound(monkeypatch):
+    tries = ipfs.NO_PROGRESS_SECONDS // ipfs.UPLOAD_RETRY_SECONDS + 1
+    calls = post_answering(monkeypatch, *[Response(503, text="busy")] * tries)
+    client = _client("http://kubo:5001/api/v0")
+    with pytest.raises(StorageRefused, match=f"took no add for {ipfs.NO_PROGRESS_SECONDS} s"):
+        client.upload_to_ipfs(b"payload")
+    assert len(calls) == tries
+    assert sum(client.clock.slept) == ipfs.NO_PROGRESS_SECONDS
+
+
+def test_a_connection_that_is_not_made_is_tried_again(monkeypatch):
+    answers = [ipfs.requests.ConnectionError("refused"), OWN]
+
+    def post(url, **kwargs):
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(ipfs.requests, "post", post)
+    client = _client("http://kubo:5001/api/v0")
+    assert client.upload_to_ipfs(b"payload") == unixfs_cid(b"payload")
+    assert answers == []
+
+
+def test_add_returns_the_cid_the_api_answers_where_it_is_the_runners_own(monkeypatch):
+    calls = post_answering(monkeypatch, OWN)
+    client = _client("http://kubo:5001/api/v0", "writer-token")
+    assert client.upload_to_ipfs(b"payload") == unixfs_cid(b"payload")
     url, kwargs = calls[0]
     assert url == "http://kubo:5001/api/v0/add"
-    assert kwargs["headers"] == {"authorization": "writer-token"}
+    assert kwargs["headers"]["authorization"] == "writer-token"
+    assert kwargs["headers"]["Content-Type"].startswith("multipart/form-data; boundary=")
     assert kwargs["params"] == RAW_BLOCK_PARAMS
+    assert kwargs["timeout"] == (ipfs.NO_PROGRESS_SECONDS, ipfs.NO_PROGRESS_SECONDS)
+
+
+def test_an_api_that_answers_another_cid_is_refused(monkeypatch):
+    post_answering(monkeypatch, Response(200, body={"Hash": unixfs_cid(b"other")}))
+    with pytest.raises(StorageRefused) as refused:
+        _client("http://kubo:5001/api/v0").upload_to_ipfs(b"payload")
+    assert refused.value.reason == (f"the API named the bytes {unixfs_cid(b'other')}, and the pointer rule gives "
+                                    f"them {unixfs_cid(b'payload')}")
+
+
+def test_an_answer_with_no_cid_is_refused(monkeypatch):
+    post_answering(monkeypatch, Response(200, body={}, text="{}"))
+    with pytest.raises(StorageRefused, match="answered the add with no CID"):
+        _client("http://kubo:5001/api/v0").upload_to_ipfs(b"payload")
+
+
+class SlowStorage:
+    """An IPFS API on a socket of the test's own that reads the add READ
+    bytes at a time, PAUSE seconds apart, and after `stall_after` bytes
+    reads nothing for `stall` seconds; once the body has come it answers the
+    CID of the file the body carries."""
+
+    READ = 65536
+    PAUSE = 0.05
+
+    def __init__(self, stall_after=None, stall=0.0):
+        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, self.READ)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(1)
+        self.url = f"http://127.0.0.1:{self.listener.getsockname()[1]}/api/v0"
+        self.stall_after, self.stall = stall_after, stall
+        self.taken = b""
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        connection, _ = self.listener.accept()
+        with connection:
+            stalled = False
+            while not self.taken.endswith(b"\r\n0\r\n\r\n"):
+                if self.stall_after is not None and not stalled and len(self.taken) >= self.stall_after:
+                    stalled = True
+                    time.sleep(self.stall)
+                    return
+                try:
+                    data = connection.recv(self.READ)
+                except OSError:
+                    return
+                if not data:
+                    return
+                self.taken += data
+                time.sleep(self.PAUSE)
+            answer = json.dumps({"Hash": unixfs_cid(self.content())}).encode()
+            connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                               + str(len(answer)).encode() + b"\r\nConnection: close\r\n\r\n" + answer)
+
+    def content(self):
+        """The file of the multipart body, its chunked framing taken off."""
+        head, rest = self.taken.split(b"\r\n\r\n", 1)
+        body = b""
+        while True:
+            size, rest = rest.split(b"\r\n", 1)
+            if int(size, 16) == 0:
+                break
+            body, rest = body + rest[:int(size, 16)], rest[int(size, 16) + 2:]
+        boundary = head.split(b"boundary=", 1)[1].split(b"\r\n", 1)[0]
+        return body.split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n--" + boundary + b"--", 1)[0]
+
+    def close(self):
+        self.listener.close()
+
+
+@pytest.fixture
+def slow_line(monkeypatch):
+    """The bound at 1 s, the client's send buffer at 64 KiB and no proxy for the test's own socket."""
+    monkeypatch.setattr(ipfs, "NO_PROGRESS_SECONDS", 1.0)
+    monkeypatch.setattr(urllib3.connection.HTTPConnection, "default_socket_options",
+                        urllib3.connection.HTTPConnection.default_socket_options
+                        + [(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)])
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.setenv(name, "127.0.0.1")
+    storages = []
+    yield storages
+    for storage in storages:
+        storage.close()
+
+
+def test_a_slow_line_whose_bytes_run_past_the_bound_is_not_ended(slow_line):
+    storage = SlowStorage()
+    slow_line.append(storage)
+    content = pattern(4 * 1024 * 1024)
+    started = time.monotonic()
+    assert IPFSClient(storage.url).upload_to_ipfs(content) == unixfs_cid(content)
+    assert time.monotonic() - started > 2 * ipfs.NO_PROGRESS_SECONDS
+    assert storage.content() == content
+
+
+def test_a_storage_that_takes_no_byte_for_the_bound_ends_the_add(slow_line):
+    storage = SlowStorage(stall_after=4 * SlowStorage.READ, stall=6.0)
+    slow_line.append(storage)
+    started = time.monotonic()
+    with pytest.raises(StorageRefused):
+        IPFSClient(storage.url).upload_to_ipfs(pattern(4 * 1024 * 1024))
+    assert time.monotonic() - started < 6.0
 
 
 def test_intake_client_queues_the_bytes_without_a_request(monkeypatch):

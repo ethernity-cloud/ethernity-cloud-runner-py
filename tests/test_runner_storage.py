@@ -1,12 +1,16 @@
-"""EthernityCloudRunner: the storage client its uploads and reads go through.
+"""EthernityCloudRunner: the storage client its uploads and reads go through,
+and the refusal of a run whose storage is no IPFS API of the caller's own.
 
 The runner is constructed without a key or a connection; nothing here reaches
 a chain or a storage endpoint."""
+from types import SimpleNamespace
+
 import pytest
 
 from ethernity_cloud_runner_py import ipfs
+from ethernity_cloud_runner_py.enums import ECNetwork
 from ethernity_cloud_runner_py.ipfs import IPFSClient, PUBLIC_INTAKE
-from ethernity_cloud_runner_py.runner import EthernityCloudRunner
+from ethernity_cloud_runner_py.runner import NO_STORAGE, EthernityCloudRunner
 
 RESOURCES = {"taskPrice": 1, "cpu": 1, "memory": 1, "storage": 1,
              "bandwidth": 1, "duration": 1, "validators": 1}
@@ -80,87 +84,42 @@ def test_close_drops_the_storage_and_the_next_use_rebuilds_it():
     assert runner.storage() is not first
 
 
-def test_a_session_on_a_network_the_intake_does_not_serve_without_storage_is_refused_before_any_transaction():
-    runner = EthernityCloudRunner("IOTEX", "TESTNET")
-    with pytest.raises(RuntimeError, match="not IOTEX TESTNET"):
-        runner.run_session(RESOURCES, "my-dapp-securelock", "v3", '___etny_result___("x")')
-    assert runner.ipfs_client is None
-    assert not runner.is_running()
+NETWORKS = [(name, kind) for name, network in vars(ECNetwork).items() if not name.startswith("_")
+            for kind in vars(network) if not kind.startswith("_")]
+STORAGES = {
+    "none set": lambda runner: None,
+    "the bootnode's intake": lambda runner: runner.set_public_intake(),
+    "an intake of one's own": lambda runner: runner.set_public_intake("https://intake.example"),
+}
+CALLS = {
+    "run()": lambda runner: runner.run(RESOURCES, "my-dapp-securelock", "v3", '___etny_result___("x")'),
+    "run_session()": lambda runner: runner.run_session(RESOURCES, "my-dapp-securelock", "v3",
+                                                       '___etny_result___("x")'),
+}
 
 
-def test_a_testnet_the_intake_does_not_serve_is_refused_before_any_transaction():
-    runner = EthernityCloudRunner("IOTEX", "TESTNET")
-    with pytest.raises(RuntimeError, match="serves bloxberg_testnet, bloxberg_testnet_unsafe, polygon_amoy, polygon_amoy_unsafe, litvm_liteforge, litvm_liteforge_unsafe, ethereum_sepolia, ethereum_sepolia_unsafe, not IOTEX TESTNET") as failure:
-        runner.run(RESOURCES, "my-dapp-securelock", "v3", '___etny_result___("x")')
-    assert "set_storage_ipfs(url, token)" in str(failure.value)
-    assert "writer token" in str(failure.value)
-    assert runner.ipfs_client is None
-    assert not runner.is_running()
-    assert runner.task_thread is None
+@pytest.mark.parametrize("call", list(CALLS))
+@pytest.mark.parametrize("storage", list(STORAGES))
+@pytest.mark.parametrize("network", NETWORKS, ids=[f"{name} {kind}" for name, kind in NETWORKS])
+def test_a_run_without_an_api_of_the_callers_own_is_refused_before_anything_is_sent(network, storage, call):
+    """No payload intake serves a network of this release: a connected runner (its contract a stand-in that
+    nothing reaches) whose storage is no API of its own is refused, naming the setting that names one."""
+    runner = EthernityCloudRunner(*network)
+    runner.contract = SimpleNamespace()
+    STORAGES[storage](runner)
+    with pytest.raises(RuntimeError) as refused:
+        CALLS[call](runner)
+    assert str(refused.value) == NO_STORAGE
+    assert "set_storage_ipfs(url, token)" in NO_STORAGE
+    assert not runner.is_running() and runner.task_thread is None
 
 
-def test_amoy_and_its_unsafe_twin_resolve_the_default_intake():
-    for kind, network in (("AMOY", "polygon_amoy"), ("AMOY_UNSAFE", "polygon_amoy_unsafe")):
-        runner = EthernityCloudRunner("POLYGON", kind)
-        runner._resolve_storage()
-        assert runner.ipfs_client.network == network
-        assert runner.ipfs_client.intake_url == PUBLIC_INTAKE
-
-
-def test_the_unsafe_bloxberg_testnet_resolves_the_default_intake():
-    runner = EthernityCloudRunner("BLOXBERG", "TESTNET_UNSAFE")
-    runner._resolve_storage()
-    assert runner.ipfs_client.network == "bloxberg_testnet_unsafe"
-
-
-def test_a_runner_of_a_network_the_intake_does_not_serve_with_its_own_kubo_resolves_it():
+def test_a_runner_with_its_own_kubo_resolves_it():
     runner = EthernityCloudRunner("IOTEX", "TESTNET")
     runner.set_storage_ipfs("http://kubo:5001/api/v0", "writer-token")
     runner._resolve_storage()
     assert runner.storage().intake_url == ""
     assert runner.storage().headers == {"authorization": "writer-token"}
-
-
-def test_an_explicit_public_intake_on_a_network_it_does_not_serve_is_refused_before_any_transaction():
-    """ecld-run's default (the intake) on a network without an intake route:
-    the refusal comes before the DO request, not after it is on chain."""
-    runner = EthernityCloudRunner("IOTEX", "TESTNET")
-    runner.set_public_intake()
-    with pytest.raises(RuntimeError) as failure:
-        runner.run(RESOURCES, "my-dapp-securelock", "v3", '___etny_result___("x")')
-    message = str(failure.value)
-    assert message.startswith("The bootnode's payload intake serves bloxberg_testnet, bloxberg_testnet_unsafe, polygon_amoy, polygon_amoy_unsafe, litvm_liteforge, litvm_liteforge_unsafe, ethereum_sepolia, ethereum_sepolia_unsafe, not IOTEX TESTNET")
-    assert "set_storage_ipfs(url, token)" in message
-    assert not runner.is_running()
-
-
-def test_litvm_resolves_the_default_intake():
-    runner = EthernityCloudRunner("LITVM", "LITEFORGE")
-    runner._resolve_storage()
-    assert runner.ipfs_client.network == "litvm_liteforge"
-    assert runner.ipfs_client.intake_url == PUBLIC_INTAKE
-
-
-def test_sepolia_and_its_unsafe_twin_resolve_the_default_intake():
-    for kind, network in (("SEPOLIA", "ethereum_sepolia"), ("SEPOLIA_UNSAFE", "ethereum_sepolia_unsafe")):
-        runner = EthernityCloudRunner("ETHEREUM", kind)
-        runner._resolve_storage()
-        assert runner.ipfs_client.network == network
-        assert runner.ipfs_client.intake_url == PUBLIC_INTAKE
-
-
-def test_an_intake_of_ones_own_serves_any_network():
-    runner = EthernityCloudRunner("LITVM", "LITEFORGE")
-    runner.set_public_intake("https://intake.example")
-    runner._resolve_storage()
-    assert runner.storage().network == "litvm_liteforge"
-    assert runner.storage().intake_url == "https://intake.example"
-
-
-def test_testnet_runner_resolves_the_default_intake():
-    runner = EthernityCloudRunner("BLOXBERG", "TESTNET")
-    runner._resolve_storage()
-    assert runner.ipfs_client.network == "bloxberg_testnet"
 
 
 def test_a_runner_reads_through_the_default_client():

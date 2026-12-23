@@ -1,7 +1,7 @@
 """EthernityCloudRunner reads the chain every CHAIN_POLL_SECONDS while it waits
-for a receipt, for the order a node places and for the order's close, and
-gives a receipt up after `max_attempts` blocks. No chain: the provider, the
-contract and the clock are stand-ins."""
+for a session row's receipt (_poll_receipt), and gives the receipt up after
+`max_attempts` blocks. No chain: the provider and the clock are stand-ins.
+The wait for the order a node places is test_runner_order_wait.py's."""
 from types import SimpleNamespace
 
 from web3.exceptions import TransactionNotFound
@@ -25,10 +25,9 @@ def _clock(monkeypatch):
 
 
 def _runner(receipt_after_reads):
-    """A runner whose provider raises TransactionNotFound for the first
-    `receipt_after_reads` receipt reads and then answers a mined receipt."""
+    """A runner, and a provider that raises TransactionNotFound for the first `receipt_after_reads` receipt
+    reads and then answers a mined receipt."""
     r = EthernityCloudRunner("BLOXBERG", "TESTNET")
-    r.running = True
     r.block_time = BLOCK_TIME
     reads = {"n": 0}
 
@@ -38,15 +37,13 @@ def _runner(receipt_after_reads):
         if reads["n"] <= receipt_after_reads:
             raise TransactionNotFound(tx_hash)
         return {"status": 1, "blockNumber": 7}
-    eth = SimpleNamespace(get_transaction_receipt=get_transaction_receipt)
-    r.contract = SimpleNamespace(get_provider=lambda: SimpleNamespace(eth=eth))
-    return r, reads
+    return r, SimpleNamespace(get_transaction_receipt=get_transaction_receipt), reads
 
 
 def test_the_receipt_is_read_every_poll_interval_not_every_block(monkeypatch):
     t = _clock(monkeypatch)
-    r, reads = _runner(receipt_after_reads=3)
-    assert r.poll_transaction(TX, max_attempts=10) == {"status": 1, "blockNumber": 7}
+    r, eth, reads = _runner(receipt_after_reads=3)
+    assert r._poll_receipt(eth, TX, 10, lambda: True) == {"status": 1, "blockNumber": 7}
     assert reads["n"] == 4
     assert t["sleeps"] == [CHAIN_POLL_SECONDS] * 3
     assert t["now"] == 3 * CHAIN_POLL_SECONDS < BLOCK_TIME
@@ -54,22 +51,14 @@ def test_the_receipt_is_read_every_poll_interval_not_every_block(monkeypatch):
 
 def test_a_receipt_is_given_up_after_max_attempts_blocks(monkeypatch):
     t = _clock(monkeypatch)
-    r, reads = _runner(receipt_after_reads=10 ** 6)
-    assert r.poll_transaction(TX, max_attempts=4) is None
+    r, eth, reads = _runner(receipt_after_reads=10 ** 6)
+    assert r._poll_receipt(eth, TX, 4, lambda: True) is None
     assert t["now"] == 4 * BLOCK_TIME
     assert reads["n"] == 4 * BLOCK_TIME // CHAIN_POLL_SECONDS + 1
 
 
-def test_the_placed_order_is_looked_for_every_poll_interval(monkeypatch):
+def test_a_handle_that_is_no_longer_in_progress_ends_the_wait_without_a_read(monkeypatch):
     t = _clock(monkeypatch)
-    r, _ = _runner(receipt_after_reads=0)
-    r.do_request = 9
-    looks = {"n": 0}
-
-    def find_order(doreq):
-        looks["n"] += 1
-        return looks["n"] == 4
-    r.find_order = find_order
-    assert r.check_order_for_task() is True
-    assert looks["n"] == 4
-    assert t["now"] == 3 * CHAIN_POLL_SECONDS
+    r, eth, reads = _runner(receipt_after_reads=0)
+    assert r._poll_receipt(eth, TX, 4, lambda: False) is None
+    assert reads["n"] == 0 and t["sleeps"] == []

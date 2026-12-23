@@ -1,9 +1,8 @@
-from decimal import Decimal
 import os
 import re
 import threading
 import time
-from typing import Any, Optional, Union
+from typing import Any, Optional
 from eth_account.messages import encode_defunct
 from eth_typing import Address, HexStr
 from web3 import Web3
@@ -14,11 +13,11 @@ from web3.types import TxParams
 from web3.exceptions import BadResponseFormat, Web3RPCError
 import requests
 from urllib3.exceptions import ConnectTimeoutError, MaxRetryError
-from ..abi.polygonProtocolAbi import contract as polygonAbi
+from ..abi.olderCallsAbi import OLDER_CALLS_ABI
 from ..abi.poxAbi import POX_ABI, TOKEN_ABI
 from ...enums import network_entry
-from ...errors import (suppress_web3_friendly_prefix, raw_rpc_error_message, raw_rpc_error_code, provider_message,
-                       FeeCeilingError, RunEndedError)
+from ...errors import (suppress_web3_friendly_prefix, raw_rpc_error_message, raw_rpc_error_code, FeeCeilingError,
+                       RunEndedError)
 from ...rpc import rpc_provider
 
 # What a runner is told for a network whose PoX 2.0 contracts it does not
@@ -115,37 +114,6 @@ def _gwei(wei: int) -> str:
 
 class protocolContract:
 
-    # The _addDORequest arguments, with the values a resources dict leaves out.
-    REQUEST_DEFAULTS = {
-        "cpu": 1,
-        "memory": 1,
-        "storage": 40,
-        "bandwidth": 1,
-        "duration": 1,
-        "validators": 1,
-        "taskPrice": 10,
-    }
-
-    @classmethod
-    def request_terms(cls, resources: dict) -> dict:
-        """The _addDORequest arguments of `resources`: its values for the keys
-        of REQUEST_DEFAULTS, the defaults for the keys it leaves out."""
-        return {key: resources.get(key, default) for key, default in cls.REQUEST_DEFAULTS.items()}
-
-    @classmethod
-    def request_escrow(cls, resources: dict) -> int:
-        """The escrow of a _addDORequest for `resources`: the task price of
-        every instance over the duration, taskPrice * validators * duration.
-        The EthernityImplementationV2 pulls it from the caller with
-        transferFrom (Ethernity20Extension._addDORequest:
-        _tokensToWeis(_maxPrice) * _instances * _duration); the bloxberg
-        mainnet PoX requires the caller's balance to cover it
-        (Ethernity.sol _addDORequest: balances[msg.sender] >= _maxPrice *
-        _instances * _duration * 10**18) and transfers _maxPrice * _duration
-        tokens of it to itself in the same call."""
-        terms = cls.request_terms(resources)
-        return terms["taskPrice"] * terms["validators"] * terms["duration"]
-
     def __init__(
         self, signer: Any, network_name="BLOXBERG", network_type="TESTNET", request_kwargs=None,
         max_fee_per_gas=None, contracts: Optional[dict] = None,
@@ -172,19 +140,16 @@ class protocolContract:
         # passed the check is handed over before retire() returns, and one
         # that has not is refused.
         self._send_lock = threading.Lock()
-        self.protocol_contract = self.provider.eth.contract(
-            address=self.protocol_address, abi=polygonAbi["abi"]
-        )
-        self._pox_contract = None
+        # The PoX through the fragments of the release (poxAbi.POX_ABI) and the
+        # calls session.py and the result's reading make (olderCallsAbi).
+        self.protocol_contract = self.provider.eth.contract(address=self.protocol_address,
+                                                            abi=POX_ABI + OLDER_CALLS_ABI)
         self.token_contract = self.provider.eth.contract(address=self.token_address, abi=TOKEN_ABI)
 
     @property
     def pox_contract(self) -> Contract:
-        """The PoX through the fragments of the release (poxAbi.POX_ABI),
-        built on first use on the contract's provider."""
-        if self._pox_contract is None:
-            self._pox_contract = self.provider.eth.contract(address=self.protocol_address, abi=POX_ABI)
-        return self._pox_contract
+        """The PoX's web3 contract, protocol_contract."""
+        return self.protocol_contract
     def retire(self, reason: str) -> None:
         """Ends this contract's sends. `reason` says what its runner did (it
         was closed, moved to another network, given another wallet): every
@@ -430,62 +395,6 @@ class protocolContract:
         return self.provider
     def get_current_wallet(self) -> Any:
         return self.signer
-    def get_balance(self) -> Union[int, Decimal]:
-        """The wallet's balance on the token, in tokens, as Web3.from_wei
-        gives it: the int 0 for an empty wallet, a Decimal otherwise. A read
-        the RPC does not answer raises RuntimeError naming the token, the
-        wallet and the provider's message (errors.provider_message); no figure
-        stands in for the balance of a failed read."""
-        address = self.signer.address
-        try:
-            balance = self.token_contract.functions.balanceOf(address).call()
-        except Exception as e:
-            raise RuntimeError(
-                f"could not read the {self.network_config.TOKEN_NAME} balance of {address} "
-                f"at {self.token_address}: {provider_message(e)}") from e
-        return Web3.from_wei(balance, "ether")
-    def set_allowance(
-        self, tokens: int
-    ) -> HexStr:
-        """Approves the protocol for `tokens` on the token: the wallet's
-        allowance for the protocol becomes that amount, in wei. Returns the
-        approval's transaction hash."""
-        contract_fn = self.token_contract.functions.approve(
-            self.protocol_address, Web3.to_wei(tokens, "ether")
-        )
-        return self._build_sign_send(contract_fn, 100000)
-
-    def faucet(
-        self
-    ) -> bool:
-        contract_fn = self.token_contract.functions.faucet()
-        return self._build_sign_send(contract_fn, 100000)
-    def add_do_request(
-        self,
-        image_metadata: str,
-        payload_metadata: str,
-        input_metadata: str,
-        node_address: Address,
-        resources: dict,
-        gas_limit: None = None,
-    ) -> HexStr:
-        terms = self.request_terms(resources)
-        contract_fn = self.protocol_contract.functions._addDORequest(
-            terms["cpu"],
-            terms["memory"],
-            terms["storage"],
-            terms["bandwidth"],
-            terms["duration"],
-            terms["validators"],
-            terms["taskPrice"],
-            image_metadata,
-            payload_metadata,
-            input_metadata,
-            node_address,
-        )
-        return self._build_sign_send(contract_fn, 1000000)
-    def get_order(self, order_id: int) -> int:
-        return self.protocol_contract.functions._getOrder(order_id).call()
     def add_metadata_to_request(self, request_id: int, key: str, value: str) -> HexStr:
         """Append a metadata row to one of THIS wallet's DO requests (the
         contract enforces caller == downer). The interactive-session input
@@ -494,32 +403,11 @@ class protocolContract:
             request_id, key, value
         )
         return self._build_sign_send(contract_fn, 300000)
-    def approve_order(self, order_id: int) -> HexStr:
-        contract_fn = self.protocol_contract.functions._approveOrder(
-            order_id
-        )
-        return self._build_sign_send(contract_fn, 100000)
-    def cancel_do_request(self, request_id: int) -> HexStr:
-        contract_fn = self.protocol_contract.functions._cancelDORequest(
-            request_id
-        )
-        return self._build_sign_send(contract_fn, 200000)
     def get_result_from_order(self, order_id: int) -> Any:
         self.protocol_contract.caller()._getOrder(order_id)
         return self.protocol_contract.caller()._getResultFromOrder(order_id)
     def get_status_from_order(self, order_id: int) -> Any:
         return self.protocol_contract.caller()._getOrder(order_id)[4]
-
-    def is_node_operator(self, account: str) -> bool:
-        """Whether `account` holds a DP request on this PoX. The read is made
-        from the address in its EIP-55 form, the only spelling web3 takes as
-        a call's `from`; `account` is an address in any spelling
-        utils.is_address admits. A read the contract or the RPC refuses is
-        raised: it says nothing about the account."""
-        requests = self.protocol_contract.functions._getMyDPRequests().call(
-            {"from": Web3.to_checksum_address(account)}
-        )
-        return len(requests) > 0
 
     def sign_message(self, message: str) -> Any:
         if isinstance(message, bytes):

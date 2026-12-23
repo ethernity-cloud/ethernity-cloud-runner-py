@@ -1,5 +1,6 @@
-"""EthernityCloudRunner's event scans (find_order, the order's close) ask
-eth_getLogs for at most GET_LOGS_MAX_BLOCKS blocks per call: the LitVM
+"""EthernityCloudRunner's event scan (_event_logs, which the wait for the
+order's close makes) asks eth_getLogs for at most GET_LOGS_MAX_BLOCKS blocks
+per call: the LitVM
 LiteForge RPC Zeeve hosts refuses a wider range ("eth_getLogs range exceeds
 3000 blocks; split the range"). No chain: the RPC is a stand-in that enforces
 the limit and answers the logs inside each range."""
@@ -74,14 +75,11 @@ def _rpc(head, logs):
     return SimpleNamespace(block_number=head, get_logs=get_logs), queries
 
 
-def _runner(head, logs, orders=None):
+def _runner(head, logs):
     r = EthernityCloudRunner("LITVM", "LITEFORGE")
     eth, queries = _rpc(head, logs)
     w3 = SimpleNamespace(eth=eth, codec=Web3().codec, keccak=Web3.keccak)
-    r.protocol_contract = SimpleNamespace(
-        w3=w3, address=CONTRACT,
-        caller=lambda: SimpleNamespace(_getOrder=lambda order_no: (orders or {})[order_no]),
-    )
+    r.protocol_contract = SimpleNamespace(w3=w3, address=CONTRACT)
     return r, queries
 
 
@@ -99,13 +97,9 @@ def test_a_scan_within_the_limit_is_the_one_open_call():
     assert [(q["fromBlock"], q["toBlock"]) for q in queries] == [(100, "latest")]
 
 
-def test_an_order_placed_past_the_limit_after_the_request_is_found_through_the_ranges():
-    order = (0, "0x" + "22" * 20, 9, 5, 0, 0)
-    r, queries = _runner(head=7100, logs=[_placed_log(3500, 41, 8), _placed_log(7050, 42, 9)], orders={42: order})
-    r.request_start_block = 100
-    assert r.find_order(9) is True
-    assert r.order_id == 42
-    assert r.order == order
+def test_a_log_past_the_limit_after_the_first_block_is_found_through_the_ranges():
+    r, queries = _runner(head=7100, logs=[_placed_log(3500, 41, 8), _placed_log(7050, 42, 9)])
+    assert [log["blockNumber"] for log in r._event_logs(PLACED, 100)] == [3500, 7050]
     assert len(queries) == 3
 
 

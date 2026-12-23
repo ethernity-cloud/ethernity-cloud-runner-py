@@ -167,22 +167,22 @@ def test_a_read_no_try_answers_names_the_pox_and_the_providers_message(monkeypat
     assert "eth_sendRawTransaction" not in rpc.methods
 
 
-def test_the_check_is_made_after_the_balance_and_before_the_node_and_the_images(monkeypatch):
+def test_the_check_is_made_first_and_then_the_images_and_the_terms_with_the_pinned_node(monkeypatch):
     runner = EthernityCloudRunner("BLOXBERG", "TESTNET")
     runner.running = True
-    runner.resources = {"taskPrice": 1, "cpu": 1, "memory": 1, "storage": 40, "bandwidth": 1, "duration": 1,
-                        "validators": 1}
     calls = []
     runner.signer = Account.from_key(KEY)
-    runner.contract = SimpleNamespace(get_balance=lambda: calls.append("balance") or 100)
     runner.verify_protocol = lambda: calls.append("check") or {}
+    runner._image_registry = lambda: SimpleNamespace()
+    runner.check_web3_connection = lambda: True
+    runner.get_enclave_details = lambda: calls.append("images") or True
 
-    def refused(account):
-        calls.append("node")
+    def refused(session):
+        calls.append("terms")
         raise ValueError("stop")
 
-    runner.is_node_operator_address = refused
+    runner._check_terms = refused
     runner.event_queue.put(runner_module.ECEvent.INIT)
     with pytest.raises(ValueError, match="stop"):
-        runner._run_attempt("code", "0x" + "22" * 20, runner.resources)
-    assert calls == ["balance", "check", "node"]
+        runner._run_attempt("code", "0x" + "22" * 20, {})
+    assert calls == ["check", "images", "terms"]

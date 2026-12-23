@@ -212,7 +212,9 @@ class Chain:
         try:
             _, logs = self._run(self.models, tx["sender"], tx["to"], tx["data"], number, timestamp)
         except Revert:
-            self.models = saved
+            # The models keep their identity: a test holds them.
+            for address, model in self.models.items():
+                model.__dict__ = saved[address].__dict__
             status = 0
         receipt_logs = []
         for address, topics, data in logs:
@@ -616,7 +618,7 @@ class Pox:
         return [self.orders[order_id]["approved_at"] if order_id < len(self.orders) else 0]
 
     def orderDeclared(self, context, order_id):
-        return [0, 0, 900] if order_id < len(self.orders) else [0, 0, 0]
+        return [0, 0, self.orders[order_id].get("start_timeout", 900)] if order_id < len(self.orders) else [0, 0, 0]
 
     def settlementOutcome(self, context, order_id):
         return [self.orders[order_id]["outcome"] if order_id < len(self.orders) else 0]
@@ -625,13 +627,21 @@ class Pox:
         r = self.requests[request_id]
         if r["status"] != 0:
             raise Revert("request not available")
+        pinned = r["strings"][3]
+        if pinned and pinned.lower() != node.lower():
+            raise Revert("node address invalid")
         order_id = len(self.orders)
         self.orders.append({"owner": r["owner"], "node": to_checksum_address(node), "request": request_id,
-                            "status": 0, "placed_at": context.timestamp, "approved_at": 0, "outcome": 0})
+                            "status": 1 if pinned else 0, "placed_at": context.timestamp,
+                            "approved_at": context.timestamp if pinned else 0, "outcome": 0})
         r["status"], r["order"] = 1, order_id
         context.emit("_placeOrderEV", [node, order_id])
         context.emit("_orderPlacedEV", [order_id, request_id, 0])
         return [order_id]
+
+    def node_reject(self, context, order_id):
+        """The order's node rejects it once its start time-out passed."""
+        self.rejectOrder(context, order_id)
 
     def _approveOrder(self, context, order_id):
         o = self._order(order_id)

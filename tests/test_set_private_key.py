@@ -70,15 +70,15 @@ def _held(runner):
 def test_a_run_after_set_private_key_is_signed_by_and_read_for_the_new_wallet(chain, network):
     runner = _runner(network, key=KEY_A)
     _run(runner)
-    assert chain.log == _expected(network, A)
+    assert chain.log == _expected(network)
     assert _wallets(chain) == {A}
     del chain.log[:], chain.wallets[:]
     runner.set_private_key(KEY_B)
     _run(runner)
-    # The balance and allowance reads name B, and the approval, the request and the order's approval are B's.
-    assert chain.log == _expected(network, B)
+    # The request and the order's approval are B's.
+    assert chain.log == _expected(network)
     assert _wallets(chain) == {B}
-    assert [kind for kind, _ in chain.wallets if kind == "signed"] == ["signed"] * 3
+    assert [kind for kind, _ in chain.wallets if kind == "signed"] == ["signed"] * 2
 
 
 @EVERY_NETWORK
@@ -87,7 +87,7 @@ def test_a_first_run_after_set_private_key_names_the_wallet_left_nowhere(chain, 
     runner.set_private_key(KEY_B)
     assert chain.log == [] and chain.wallets == []
     _run(runner)
-    assert chain.log == _expected(network, B)
+    assert chain.log == _expected(network)
     assert _wallets(chain) == {B}
 
 
@@ -97,7 +97,7 @@ def test_a_session_submitted_after_set_private_key_is_the_new_wallets(chain, mon
     runner = _runner(AMOY, key=KEY_A)
     runner.set_private_key(KEY_B)
     assert runner.run_session(RESOURCES, SECURELOCK, "v3", "code").order_id == ORDER
-    assert chain.log == _expected(AMOY, B)
+    assert chain.log == _expected(AMOY)
     assert _wallets(chain) == {B}
 
 
@@ -143,17 +143,18 @@ def test_the_wallet_left_keeps_nothing_in_hand(chain):
     cache = runner.enable_state_cache(backend={})
     _run(runner)
     # What a request of the runner's own leaves beside the order: its challenge, the block it was sent
-    # at, the order count it was sent after and its hash.
-    runner.challenge_hash, runner.request_start_block, runner.current_order_index = b"challenge", 53_000_000, 41
+    # at, its hash and the node it names.
+    runner.challenge_hash, runner.request_start_block = b"challenge", 53_000_000
     runner.do_request, runner.do_hash = 40, TX
+    runner.node_address = "0x" + "22" * 20
     runner._esr_wallet_memo[SECURELOCK] = "0x" + "ee" * 20
     assert runner.image_registry_contract is not None
     assert runner.image_registry_contract.get_signer().address == A
-    assert (runner.order_id, runner.node_address) == (ORDER, "0x" + "00" * 20)
+    assert runner.order_id == ORDER
     runner.set_private_key(KEY_B)
     assert runner.image_registry_contract is None
     assert (runner.order, runner.order_id, runner.do_request, runner.do_hash) == (None, -1, -1, None)
-    assert (runner.challenge_hash, runner.request_start_block, runner.current_order_index) == (b"", None, 0)
+    assert (runner.challenge_hash, runner.request_start_block) == (b"", None)
     assert runner.node_address == ""
     # The network's and the enclave's, and the runner's settings and last outcome, stay.
     assert (runner.enclave_image_ipfs_hash, runner.enclave_public_key,
@@ -175,7 +176,7 @@ def test_an_unconnected_runner_takes_the_wallet_without_a_contract_and_connects_
     runner.connect()
     assert runner.contract.signer is runner.signer
     _run(runner)
-    assert chain.log == _expected(AMOY, B)
+    assert chain.log == _expected(AMOY)
     assert _wallets(chain) == {B}
 
 
@@ -213,7 +214,7 @@ def test_set_private_key_is_refused_while_a_run_is_in_progress(chain):
         release.set()
         runner.task_thread.join(10)
     assert runner.status == ECStatus.SUCCESS
-    assert chain.log == _expected(AMOY, A)
+    assert chain.log == _expected(AMOY)
     assert _wallets(chain) == {A}
     # The run has ended: the wallet is taken.
     runner.set_private_key(KEY_B)
@@ -327,7 +328,7 @@ def test_no_log_line_exception_text_or_repr_holds_a_key(chain, caplog, capsys):
         "repr(runner.protocol_contract)": repr(runner.protocol_contract),
         "the state": repr(runner.get_state()), "the result": repr(runner.get_result()),
     })
-    assert caplog.text and "balance" in caplog.text
+    assert caplog.text and "Checking the images" in caplog.text
     forms = _forms(KEY_A) | _forms(KEY_B)
     holding = sorted(name for name, text in texts.items() if any(form in text for form in forms))
     assert holding == []
