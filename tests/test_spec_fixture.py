@@ -2,8 +2,10 @@
 its commit (tests/litvm_spec.py): spec/MANIFEST.sha256 at that commit is
 LF-terminated sha256sum text naming each of them, and each file hashes to its
 line there; where neither a local copy nor a checkout holds the commit those
-tests skip. The local copies are ignored by git and none is tracked."""
+tests skip. The local copies are ignored by git and none is tracked; those
+two tests skip in a tree that is no git checkout."""
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -23,6 +25,17 @@ PINNED = [(SPEC_COMMIT, RUNNERS_FILES)]
 
 def git(*args):
     return subprocess.run(["git", "-C", str(REPO), *args], capture_output=True, text=True, check=False)
+
+
+def checkout_or_skip():
+    """The test skips where the tree it runs in is not the top of a git checkout, or no git runs: what git
+    ignores and tracks is a checkout's."""
+    try:
+        top = git("rev-parse", "--show-toplevel")
+    except OSError:
+        pytest.skip("no git program runs here")
+    if top.returncode != 0 or Path(top.stdout.strip()).resolve() != REPO.resolve():
+        pytest.skip(f"{REPO} is not the top of a git checkout")
 
 
 @pytest.mark.parametrize("commit,names", PINNED)
@@ -45,12 +58,14 @@ def test_every_file_read_at_the_commit_hashes_to_its_manifest_line(commit, names
 
 @pytest.mark.parametrize("commit,names", PINNED)
 def test_git_ignores_the_local_copy_of_every_file_read_and_of_its_manifest(commit, names):
+    checkout_or_skip()
     for name in [MANIFEST] + names:
         path = copy_path(name, commit).relative_to(REPO).as_posix()
         assert git("check-ignore", "-q", "--no-index", path).returncode == 0, f"{path} is not ignored"
 
 
 def test_git_tracks_no_file_in_the_directories_of_the_local_copies():
+    checkout_or_skip()
     listed = git("ls-files", "--", *(d.relative_to(REPO).as_posix() for d in COPY_DIRS.values()))
     assert listed.returncode == 0
     assert listed.stdout == ""
