@@ -7,20 +7,18 @@ import subprocess
 
 import pytest
 
-from litvm_spec import (COPY_DIRS, MANIFEST, REPO, RESULT_V5_COMMIT, SPEC_COMMIT, copy_path, not_held, spec_bytes,
-                        spec_manifest)
+from litvm_spec import COPY_DIRS, MANIFEST, REPO, SPEC_COMMIT, copy_path, not_held, spec_bytes, spec_manifest
 
 # The files the specification's README at SPEC_COMMIT gives the runners in its
-# table of what each consumer copies.
-RUNNERS_FILES = ["abi-selectors.json", "claim-stands.json", "ledger.json", "matching-rank.json", "matching.md",
-                 "ranking.json", "reserved-prefixes.json", "result-fields.json", "runner-terms.json",
-                 "session-rows.json"]
-# The files of suite 2 at SPEC_COMMIT whose vectors a runner builds or reads,
-# which that table does not list for the runners.
-SUITE2_FILES = ["challenge-binding.json", "challenge-blob.json", "challenge-line.json", "key-set.json",
-                "proof-tags.json", "result-seal.json", "suite2-envelope.json"]
+# table of what each consumer copies, in the table's order.
+RUNNERS_FILES = ["matching.md", "matching-rank.json", "ranking.json", "claim-stands.json", "result-fields.json",
+                 "abi-selectors.json", "reserved-prefixes.json", "session-rows.json", "runner-terms.json",
+                 "ledger.json", "output-seal.json", "agent-objects.json", "contract-blocks.json",
+                 "challenge-line.json", "challenge-binding.json", "challenge-blob.json", "key-set.json",
+                 "suite2-envelope.json", "proof-tags.json", "result-seal.json", "execution-spec.json",
+                 "verdict-word.json", "gas-table.json", "handover.json", "result-v5.json", "session-commits.json"]
 # Each commit the tests read and the files read at it.
-PINNED = [(RESULT_V5_COMMIT, ["result-v5.json"]), (SPEC_COMMIT, RUNNERS_FILES + SUITE2_FILES)]
+PINNED = [(SPEC_COMMIT, RUNNERS_FILES)]
 
 
 def git(*args):

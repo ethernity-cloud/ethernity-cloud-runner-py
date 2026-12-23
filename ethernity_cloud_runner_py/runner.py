@@ -16,11 +16,9 @@ from web3.exceptions import TimeExhausted, TransactionNotFound, Web3RPCError
 from web3.logs import DISCARD
 from .errors import (install_web3_friendly_prefix_filter, raw_rpc_error_message, provider_message, FeeCeilingError,
                      RunEndedError)
-from .contract.abi.bloxbergAbi import contract as bloxbergAbi
 from .contract.abi.polygonProtocolAbi import contract as polygonAbi
-from .contract.abi.ECLDAbi import contract as ECLDAbi
 from .contract.operation.imageRegistryContract import ImageRegistryContract
-from .contract.operation.protocolContract import protocolContract
+from .contract.operation.protocolContract import NO_POX, deployment, protocolContract
 from .contract.operation.esrContract import ESRContract
 from .contract.abi.keySetAbi import POX_APPROVALS_ABI
 from .key_sets import ChainKeySetReads, KeySet, runner_key_set
@@ -46,8 +44,8 @@ from .enums import (
     OPERATOR_FAULT_CODES,
     UNSAFE_NETWORK_SUFFIX,
     UNSAFE_TRUSTEDZONE_SUFFIX,
+    network_entry,
     task_status_name,
-    trustedzone_network,
 )
 import hashlib
 
@@ -63,6 +61,10 @@ from .utils import (
 import logging
 LAST_BLOCKS = 20
 TRUSTEDZONE_VERSION = "v3"
+# The VERSION() of the PoX of this release (Ethernity20.sol).
+RELEASE_VERSION = "2.0"
+# The bit of suitesAdmitted() that admits suite 2: bit s - 1 for suite s.
+SUITE2_BIT = 2
 # The task codes of a result the trustedzone seals to no key: code 32
 # (CONFIG_ERROR) ends, among others, an order whose challenge holds no result
 # key, and its result.txt is not stored (spec result-seal.json
@@ -219,7 +221,16 @@ class _Run:
 
 
 class EthernityCloudRunner:
-    def __init__(self, network_name="BLOXBERG", network_type="TESTNET") -> None:
+    def __init__(self, network_name="BLOXBERG", network_type="TESTNET", contracts: Optional[Dict[str, str]] = None
+                 ) -> None:
+        """A runner of a PoX 2.0 network of the table (enums.ECNetwork), or
+        of the SDK's local test API for the name LOCAL. `contracts`,
+        {"pox": <address>, "token": <address>}, names the PoX and the token
+        of a deployment of the network in place of the table's; a network
+        whose entry records none takes a run only with them. ValueError for
+        a name the table does not hold, naming the package that serves it
+        for a network of the PoX 1.x contracts (enums.network_entry), and for
+        contracts of another form."""
         install_web3_friendly_prefix_filter(suppress_codes=(-32000, -32010))
         self.logger = logging.getLogger(__name__)
         self.logger.setLevel(logging.ERROR)  # Default to ERROR; set via set_log_level
@@ -234,13 +245,16 @@ class EthernityCloudRunner:
             ).rstrip("/")
             self.network_config = None
         else:
-            network_class = getattr(ECNetwork, network_name.upper(), None)
-            if network_class is None:
-                raise ValueError(f"Invalid network name: {network_name}")
-
-            self.network_config = getattr(network_class, network_type.upper(), None)
-            if self.network_config is None:
-                raise ValueError(f"Invalid network type: {network_type} for network {network_name}")
+            self.network_config = network_entry(network_name, network_type)
+            if contracts is not None:
+                deployment(network_name, network_type, contracts)
+        # The PoX and the token the caller gave for the network, None for the
+        # table's (protocolContract.deployment).
+        self.contracts: Optional[Dict[str, str]] = dict(contracts) if contracts is not None else None
+        # The contracts the runner's PoX names, read by verify_protocol at one
+        # block: "image_registry", "state_registry", "approvals", "matching",
+        # "pricing", "reader", "reservation_broker"; None before.
+        self.release_contracts: Optional[Dict[str, str]] = None
         self.private_key: str = ""
         self.signer: Optional[Account] = None
         self.node_address: str = ""
@@ -346,10 +360,12 @@ class EthernityCloudRunner:
         # .run is the run the calling thread works for (_process_events,
         # _submission); unset in every other thread.
         self._calling = threading.local()
-    def set_network(self, network_name: str, network_type: str) -> None:
+    def set_network(self, network_name: str, network_type: str, contracts: Optional[Dict[str, str]] = None) -> None:
         """Moves the runner to another network, whole. The names, the table
         entry, the default trustedzone and the block time become the
-        network's. On a connected runner the protocol and token contracts are
+        network's, and its PoX and token those of `contracts` where given
+        (as the constructor takes them), else the table's. On a connected
+        runner the protocol and token contracts are
         built again for the network, as connect() builds them, so that every
         later read and transaction goes to the network's contracts at its
         RPC. The image registry contract, the order with its request's
@@ -370,16 +386,13 @@ class EthernityCloudRunner:
         assigned."""
         closes = self._closes
         name, kind = network_name.upper(), network_type.upper()
-        network_class = getattr(ECNetwork, name, None)
-        if network_class is None:
-            raise ValueError(f"Invalid network name: {network_name}")
-        network_config = getattr(network_class, kind, None)
-        if network_config is None:
-            raise ValueError(f"Invalid network type: {network_type} for network {network_name}")
+        network_config = network_entry(name, kind)
+        if contracts is not None:
+            deployment(name, kind, contracts)
         with self._while_idle("set_network()", f"Use another EthernityCloudRunner for {name} {kind}.", closes):
             contract = None
             if self.contract is not None:
-                contract = self._protocol_contract(name, kind, self.signer)
+                contract = self._protocol_contract(name, kind, self.signer, contracts)
                 if not rpc_answers(contract.get_provider()):
                     raise ConnectionError("Failed to connect to Web3 provider.")
             # An intake client posts under its network key, so one built for
@@ -389,6 +402,8 @@ class EthernityCloudRunner:
                 ipfs_client = self._intake_client(ipfs_client.intake_url, f"{name.lower()}_{kind.lower()}")
             left = self.contract
             self.network_name, self.network_type, self.network_config = name, kind, network_config
+            self.contracts = dict(contracts) if contracts is not None else None
+            self.release_contracts = None
             self.trustedZoneImage = network_config.TRUSTEDZONE_IMAGE
             self.block_time = network_config.BLOCK_TIME
             self.ipfs_client = ipfs_client
@@ -432,7 +447,7 @@ class EthernityCloudRunner:
         with self._while_idle("set_private_key()", "Use another EthernityCloudRunner for another wallet.", closes):
             contract = None
             if self.contract is not None:
-                contract = self._protocol_contract(self.network_name, self.network_type, signer)
+                contract = self._protocol_contract(self.network_name, self.network_type, signer, self.contracts)
             left = self.contract
             self.private_key = private_key
             self.signer = signer
@@ -569,14 +584,18 @@ class EthernityCloudRunner:
         self.request_start_block = None
         self.current_order_index = 0
         self.node_address = ""
-    def _protocol_contract(self, network_name: str, network_type: str, signer: Account) -> protocolContract:
-        """The protocol contract of a network for `signer` and the fee
-        ceiling set_max_fee_per_gas gave: what connect() builds for the
-        runner's network and key, set_network() for the network it moves a
-        connected runner to and set_private_key() for the wallet it gives
-        one. Its provider is rpc.rpc_provider's. The contract is one of the
-        runner's contracts (_contracts) from then on."""
-        contract = protocolContract(signer, network_name, network_type, max_fee_per_gas=self.max_fee_per_gas)
+    def _protocol_contract(self, network_name: str, network_type: str, signer: Account,
+                           contracts: Optional[Dict[str, str]]) -> protocolContract:
+        """The protocol contract of a network's deployment for `signer` and
+        the fee ceiling set_max_fee_per_gas gave: what connect() builds for
+        the runner's network, contracts and key, set_network() for the
+        network it moves a connected runner to and set_private_key() for the
+        wallet it gives one. Its provider is rpc.rpc_provider's. ValueError
+        (protocolContract.NO_POX) for a network of which neither the table
+        nor `contracts` names a PoX. The contract is one of the runner's
+        contracts (_contracts) from then on."""
+        contract = protocolContract(signer, network_name, network_type, max_fee_per_gas=self.max_fee_per_gas,
+                                    contracts=contracts)
         with self._handles_lock:
             self._contracts.add(contract)
             contract.max_fee_per_gas = self.max_fee_per_gas
@@ -609,7 +628,8 @@ class EthernityCloudRunner:
                 self._refuse_closed_since(closes, "connect()")
                 if self.signer is None:
                     raise RuntimeError("Private key must be set before connecting.")
-                self._hold_contract(self._protocol_contract(self.network_name, self.network_type, self.signer))
+                self._hold_contract(self._protocol_contract(self.network_name, self.network_type, self.signer,
+                                                            self.contracts))
                 if not rpc_answers(self.contract.get_provider()):
                     raise ConnectionError("Failed to connect to Web3 provider.")
     def set_order_wait(self, seconds: float) -> None:
@@ -642,23 +662,11 @@ class EthernityCloudRunner:
         """Set the logging level."""
         self.log_level = ECLog[level.upper()]
         self.logger.setLevel(self.log_level.value)  # Assuming ECLog has int values compatible with logging levels
-    def is_mainnet(self) -> bool:
-        """Check if the current network is mainnet."""
-        return self.network_type == "MAINNET"
     def is_unsafe(self) -> bool:
         """Whether this is an -unsafe network (a type ending in _UNSAFE): the
         chain and contracts of the network it is named after, with the
         trustedzones that run without a CAS."""
         return self.network_type.endswith(UNSAFE_NETWORK_SUFFIX)
-    def escrow_needs_allowance(self) -> bool:
-        """Whether the wallet approves the protocol on the token before a DO
-        request: the request's escrow is pulled with transferFrom when the
-        network's protocol address differs from its token address (the
-        EthernityImplementationV2 PoX on a separate ERC-20). A protocol that
-        is the token (the bloxberg mainnet PoX holds the ETNY balances, its
-        copy of BLOXBERG TESTNET_POX10 the tE10 ones) takes the escrow from
-        the caller's balance, and no allowance exists."""
-        return self.network_config.PROTOCOL_ADDRESS.lower() != self.network_config.TOKEN_ADDRESS.lower()
     def _read_before_request(self, read: callable) -> Any:
         """A read a DO request depends on: `read` is tried
         PRE_REQUEST_READ_ATTEMPTS times, PRE_REQUEST_READ_RETRY_SECONDS apart,
@@ -666,20 +674,15 @@ class EthernityCloudRunner:
         return self.retry_operation(read, max_retries=PRE_REQUEST_READ_ATTEMPTS,
                                     delay=PRE_REQUEST_READ_RETRY_SECONDS, backoff_factor=1)
     def check_allowance(self) -> None:
-        """The allowance step before a DO request, the same on every network
-        whose protocol address differs from its token address
-        (escrow_needs_allowance): the wallet's allowance for the protocol on
-        the token is read (_read_before_request), and when it is below the
-        request's escrow (protocolContract.request_escrow, the amount the PoX
-        pulls with transferFrom) the protocol is approved for exactly the
-        escrow and the approval is waited for; an allowance at or above the
-        escrow is left as it is. Where the protocol is the token (BLOXBERG
-        MAINNET and TESTNET_POX10) nothing is read or approved. Raises
-        RuntimeError naming the token, the wallet, the protocol and the
-        provider's message when no read answers, ValueError when the approval
-        is not mined or reverts."""
-        if not self.escrow_needs_allowance():
-            return
+        """The allowance step before a DO request: the wallet's allowance for
+        the protocol on the token is read (_read_before_request), and when it
+        is below the request's escrow (protocolContract.request_escrow, the
+        amount the PoX pulls with transferFrom) the protocol is approved for
+        exactly the escrow and the approval is waited for; an allowance at or
+        above the escrow is left as it is. Raises RuntimeError naming the
+        token, the wallet, the protocol and the provider's message when no
+        read answers, ValueError when the approval is not mined or
+        reverts."""
         self.logger.info("Checking allowance on the current wallet...")
         escrow = protocolContract.request_escrow(self.resources)
         wallet = self.signer.address
@@ -699,24 +702,16 @@ class EthernityCloudRunner:
                 raise ValueError("Allowance approval failed.")
             self.logger.info("Allowance approved")
         self.logger.info("Allowance check completed.")
-    def token_has_faucet(self) -> bool:
-        """Whether a wallet below a request's escrow draws the token's
-        faucet(): on every network but a MAINNET type and an entry whose
-        TOKEN_FAUCET is False (BLOXBERG TESTNET_POX10, whose token has no
-        faucet())."""
-        return self.network_type != "MAINNET" and getattr(self.network_config, "TOKEN_FAUCET", True)
     def _check_balance(self) -> None:
         """The wallet's token balance against the request's escrow
         (protocolContract.request_escrow): a wallet below it draws the token's
-        faucet where the token has one (token_has_faucet) and, on an entry
-        that holds TOKEN_FAUCET_BELOW (POLYGON AMOY, AMOY_UNSAFE and
-        AMOY_POX10, whose token is one), while the wallet holds less than
+        faucet and, on an entry that holds TOKEN_FAUCET_BELOW (POLYGON AMOY
+        and AMOY_UNSAFE, whose token is one), while the wallet holds less than
         that many tokens, the balance below which that faucet gives;
-        elsewhere it raises ValueError and no transaction is sent. On
-        a MAINNET type the message states the escrow and the balance; on a
-        testnet it also names the token, why its faucet does not serve, the
-        wallet and the amount a transfer has to bring. The balance is read
-        with _read_before_request; the RuntimeError of a read no try answered
+        elsewhere it raises ValueError naming the token, why its faucet does
+        not serve, the wallet and the amount a transfer has to bring, and no
+        transaction is sent. The balance is read with _read_before_request;
+        the RuntimeError of a read no try answered
         (protocolContract.get_balance) is raised as it is, and no faucet is
         drawn on it."""
         self.logger.info("Checking wallet balance...")
@@ -724,13 +719,9 @@ class EthernityCloudRunner:
         escrow = protocolContract.request_escrow(self.resources)
         if balance >= escrow:
             return
-        if self.network_type == "MAINNET":
-            raise ValueError(f"Insufficient wallet balance. Required: {escrow}, Available: {balance}")
         token = self.network_config.TOKEN_NAME
         gives_below = getattr(self.network_config, "TOKEN_FAUCET_BELOW", None)
-        if not self.token_has_faucet():
-            faucet = "has no faucet"
-        elif gives_below is not None and balance >= gives_below:
+        if gives_below is not None and balance >= gives_below:
             faucet = f"has a faucet that gives to a wallet holding less than {gives_below} {token}"
         else:
             self.logger.info("Insufficient wallet balance, using testnet faucet...")
@@ -738,25 +729,18 @@ class EthernityCloudRunner:
             return
         raise ValueError(
             f"Insufficient wallet balance. Required: {escrow}, Available: {balance}. The token {token} "
-            f"({self.network_config.TOKEN_ADDRESS}) of {self.network_name} {self.network_type} {faucet}: "
+            f"({self.contract.get_token_address()}) of {self.network_name} {self.network_type} {faucet}: "
             f"the wallet {self.signer.address} needs a transfer of {escrow - balance} {token} or more before "
             "the request.")
     def _resolve_trustedzone(self, trustedzone_enclave: Optional[str]) -> str:
         """The trustedzone a task runs on: `trustedzone_enclave` when given,
-        else the network's. A trustedzone an entry names in its TRUSTEDZONES
-        (those of the testnet PoX 1.0 networks) runs on that network alone,
-        and such a network runs no other. An -unsafe trustedzone runs without
-        a CAS, and runs only on an -unsafe network, which runs no other. A
-        trustedzone the network does not run raises ValueError; run() and
-        run_session() ask before any read or transaction."""
+        else the network's. An -unsafe trustedzone runs without a CAS, and
+        runs only on an -unsafe network, which runs no other. A trustedzone
+        the network does not run raises ValueError; run() and run_session()
+        ask before any read or transaction."""
         if self.local_mode:
             return "local"
         trustedzone = trustedzone_enclave or self.network_config.TRUSTEDZONE_IMAGE
-        home = trustedzone_network(trustedzone)
-        if home is not None and home != (self.network_name, self.network_type):
-            raise ValueError(
-                f"{trustedzone} is a trustedzone of the {home[0]} {home[1]} network and runs on no other: "
-                f"run it there, not on {self.network_name} {self.network_type}")
         unsafe_zone = trustedzone.endswith(UNSAFE_TRUSTEDZONE_SUFFIX)
         if unsafe_zone and not self.is_unsafe():
             twin = f"{self.network_type}{UNSAFE_NETWORK_SUFFIX}"
@@ -772,44 +756,45 @@ class EthernityCloudRunner:
                 f"{self.network_name} {self.network_type} runs only -unsafe trustedzones, "
                 f"and {trustedzone} is provisioned by a CAS: run it on the "
                 f"{self.network_name} {self.network_type[:-len(UNSAFE_NETWORK_SUFFIX)]} network")
-        own = getattr(self.network_config, "TRUSTEDZONES", None)
-        if own is not None and trustedzone not in own:
-            raise ValueError(
-                f"{self.network_name} {self.network_type} runs only its trustedzones ({', '.join(own)}), "
-                f"and {trustedzone} is not one of them")
         return trustedzone
     def get_enclave_details(self) -> bool:
         """Fetch enclave details from the registry: the securelock image's
         hash and compose and the trustedzone's certificate, then the key
         sets of both images (_read_key_set), which set
         trustedzone_key_set; a key set the gate refuses raises
-        key_sets.KeySetRefused before anything is sealed or sent."""
+        key_sets.KeySetRefused before anything is sealed or sent. The read
+        of the details is asked again while the RPC does not serve it
+        (rpc.read_again); a read that fails after that, or is refused (the
+        registry's "Image not found" for a name without a certified image),
+        raises RuntimeError naming both images and the read's message,
+        chained from the read's error. False where the run stopped
+        meanwhile."""
         if not self.is_running():
             self.logger.warning("Runner stopped before fetching enclave details.")
             return False
         if self.image_registry_contract is None:
             raise RuntimeError("Image registry contract not initialized.")
         try:
-            details = self.retry_operation(
+            details = read_again(
                 lambda: self.image_registry_contract.get_enclave_details_v3(
-                    self.securelock_enclave, self.securelock_version, self.trustedZoneImage, TRUSTEDZONE_VERSION
-                )
-            )
-            if not self.is_running():
-                self.logger.warning("Runner stopped during enclave details fetch.")
-                return False
-            if details:
-                (self.enclave_image_ipfs_hash, self.enclave_public_key, self.enclave_docker_compose_ipfs_hash,
-                 trustedzone_hash) = details
-                self.logger.info(f"ENCLAVE_IMAGE_IPFS_HASH: {self.enclave_image_ipfs_hash}")
-                self.logger.debug(f"ENCLAVE_PUBLIC_KEY:\n{self.enclave_public_key}")
-                self.logger.info(f"ENCLAVE_DOCKER_COMPOSE_IPFS_HASH: {self.enclave_docker_compose_ipfs_hash}")
-                self.trustedzone_key_set = self._read_key_set(self.enclave_image_ipfs_hash, trustedzone_hash)
-                return True
+                    self.securelock_enclave, self.trustedZoneImage), self._ended_run)
+        except RunEndedError:
+            raise
+        except Exception as e:
+            raise RuntimeError(
+                f"The image registry {self.image_registry_contract.get_contract().address} did not give the "
+                f"newest certified images of {self.securelock_enclave} and {self.trustedZoneImage} at "
+                f"{TRUSTEDZONE_VERSION} ({provider_message(e)}). Nothing was sent.") from e
+        if not self.is_running():
+            self.logger.warning("Runner stopped during enclave details fetch.")
             return False
-        except Web3RPCError as e:
-            self.logger.error(f"Error fetching enclave details: {raw_rpc_error_message(e)}")
-            return False
+        (self.enclave_image_ipfs_hash, self.enclave_public_key, self.enclave_docker_compose_ipfs_hash,
+         trustedzone_hash) = details
+        self.logger.info(f"ENCLAVE_IMAGE_IPFS_HASH: {self.enclave_image_ipfs_hash}")
+        self.logger.debug(f"ENCLAVE_PUBLIC_KEY:\n{self.enclave_public_key}")
+        self.logger.info(f"ENCLAVE_DOCKER_COMPOSE_IPFS_HASH: {self.enclave_docker_compose_ipfs_hash}")
+        self.trustedzone_key_set = self._read_key_set(self.enclave_image_ipfs_hash, trustedzone_hash)
+        return True
     def _read_key_set(self, securelock_hash: str, trustedzone_hash: str) -> KeySet:
         """The trustedzone's suite-2 key set the run's objects are sealed to,
         through the gate of key_sets.runner_key_set: both images' key sets in
@@ -827,7 +812,7 @@ class EthernityCloudRunner:
             return w3.eth.contract(address=Web3.to_checksum_address(address), abi=abi)
 
         reads = ChainKeySetReads(
-            registry.get_contract(), contract_at(self.network_config.PROTOCOL_ADDRESS, POX_APPROVALS_ABI),
+            registry.get_contract(), contract_at(self.contract.get_protocol_address(), POX_APPROVALS_ABI),
             contract_at, lambda read: read_again(read, self._ended_run))
         key_set = runner_key_set(reads, securelock_hash, trustedzone_hash, self.is_unsafe(),
                                  (self.securelock_enclave, self.trustedZoneImage), registry.get_contract().address)
@@ -1608,65 +1593,66 @@ class EthernityCloudRunner:
     def cleanup(self) -> None:
         """Cleanup resources."""
         self.reset()
-    def out_of_service_message(self) -> Optional[str]:
-        """The message that names the PoX as out of service, when its storage
-        answers that it does not list it as an allowed caller
-        (protocolContract.storage_admission): the storage refuses every call
-        made through such a contract, reads included, and its owner takes a
-        contract off the list when another one replaces it, so the message
-        carries the storage and the advice to upgrade the runner. None when
-        the storage lists the PoX or the admission is not read. Asked when a
-        read of the PoX fails (verify_protocol, node_check_failure)."""
-        admission = self.contract.storage_admission()
-        if admission is not None and admission[1] is False:
-            return (f"The protocol contract {self.contract.protocol_address} is out of service: its storage "
-                    f"{admission[0]} does not list it as an allowed caller, so every call through it is "
-                    "refused. That is the state of a contract another one has replaced: upgrade "
-                    "ethernity-cloud-runner-py to a release that carries the network's current contract.")
-        return None
+    # The contracts verify_protocol reads from the PoX: the key of each in
+    # release_contracts and the function that names it.
+    RELEASE_POINTERS = (("image_registry", "imageRegistryAddress"), ("state_registry", "stateRegistryAddress"),
+                        ("approvals", "approvalsAddress"), ("matching", "matchingAddress"),
+                        ("pricing", "pricingAddress"), ("reader", "readerAddress"),
+                        ("reservation_broker", "reservationBrokerAddress"))
 
-    def verify_protocol(self) -> None:
-        """The protocol check before a DO request, made ahead of the node
-        check and the allowance step, so that no escrow is approved for a
-        PoX that cannot pull it: the PoX's order count is read
-        (protocolContract.get_orders_count), and an answer lets the
-        submission go on. A read that fails on a PoX out of service
-        (out_of_service_message) raises RuntimeError with that message at
-        once, since no later try is answered there. Any other failed read is
-        tried again as the balance and allowance reads are
-        (_read_before_request), and when no try answers RuntimeError names
-        the contract and the provider's message (errors.provider_message) of
-        the last one. Either error is chained from the read's own."""
+    def verify_protocol(self) -> Dict[str, str]:
+        """The check of the PoX before anything of a run is sent, made at
+        one block, the head read first: VERSION() is RELEASE_VERSION,
+        erc20Address() is the runner's token and suitesAdmitted() holds
+        SUITE2_BIT; then the contracts the PoX names (RELEASE_POINTERS),
+        kept as release_contracts and returned. The reads are tried as the
+        reads before a request are (_read_before_request); a read no try
+        answers raises RuntimeError naming the PoX and the provider's
+        message, and each refusal RuntimeError naming what was read. Nothing
+        is sent before it, and each message says so."""
         self.logger.info("Checking the protocol contract...")
+        pox = self.contract.get_protocol_address()
+        functions = self.contract.pox_contract.functions
 
-        def read() -> Optional[tuple]:
-            """None once the order count is read; (message, error) for a read
-            that fails on a PoX out of service, which ends the tries; any
-            other failed read raises."""
-            try:
-                self.contract.get_orders_count()
-            except Exception as error:
-                out_of_service = self.out_of_service_message()
-                if out_of_service is not None:
-                    return out_of_service, error
-                raise RuntimeError(
-                    f"The protocol contract {self.contract.protocol_address} did not answer the read "
-                    f"of its order count ({provider_message(error)}).") from error
-            return None
+        def read() -> tuple:
+            block = self.contract.get_provider().eth.block_number
+            words = (functions.VERSION().call(block_identifier=block),
+                     functions.erc20Address().call(block_identifier=block),
+                     functions.suitesAdmitted().call(block_identifier=block))
+            return words + ({key: getattr(functions, name)().call(block_identifier=block)
+                             for key, name in self.RELEASE_POINTERS},)
 
-        refused = self._read_before_request(read)
-        if refused is not None:
-            message, error = refused
-            raise RuntimeError(message) from error
+        try:
+            version, token, suites, named = self._read_before_request(read)
+        except RunEndedError:
+            raise
+        except Exception as error:
+            raise RuntimeError(f"The PoX {pox} did not answer the reads of its version, its token and its suites "
+                               f"({provider_message(error)}). Nothing was sent.") from error
+        if version != RELEASE_VERSION:
+            raise RuntimeError(f"The PoX {pox} answers VERSION() {version!r}, not {RELEASE_VERSION!r}: it is no "
+                               "PoX of this release. Nothing was sent.")
+        if token.lower() != self.contract.get_token_address().lower():
+            raise RuntimeError(f"The PoX {pox} names the token {token} (erc20Address()), not "
+                               f"{self.contract.get_token_address()}, the token of {self.network_name} "
+                               f"{self.network_type}. Nothing was sent.")
+        if not int(suites) & SUITE2_BIT:
+            raise RuntimeError(f"The PoX {pox} admits the suites {int(suites):#04x} (suitesAdmitted()), and not "
+                               "suite 2, which this release seals. Nothing was sent.")
+        self.release_contracts = {key: Web3.to_checksum_address(address) for key, address in named.items()}
+        return self.release_contracts
 
     def node_check_failure(self, error: BaseException) -> str:
-        """Why the read of a node's DP requests failed: out_of_service_message's
-        text for a PoX its storage does not list as an allowed caller; any
-        other failure is reported with the contract and the provider's
-        message."""
-        return self.out_of_service_message() or (
-            f"Could not verify the node address: the protocol contract {self.contract.protocol_address} "
-            f"did not answer the read of the node's requests ({provider_message(error)}).")
+        """Why the read of a node's DP requests failed, with the contract and
+        the provider's message."""
+        return (f"Could not verify the node address: the protocol contract {self.contract.protocol_address} "
+                f"did not answer the read of the node's requests ({provider_message(error)}).")
+
+    def _image_registry(self) -> ImageRegistryContract:
+        """The image registry of the runner's PoX, its imageRegistryAddress()
+        as verify_protocol read it."""
+        return ImageRegistryContract(self.network_name, self.network_type, self.release_contracts["image_registry"],
+                                     self.signer)
 
     def is_node_operator_address(self, node_address: str) -> bool:
         """Whether `node_address` may be named as a run's node: True for no
@@ -2117,7 +2103,7 @@ class EthernityCloudRunner:
                 self.cleanup()
                 image_to_check = self.securelock_enclave if not self.trustedZoneImage else self.trustedZoneImage
                 self.logger.info(f"Checking image {image_to_check} in registry...")
-                self.image_registry_contract = ImageRegistryContract(self.network_name, self.network_type, self.signer)
+                self.image_registry_contract = self._image_registry()
                 if not self.check_web3_connection():
                     raise ConnectionError("Web3 connection failed.")
                 if not self.get_enclave_details():
@@ -2220,8 +2206,7 @@ class EthernityCloudRunner:
                     self.securelock_enclave = securelock_enclave
                     self.securelock_version = securelock_version
                     self.cleanup()
-                    self.image_registry_contract = ImageRegistryContract(
-                        self.network_name, self.network_type, self.signer)
+                    self.image_registry_contract = self._image_registry()
                     if not self.check_web3_connection():
                         raise ConnectionError("Web3 connection failed.")
                     if not self.get_enclave_details():
@@ -2318,8 +2303,9 @@ class EthernityCloudRunner:
                     if securelock_enclave:
                         self.securelock_enclave = securelock_enclave
                         self.securelock_version = securelock_version
-                        self.image_registry_contract = ImageRegistryContract(
-                            self.network_name, self.network_type, self.signer)
+                        if self.release_contracts is None:
+                            self.verify_protocol()
+                        self.image_registry_contract = self._image_registry()
                         # send_input delivers through the storage.
                         self._resolve_storage()
                         self.trustedZoneImage = self._resolve_trustedzone(

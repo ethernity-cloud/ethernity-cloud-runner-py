@@ -1,8 +1,8 @@
 """The task codes the trustedzone asserts at a handover or a termination
 (41, 42, 43) and the session notice 54 are named; parse_transaction_bytes
 recovers version, task code, checksum and challenge from a signed
-_addResultToOrder transaction carrying each of the seven example strings of
-pox-smart-contract-litvm spec/result-v5.json at RESULT_V5_COMMIT
+_addResultToOrder transaction carrying each example string of
+pox-smart-contract-litvm spec/result-v5.json at SPEC_COMMIT
 (tests/litvm_spec.py; the tests that read it skip where no checkout holds the
 commit)."""
 import pytest
@@ -17,7 +17,7 @@ from ethernity_cloud_runner_py.enums import (
 )
 from ethernity_cloud_runner_py.runner import EthernityCloudRunner
 from ethernity_cloud_runner_py.session import SESSION_ERROR_CODE_NAMES, SESSION_STATUS_NAMES
-from litvm_spec import RESULT_V5_COMMIT, spec_or_skip
+from litvm_spec import SPEC_COMMIT, spec_or_skip
 
 ORDER_ID = 7
 SIGNER = Account.from_key("0x" + "11" * 32)
@@ -25,7 +25,7 @@ SIGNER = Account.from_key("0x" + "11" * 32)
 
 @pytest.fixture
 def result_v5():
-    return spec_or_skip("result-v5.json", RESULT_V5_COMMIT)
+    return spec_or_skip("result-v5.json", SPEC_COMMIT)
 
 
 def test_handover_and_termination_codes_are_named():
@@ -65,7 +65,7 @@ def _signed_result_transaction(result: str) -> str:
 
 def test_parse_transaction_bytes_reads_every_v5_example(result_v5):
     examples = result_v5["examples"]
-    assert len(examples) == 7
+    assert len(examples) == 10
     for name, example in examples.items():
         fields = {f["name"]: f["value"] for f in example["fields"]}
         runner = EthernityCloudRunner("LOCAL", "LOCAL")

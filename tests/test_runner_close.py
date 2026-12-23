@@ -30,7 +30,7 @@ from ethernity_cloud_runner_py.runner import (CLOSED_WHILE_WAITING, NOT_CONNECTE
 from test_runner_do_request import TX as REQUEST_TX, _runner_with_request_event
 
 from test_set_network import (  # noqa: F401 (chain is the fixture the cases ask for)
-    AMOY, AMOY_POX10, KEY, ORDER, RESOURCES, SECURELOCK, WALLET, _expected, _run, _runner, chain,
+    AMOY, IOTEX, KEY, ORDER, RESOURCES, SECURELOCK, WALLET, _expected, _run, _runner, _switch, chain,
 )
 from test_runner_lifetime import (
     CLOSE, DO_REQUEST, DP_REQUEST, NODE, OTHER_KEY, SWITCHES, _Hold, _held_run, _in_session, _open, _read_of, _row,
@@ -40,7 +40,7 @@ from test_runner_lifetime import (
 # The three calls that change the runner's contract, network or key, by the name their refusal gives them.
 CHANGES = {
     "connect()": lambda runner: runner.connect(),
-    "set_network()": lambda runner: runner.set_network(*AMOY_POX10),
+    "set_network()": lambda runner: _switch(runner, IOTEX),
     "set_private_key()": lambda runner: runner.set_private_key(OTHER_KEY),
 }
 EVERY_CHANGE = pytest.mark.parametrize("call", list(CHANGES))
@@ -118,7 +118,7 @@ def test_close_waits_for_a_set_network_in_its_round_trip_to_the_network_set(chai
     runner._protocol_contract = lambda *arguments: built.append(build(*arguments)) or built[-1]
     hold = _Hold(chain, lambda url, method, params: method == "is_connected")
     outcome = {}
-    switching = _in_a_thread(lambda: runner.set_network(*AMOY_POX10), outcome, "switch")
+    switching = _in_a_thread(lambda: _switch(runner, IOTEX), outcome, "switch")
     try:
         assert hold.reached.wait(10)
         closing = _in_a_thread(runner.close, outcome, "close")
@@ -130,7 +130,7 @@ def test_close_waits_for_a_set_network_in_its_round_trip_to_the_network_set(chai
         closing.join(10)
     assert waited
     assert outcome == {"switch": None, "close": None}
-    assert (runner.network_name, runner.network_type) == AMOY_POX10
+    assert (runner.network_name, runner.network_type) == IOTEX
     assert _closed_and_keyless(runner)
     # Neither the contract of the network left nor the one set_network() built sends.
     assert len(built) == 1 and built[0].network_config is runner.network_config
@@ -280,9 +280,9 @@ def test_retire_takes_the_lock_a_send_holds_while_it_hands_its_transaction_over(
 def test_a_contract_keeps_the_reason_it_was_first_retired_for(chain):
     runner = _runner(AMOY)
     left = runner.contract
-    runner.set_network(*AMOY_POX10)
+    _switch(runner, IOTEX)
     runner.close()
-    assert left.retired == "The runner was moved to POLYGON AMOY_POX10 with set_network()"
+    assert left.retired == "The runner was moved to IOTEX TESTNET with set_network()"
     assert all(contract.retired is not None for contract in list(runner._contracts))
 
 
@@ -338,7 +338,7 @@ def test_a_ceiling_set_after_a_connect_is_that_of_a_run_that_began_before_it(cha
 def test_a_contract_built_later_holds_the_ceiling_set(chain):
     runner = _runner(AMOY)
     runner.set_max_fee_per_gas(50)
-    runner.set_network(*AMOY_POX10)
+    _switch(runner, IOTEX)
     assert runner.contract.max_fee_per_gas == 50
 
 
@@ -408,11 +408,11 @@ def test_a_session_closed_with_wait_leaves_the_runner_to_change_and_run(chain):
     assert chain.log[mark:] == [] and asked == [ORDER]
     runner.set_private_key(OTHER_KEY)
     runner.set_private_key(KEY)
-    runner.set_network(*AMOY_POX10)
+    _switch(runner, IOTEX)
     runner.connect()
     del chain.log[:]
     _run(runner)
-    assert chain.log == _expected(AMOY_POX10)
+    assert chain.log == _expected(IOTEX)
 
 
 def test_a_session_closed_without_wait_keeps_the_runner_until_a_close_with_wait(chain):
@@ -428,7 +428,7 @@ def test_a_session_closed_without_wait_keeps_the_runner_until_a_close_with_wait(
     assert str(refusal.value) == refused
     assert session.close(wait=True) == SUMMARY
     change(runner)
-    assert (runner.network_name, runner.network_type) == AMOY_POX10
+    assert (runner.network_name, runner.network_type) == IOTEX
 
 
 def test_a_runner_stays_in_progress_for_the_handles_it_still_holds(chain):

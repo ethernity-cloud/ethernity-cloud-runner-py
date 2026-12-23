@@ -17,12 +17,12 @@ from ethernity_cloud_runner_py.runner import EthernityCloudRunner
 from ethernity_cloud_runner_py.state_cache import StateCache
 
 AMOY = ("POLYGON", "AMOY")
-AMOY_POX10 = ("POLYGON", "AMOY_POX10")
+SEPOLIA = ("ETHEREUM", "SEPOLIA")
 ENCLAVE_WALLET = "0x" + "5E" * 20
 SECURELOCK = "my-dapp-securelock"
 CID = "Qm" + "a" * 44
 # The state each network's enclave holds under the key "counter".
-STATES = {AMOY: {"network": "amoy"}, AMOY_POX10: {"network": "amoy pox 1.0"}}
+STATES = {AMOY: {"network": "amoy"}, SEPOLIA: {"network": "sepolia"}}
 
 
 class Registry:
@@ -73,14 +73,14 @@ def test_a_state_cached_on_one_network_is_not_served_on_the_network_set(tasks):
     assert _read(runner) == ({"network": "amoy"}, False, False)
     assert _read(runner) == ({"network": "amoy"}, True, True)
     assert tasks == [AMOY]
-    runner.set_network(*AMOY_POX10)
-    assert _read(runner) == ({"network": "amoy pox 1.0"}, False, False)
-    assert tasks == [AMOY, AMOY_POX10]
-    assert _read(runner) == ({"network": "amoy pox 1.0"}, True, True)
+    runner.set_network(*SEPOLIA)
+    assert _read(runner) == ({"network": "sepolia"}, False, False)
+    assert tasks == [AMOY, SEPOLIA]
+    assert _read(runner) == ({"network": "sepolia"}, True, True)
     # Each network's entry is kept: back on the first, its state is served without a task.
     runner.set_network(*AMOY)
     assert _read(runner) == ({"network": "amoy"}, True, True)
-    assert tasks == [AMOY, AMOY_POX10]
+    assert tasks == [AMOY, SEPOLIA]
 
 
 def test_a_cache_file_two_runners_share_keeps_each_networks_state_apart(tasks, tmp_path):
@@ -88,21 +88,21 @@ def test_a_cache_file_two_runners_share_keeps_each_networks_state_apart(tasks, t
     first = _runner(AMOY, tasks)
     first.enable_state_cache(file=file)
     assert _read(first) == ({"network": "amoy"}, False, False)
-    second = _runner(AMOY_POX10, tasks)
+    second = _runner(SEPOLIA, tasks)
     second.enable_state_cache(file=file)
-    assert _read(second) == ({"network": "amoy pox 1.0"}, False, False)
-    assert tasks == [AMOY, AMOY_POX10]
+    assert _read(second) == ({"network": "sepolia"}, False, False)
+    assert tasks == [AMOY, SEPOLIA]
     third = _runner(AMOY, tasks)
     third.enable_state_cache(file=file)
     assert _read(third) == ({"network": "amoy"}, True, True)
-    assert tasks == [AMOY, AMOY_POX10]
+    assert tasks == [AMOY, SEPOLIA]
     with open(file, encoding="utf-8") as stored:
         assert sorted(json.load(stored)) == [
-            f"polygon_amoy_pox10|{ENCLAVE_WALLET.lower()}|counter", f"polygon_amoy|{ENCLAVE_WALLET.lower()}|counter"]
+            f"ethereum_sepolia|{ENCLAVE_WALLET.lower()}|counter", f"polygon_amoy|{ENCLAVE_WALLET.lower()}|counter"]
 
 
 def test_the_runners_key_for_a_network_is_its_name_and_type_in_lower_case():
-    assert EthernityCloudRunner(*AMOY_POX10)._state_network() == "polygon_amoy_pox10"
+    assert EthernityCloudRunner(*SEPOLIA)._state_network() == "ethereum_sepolia"
     assert EthernityCloudRunner("BLOXBERG", "TESTNET")._state_network() == "bloxberg_testnet"
 
 
@@ -111,9 +111,9 @@ def test_the_cache_finds_an_entry_under_the_network_it_was_set_under_alone():
     cache.set(ENCLAVE_WALLET, "counter", {"n": 1}, 1, CID, network="polygon_amoy")
     assert cache.get(ENCLAVE_WALLET, "counter", network="polygon_amoy")["state"] == {"n": 1}
     assert cache.get(ENCLAVE_WALLET.lower(), "counter", network="polygon_amoy")["network"] == "polygon_amoy"
-    assert cache.get(ENCLAVE_WALLET, "counter", network="polygon_amoy_pox10") is None
+    assert cache.get(ENCLAVE_WALLET, "counter", network="ethereum_sepolia") is None
     assert cache.get(ENCLAVE_WALLET, "counter") is None
-    cache.invalidate(ENCLAVE_WALLET, "counter", network="polygon_amoy_pox10")
+    cache.invalidate(ENCLAVE_WALLET, "counter", network="ethereum_sepolia")
     assert cache.get(ENCLAVE_WALLET, "counter", network="polygon_amoy") is not None
     cache.invalidate(ENCLAVE_WALLET, "counter", network="polygon_amoy")
     assert cache.get(ENCLAVE_WALLET, "counter", network="polygon_amoy") is None
@@ -122,7 +122,7 @@ def test_the_cache_finds_an_entry_under_the_network_it_was_set_under_alone():
 # ---- the network of one esr_read ----
 
 class MovingBackend(dict):
-    """A cache backend whose first get() is the moment another thread moves `runner` to AMOY_POX10."""
+    """A cache backend whose first get() is the moment another thread moves `runner` to SEPOLIA."""
 
     def __init__(self, runner):
         super().__init__()
@@ -132,7 +132,7 @@ class MovingBackend(dict):
     def get(self, k, default=None):
         if not self.moved:
             self.moved = True
-            self.runner.set_network(*AMOY_POX10)
+            self.runner.set_network(*SEPOLIA)
         return super().get(k, default)
 
 
@@ -142,7 +142,7 @@ def test_esr_read_checks_the_entry_of_the_network_it_was_called_on_against_that_
     cache = runner.enable_state_cache(backend=backend)
     cache.set(ENCLAVE_WALLET, "counter", STATES[AMOY], 1, CID, network="polygon_amoy")
     assert _read(runner) == ({"network": "amoy"}, True, True)
-    assert backend.moved and (runner.network_name, runner.network_type) == AMOY_POX10
+    assert backend.moved and (runner.network_name, runner.network_type) == SEPOLIA
     assert Registry.BUILT == [AMOY]
     assert tasks == []
 
@@ -156,7 +156,7 @@ def test_esr_read_runs_no_state_fetch_task_on_a_network_the_runner_was_moved_to(
     with pytest.raises(RuntimeError) as refused:
         _read(runner)
     assert str(refused.value) == (
-        "esr_read('counter') was called on POLYGON AMOY, and the runner was moved to POLYGON AMOY_POX10 before "
+        "esr_read('counter') was called on POLYGON AMOY, and the runner was moved to ETHEREUM SEPOLIA before "
         "its state-fetch task: no task was run. Call esr_read again on the network meant.")
     assert Registry.BUILT == [AMOY]
     assert tasks == []

@@ -36,11 +36,11 @@ A wallet is a crucial tool within the Ethernity Cloud ecosystem, empowering user
 
 The wallet setup process with Metamask is detailed here: [Getting started with MetaMask](https://support.metamask.io/hc/en-us/articles/360015489531-Getting-started-with-MetaMask).
 
-Ethernity Cloud runs on several networks; set up your wallet for the one you intend to use: Bloxberg (mainnet and testnet), Polygon (mainnet) and Polygon Amoy, IoTeX Testnet, Ethereum Sepolia, and LitVM LiteForge.
+This release runs on the PoX 2.0 networks of its table (`enums.ECNetwork`): the testnets of bloxberg (`("BLOXBERG", "TESTNET")`), Polygon Amoy (`("POLYGON", "AMOY")`), Ethereum Sepolia (`("ETHEREUM", "SEPOLIA")`) and LitVM LiteForge (`("LITVM", "LITEFORGE")`), each with its `-unsafe` twin, and IoTeX's testnet (`("IOTEX", "TESTNET")`). The table holds the PoX 2.0 deployment of the bloxberg testnet: the PoX `0x692De5b4AB4f782a97CCBf795903824710D4DB71` and its token tETNY `0x02882F03097fE8cD31afbdFbB5D72a498B41112c`, on chain 8995 at `https://bloxberg.ethernity.cloud`. Every other network takes a run with the contracts of a deployment given to the runner, `EthernityCloudRunner(network_name, network_type, contracts={"pox": <address>, "token": <address>})` (and `set_network(network_name, network_type, contracts=...)`); without them `connect()` raises `This release holds no PoX 2.0 contract of <network>.` and reads nothing. The networks of the PoX 1.x contracts (`("BLOXBERG", "MAINNET")`, `("POLYGON", "MAINNET")`, `("BLOXBERG", "TESTNET_POX10")`, `("POLYGON", "AMOY_POX10")`) are served by the 1.x releases: their names raise `ValueError` naming `pip install "ethernity-cloud-runner-py<2"`.
 
-A testnet that has an ethernity-cas validator set -- the bloxberg testnet and LitVM LiteForge -- comes in two kinds. `EthernityCloudRunner("BLOXBERG", "TESTNET")` and `("LITVM", "LITEFORGE")` run the securelock in an enclave the set attests, on nodes whose platform it can attest (DCAP), and the set validates the order in full, as on mainnet. `("BLOXBERG", "TESTNET_UNSAFE")` and `("LITVM", "LITEFORGE_UNSAFE")` are the `-unsafe` networks beside them: the same chain and contracts, for hardware SGX platforms the CAS cannot attest (EPID-only, SGX1); their enclaves are debug-signed and self-signed from their measurement, so a result proves which image ran, not that an enclave ran it, and the validators judge such an order without the challenge-derived signer check. The securelock and trustedzone of an `-unsafe` network carry `-unsafe` in their registered names (see "Choosing the trustedzone"). Mainnet has no `-unsafe` network.
+A testnet comes in two kinds. `EthernityCloudRunner("BLOXBERG", "TESTNET")` runs the securelock in an enclave the chain's ethernity-cas validator set attests, on nodes whose platform it can attest (DCAP), and the set validates the order in full, as on mainnet. `("BLOXBERG", "TESTNET_UNSAFE")` is the `-unsafe` network beside it: the same chain, for hardware SGX platforms the CAS cannot attest (EPID-only, SGX1); its enclaves are debug-signed and self-signed from their measurement, so a result proves which image ran, not that an enclave ran it, and the validators judge such an order without the challenge-derived signer check. The securelock and trustedzone of an `-unsafe` network carry `-unsafe` in their registered names (see "Choosing the trustedzone").
 
-The bloxberg testnet and Polygon Amoy each also hold a PoX 1.0 network, a copy of its mainnet's PoX 1.0 contracts: `EthernityCloudRunner("BLOXBERG", "TESTNET_POX10")` and `EthernityCloudRunner("POLYGON", "AMOY_POX10")` (see "The testnet PoX 1.0 networks").
+Before anything of a run is sent the runner checks the PoX at one block: `VERSION()` is `2.0`, `erc20Address()` is the network's token and `suitesAdmitted()` admits suite 2; it reads the image registry, the pricing, the reader, the matching and the approvals contract from the PoX (`imageRegistryAddress()` and the like). A PoX that fails the check is refused with what it answered, and nothing is sent.
 
 ### 4. Code execution
 
@@ -112,9 +112,9 @@ This script connects the runner with the wallet's key, submits the task and poll
 
 ### Choosing the trustedzone
 
-`run()` and `run_session()` take `trustedzone_enclave`, the trustedzone the securelock was built against. It defaults to the network's (`etny-pynithy-testnet` on the bloxberg testnet, a trustedzone the chain's ethernity-cas validator set provisions); a nodenithy dApp passes `etny-nodenithy-testnet`.
+`run()` and `run_session()` take `trustedzone_enclave`, the trustedzone the securelock was built against. It defaults to the network's (`etny-pynithy-testnet-pox20` on the bloxberg testnet, a trustedzone the chain's ethernity-cas validator set provisions); a nodenithy dApp passes `etny-nodenithy-testnet-pox20`.
 
-A securelock published without a CAS (`<project>-unsafe`) runs on an `-unsafe` network, which you choose by name: `EthernityCloudRunner("BLOXBERG", "TESTNET_UNSAFE")` or `EthernityCloudRunner("LITVM", "LITEFORGE_UNSAFE")`. An `-unsafe` network has the chain and contracts of the network it is named after; its trustedzone is `etny-pynithy-testnet-unsafe` (`ecld-pynithy-litvm-testnet-unsafe` on LitVM), and a nodenithy dApp passes the `etny-nodenithy-...-unsafe` one. The runner runs an `-unsafe` trustedzone only on an `-unsafe` network and runs nothing else there, so a task that runs without a CAS always says so in the network it names.
+A securelock published without a CAS (`<project>-unsafe`) runs on an `-unsafe` network, which you choose by name: `EthernityCloudRunner("BLOXBERG", "TESTNET_UNSAFE")` or `EthernityCloudRunner("LITVM", "LITEFORGE_UNSAFE")`. An `-unsafe` network has the chain of the network it is named after; its trustedzone is the default trustedzone of that network with `-unsafe` after it (`etny-pynithy-testnet-pox20-unsafe`, `ecld-pynithy-litvm-testnet-pox20-unsafe` on LitVM), and a nodenithy dApp passes the `etny-nodenithy-...-pox20-unsafe` one. The runner runs an `-unsafe` trustedzone only on an `-unsafe` network and runs nothing else there, so a task that runs without a CAS always says so in the network it names.
 
 ### The images' suite-2 key sets
 
@@ -130,36 +130,9 @@ The keys of each request (its client challenge and its result key's seed) are ke
 
 A code or an input above the intake's limit is held in the held cache with the challenge it was sealed for; the next request of the same code, by the same wallet on the same network, takes that challenge again and names the held artefact, once an IPFS endpoint of the application's own has uploaded it.
 
-### The testnet PoX 1.0 networks
+### A wallet below the escrow
 
-Two testnet networks run the PoX 1.0 contracts of the mainnets, beside the PoX 2.0 networks of the same chains (`("BLOXBERG", "TESTNET")`, `("POLYGON", "AMOY")`). The runner uses each as it uses the mainnet it copies.
-
-| | `EthernityCloudRunner("BLOXBERG", "TESTNET_POX10")` | `EthernityCloudRunner("POLYGON", "AMOY_POX10")` |
-|---|---|---|
-| Network | `bloxberg_testnet_pox10`, a copy of the bloxberg mainnet's contracts | `polygon_amoy_pox10`, a copy of Polygon mainnet's contracts |
-| Chain | 8995, `https://bloxberg.ethernity.cloud` | 80002, `https://polygon-amoy-bor-rpc.publicnode.com` |
-| PoX | `0x69A7bEB5Da2d3dA711d52E491D71e51296b08745` | `0x9Aad82557c84c11C4031382d8Bf2cacF8f256a02` |
-| Token | the PoX itself: tE10 ("PoX10 Test ETNY") | tECLD `0x9927809B61122B2af3f3b3A3303875e0687b8eE3`, the token of `("POLYGON", "AMOY")` |
-| Image registry | `0x7dBC1b591cc3b7136D863bc7430C6Db50E929665` | `0xa2EE2a9118d0011AF05a6196c862D37d8c29F8eC` |
-| Trustedzones | `etny-pynithy-testnet-pox10`; a nodenithy dApp passes `etny-nodenithy-testnet-pox10` | `ecld-pynithy-amoy-pox10`; a nodenithy dApp passes `ecld-nodenithy-amoy-pox10` |
-| Token approval | none: the PoX holds the balances | the PoX is approved for the request's escrow |
-| A wallet below the escrow | the task fails at `INIT`, before any transaction | while it holds less than 100 tECLD it draws the token's `faucet()`, which gives 1000 tECLD to such a wallet; from 100 tECLD the task fails at `INIT`, before any transaction |
-| Fees | the fixed gas price of the bloxberg networks | EIP-1559, default ceiling 500 gwei, which admits a base fee up to 425.45 gwei |
-| Enclave State Registry | `0x0Ea1728EAE108FD3B9340ae91451348E2Cc6b4E4`, the bloxberg testnet's | none |
-
-The tE10 token has no faucet and no mint: it reaches a wallet by a transfer from a wallet that holds it. A run from a wallet that holds less than the request's escrow (`taskPrice * validators * duration`) ends in `ERROR` with:
-
-```
-Insufficient wallet balance. Required: 30, Available: 29. The token tE10 (0x69A7bEB5Da2d3dA711d52E491D71e51296b08745) of BLOXBERG TESTNET_POX10 has no faucet: the wallet 0x1111111111111111111111111111111111111111 needs a transfer of 1 tE10 or more before the request.
-```
-
-`run_session()` raises the same message as a `ValueError`. On `("POLYGON", "AMOY_POX10")` a wallet that holds 100 tECLD or more and less than the escrow is refused the same way, with `has a faucet that gives to a wallet holding less than 100 tECLD` in place of `has no faucet`. `("POLYGON", "AMOY")` and `("POLYGON", "AMOY_UNSAFE")`, whose token is the same tECLD, follow the same rule: below the escrow a wallet draws the faucet while it holds less than 100 tECLD and is refused from 100 tECLD, naming its own network.
-
-Each of the two networks runs its two trustedzones and no other, and they run on no other network: `run()` and `run_session()` raise `ValueError` before any read or transaction for a trustedzone of the table above on another network (`ecld-pynithy-amoy-pox10 is a trustedzone of the POLYGON AMOY_POX10 network and runs on no other: run it there, not on POLYGON AMOY`) and for any other trustedzone on one of the two (`POLYGON AMOY_POX10 runs only its trustedzones (ecld-pynithy-amoy-pox10, ecld-nodenithy-amoy-pox10), and ecld-pynithy-amoy is not one of them`).
-
-This rule and the `-unsafe` rule of "Choosing the trustedzone" are asked by `run()`, by `run_session()` and by `attach_session(order_id, securelock_enclave)`, which reads the trustedzone from the order's request. The steps of a run called directly (`check_allowance()`, `create_task()`, `create_do_request()`, `approve_order()`, `cancel_unclaimed_request()`) and `attach_session(order_id)` without a securelock ask neither rule: they act on the network the runner is on, whatever trustedzone a request names.
-
-The trustedzones of both networks are signed for production and take their sessions from Scontain's CAS, as the mainnets' do; neither network has an `-unsafe` network. Neither is among `ipfs.INTAKE_NETWORKS`: while the storage is the bootnode's payload intake, which is the default, `run()`, `run_session()` and `attach_session(order_id, securelock_enclave)` refuse before any transaction, so call `set_storage_ipfs(url, token)` first (see "Storage and the result read").
+A wallet that holds less than the request's escrow draws its token's `faucet()` before the request: tETNY on the bloxberg testnet, tECLD on Polygon Amoy while the wallet holds less than 100 tECLD, the balance below which that faucet gives. From 100 tECLD such a wallet is refused before any transaction, with the escrow, the balance and the amount a transfer has to bring.
 
 ### Changing the network
 

@@ -39,7 +39,8 @@ from ethernity_cloud_runner_py.runner import RUN_ENDED, RUN_ENDED_REQUEST_SENT, 
 from ethernity_cloud_runner_py.session import EthernityCloudSession, SessionError
 
 from test_set_network import (  # noqa: F401 (chain is the fixture the cases ask for)
-    AMOY, AMOY_POX10, ORDER, RESOURCES, REVERTS, WALLET, _called, _entry, _runner, chain,
+    AMOY, DEPLOYMENTS, SEPOLIA, ORDER, RESOURCES, REVERTS, WALLET, _called, _deployment, _entry, _runner, _switch,
+    chain,
 )
 from test_runner_lifetime import _in_session
 
@@ -189,7 +190,7 @@ class _Node(BaseProvider):
 
 
 def _contract(node, network=AMOY):
-    contract = protocolContract(SIGNER, *network)
+    contract = protocolContract(SIGNER, *network, contracts=DEPLOYMENTS.get(network))
     contract.provider.provider = node
     return contract
 
@@ -632,8 +633,7 @@ def test_the_node_check_reads_the_nodes_requests_again_after_a_read_the_rpc_did_
         return answer
 
     runner = EthernityCloudRunner(*TESTNET)
-    runner.contract = SimpleNamespace(protocol_address="0x" + "33" * 20, is_node_operator=is_node_operator,
-                                      storage_admission=lambda: None)
+    runner.contract = SimpleNamespace(protocol_address="0x" + "33" * 20, is_node_operator=is_node_operator)
     assert runner.is_node_operator_address("0x" + "22" * 20) is True
     assert answers == []
 
@@ -663,9 +663,9 @@ def test_connect_asks_again_whether_the_rpc_answers(chain):
 
 def test_set_network_asks_again_whether_the_rpc_of_the_network_set_answers(chain):
     runner = _runner(AMOY)
-    asked = _unanswered_once(chain, AMOY_POX10)
-    runner.set_network(*AMOY_POX10)
-    assert (runner.network_name, runner.network_type) == AMOY_POX10 and len(asked) == 2
+    asked = _unanswered_once(chain, SEPOLIA)
+    _switch(runner, SEPOLIA)
+    assert (runner.network_name, runner.network_type) == SEPOLIA and len(asked) == 2
 
 
 def test_the_web3_check_of_a_run_asks_again_whether_the_rpc_answers(chain):

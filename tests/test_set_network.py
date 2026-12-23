@@ -29,11 +29,10 @@ from web3.providers.base import BaseProvider
 
 import ethernity_cloud_runner_py.runner as runner_module
 import ethernity_cloud_runner_py.session as session_module
-from ethernity_cloud_runner_py.contract.abi.ECLDAbi import contract as token_abi
-from ethernity_cloud_runner_py.contract.abi.imageRegistryAbi import contract as registry_abi
 from ethernity_cloud_runner_py.contract.abi.keySetAbi import (APPROVALS_ABI, KEY_STORE_ABI, POX_APPROVALS_ABI,
                                                              VALIDATOR_REGISTRY_ABI)
 from ethernity_cloud_runner_py.contract.abi.polygonProtocolAbi import contract as protocol_abi
+from ethernity_cloud_runner_py.contract.abi.poxAbi import POX_ABI, REGISTRY_ABI, TOKEN_ABI
 from ethernity_cloud_runner_py.contract.operation.imageRegistryContract import ImageRegistryContract
 from ethernity_cloud_runner_py.contract.operation.protocolContract import protocolContract
 from ethernity_cloud_runner_py.enums import ECNetwork, ECStatus
@@ -54,21 +53,33 @@ REQUEST = (1, 1, 40, 1, 1, 1, 3, "image", "code", "input", "")
 RESULT = {"success": True, "result_task_code": "SUCCESS", "result_task_code_int": 0, "value": "ok"}
 
 AMOY = ("POLYGON", "AMOY")
-AMOY_POX10 = ("POLYGON", "AMOY_POX10")
+AMOY_UNSAFE = ("POLYGON", "AMOY_UNSAFE")
 TESTNET = ("BLOXBERG", "TESTNET")
 TESTNET_UNSAFE = ("BLOXBERG", "TESTNET_UNSAFE")
-TESTNET_POX10 = ("BLOXBERG", "TESTNET_POX10")
-MAINNET = ("BLOXBERG", "MAINNET")
 SEPOLIA = ("ETHEREUM", "SEPOLIA")
-# (network connected on, network set): each pair of networks on one chain, both ways, and a pair across chains.
-SWITCHES = [(AMOY, AMOY_POX10), (AMOY_POX10, AMOY), (TESTNET, TESTNET_POX10), (TESTNET_POX10, TESTNET),
-            (MAINNET, TESTNET_POX10), (TESTNET_POX10, MAINNET), (AMOY, TESTNET_POX10), (TESTNET_POX10, AMOY_POX10)]
+IOTEX = ("IOTEX", "TESTNET")
+# The PoX and the token the runner is given on each network the table records none of: addresses of the
+# test's own. BLOXBERG TESTNET's are the table's.
+DEPLOYMENTS = {
+    AMOY: {"pox": Web3.to_checksum_address("0x" + "b1" * 20), "token": Web3.to_checksum_address("0x" + "c1" * 20)},
+    AMOY_UNSAFE: {"pox": Web3.to_checksum_address("0x" + "b1" * 20),
+                  "token": Web3.to_checksum_address("0x" + "c1" * 20)},
+    TESTNET_UNSAFE: {"pox": ECNetwork.BLOXBERG.TESTNET.PROTOCOL_ADDRESS,
+                     "token": ECNetwork.BLOXBERG.TESTNET.TOKEN_ADDRESS},
+    SEPOLIA: {"pox": Web3.to_checksum_address("0x" + "b2" * 20), "token": Web3.to_checksum_address("0x" + "c2" * 20)},
+    IOTEX: {"pox": Web3.to_checksum_address("0x" + "b3" * 20), "token": Web3.to_checksum_address("0x" + "c3" * 20)},
+}
+# The image registry every PoX names (imageRegistryAddress()).
+REGISTRY = Web3.to_checksum_address("0x" + "e1" * 20)
+# (network connected on, network set): a pair of networks on one chain, both ways, and pairs across chains.
+SWITCHES = [(TESTNET, TESTNET_UNSAFE), (TESTNET_UNSAFE, TESTNET), (AMOY, TESTNET), (TESTNET, AMOY),
+            (AMOY, IOTEX), (IOTEX, TESTNET)]
 EVERY_SWITCH = pytest.mark.parametrize(
     "first, second", SWITCHES, ids=[f"{a[0]} {a[1]} to {b[0]} {b[1]}" for a, b in SWITCHES])
 
 # The functions of the protocol, the token and the image registry, by selector.
 FUNCTIONS = {bytes(function_abi_to_4byte_selector(entry)): entry
-             for abi in (protocol_abi["abi"], token_abi["abi"], registry_abi["abi"], POX_APPROVALS_ABI,
+             for abi in (protocol_abi["abi"], POX_ABI, TOKEN_ABI, REGISTRY_ABI, POX_APPROVALS_ABI,
                          APPROVALS_ABI, VALIDATOR_REGISTRY_ABI, KEY_STORE_ABI)
              for entry in abi if entry.get("type") == "function"}
 # The images' suite-2 key sets the registry answers, their sessions, the road
@@ -83,6 +94,9 @@ RECORDS = {f"{SECURELOCK_SESSION}/keyset/2": [1, hashlib.sha256(SECURELOCK_KEY_S
 # What a read answers where the zero value of its outputs does not do: a wallet of 1000 tokens and an image
 # the registry records.
 ANSWERS = {
+    "VERSION": ["2.0"],
+    "suitesAdmitted": [2],
+    "imageRegistryAddress": [REGISTRY],
     "balanceOf": [Web3.to_wei(1000, "ether")],
     "getLatestTrustedZoneImageCertPublicKey": ["QmTrustedzone", "trustedzone certificate", "QmTrustedzoneCompose"],
     "getLatestImageVersionPublicKey": ["QmSecurelock", "securelock certificate", "QmCompose"],
@@ -101,6 +115,19 @@ REVERTS = object()
 
 def _entry(network):
     return getattr(getattr(ECNetwork, network[0]), network[1])
+
+
+def _deployment(network):
+    """(PoX, token) of `network` in a test: those it is given (DEPLOYMENTS), else the table's."""
+    given = DEPLOYMENTS.get(network)
+    if given is not None:
+        return given["pox"], given["token"]
+    entry = _entry(network)
+    return Web3.to_checksum_address(entry.PROTOCOL_ADDRESS), Web3.to_checksum_address(entry.TOKEN_ADDRESS)
+
+
+# The token each PoX of a test names (erc20Address()).
+TOKENS = {_deployment(network)[0]: _deployment(network)[1] for network in [TESTNET] + list(DEPLOYMENTS)}
 
 
 def _zero(kind):
@@ -178,6 +205,8 @@ class _Rpc(BaseProvider):
                 self.wallets.append(("call", Web3.to_checksum_address(params[0]["from"])))
             kinds = get_abi_output_types(function)
             values = self.answers.get(function["name"], ANSWERS.get(function["name"]))
+            if function["name"] == "erc20Address" and values is None:
+                values = [TOKENS[to]]
             if callable(values):
                 values = values(arguments)
             if values is REVERTS:
@@ -190,6 +219,8 @@ class _Rpc(BaseProvider):
             return self._answer(hex(NONCE))
         if method == "eth_getBlockByNumber":
             return self._answer({"number": "0x1", "baseFeePerGas": hex(BASE_FEE)})
+        if method == "eth_blockNumber":
+            return self._answer("0x1")
         if method == "eth_estimateGas":
             self.wallets.append(("estimate", Web3.to_checksum_address(params[0]["from"])))
             return self._answer(hex(50_000))
@@ -237,7 +268,7 @@ def _runner(network, connect=True, key=KEY):
     """A `network` runner with `key` and a Kubo API of its own as storage, connected unless `connect` is
     false. Its request is add_do_request with fixed metadata through the contract it holds when the request
     is made; a receipt is a mined one; a node places ORDER on the request; the task's result is RESULT."""
-    runner = EthernityCloudRunner(*network)
+    runner = EthernityCloudRunner(*network, contracts=DEPLOYMENTS.get(network))
     runner.set_private_key(key)
     runner.set_storage_ipfs("http://kubo.invalid:5001/api/v0", "writer-token")
     if connect:
@@ -254,6 +285,16 @@ def _runner(network, connect=True, key=KEY):
     return runner
 
 
+def _switch(runner, network):
+    """set_network to `network`, with the contracts the test gives it (DEPLOYMENTS)."""
+    runner.set_network(*network, contracts=DEPLOYMENTS.get(network))
+
+
+# The reads of the PoX's check before a run (verify_protocol), in their order.
+VERIFY_READS = ["VERSION", "erc20Address", "suitesAdmitted", "imageRegistryAddress", "stateRegistryAddress",
+                "approvalsAddress", "matchingAddress", "pricingAddress", "readerAddress", "reservationBrokerAddress"]
+
+
 def _run(runner):
     """A run to its end, run() and the task thread it starts."""
     runner.run(RESOURCES, SECURELOCK, "v3", "code")
@@ -267,10 +308,8 @@ def _key_set_reads(network):
     """The reads of the gate a run of `network` makes after the image registry's entries: the two images'
     key sets; then, off an -unsafe network, the securelock's session, the road to the validators' key store
     through the PoX, its record of the securelock's key set, the trustedzone's session and its record."""
-    entry = _entry(network)
-    url = entry.RPC_URL
-    pox, registry = (Web3.to_checksum_address(address) for address in (
-        entry.PROTOCOL_ADDRESS, entry.IMAGE_REGISTRY_CONTRACT_ADDRESS))
+    url = _entry(network).RPC_URL
+    pox, registry = _deployment(network)[0], REGISTRY
     reads = [("read", url, registry, "imageKeySet", ("QmSecurelock", 2)),
              ("read", url, registry, "trustedZoneImageKeySet", ("QmTrustedzone", 2))]
     if network[1].endswith("_UNSAFE"):
@@ -293,11 +332,8 @@ def _expected(network, wallet=WALLET):
     transaction signed for its chain."""
     entry = _entry(network)
     url, chain_id = entry.RPC_URL, entry.CHAIN_ID
-    pox, token, registry = (Web3.to_checksum_address(address) for address in (
-        entry.PROTOCOL_ADDRESS, entry.TOKEN_ADDRESS, entry.IMAGE_REGISTRY_CONTRACT_ADDRESS))
-    walk = [
-        ("read", url, token, "balanceOf", (wallet,)),
-        ("read", url, pox, "_getOrdersCount", ()),
+    (pox, token), registry = _deployment(network), REGISTRY
+    walk = [("read", url, token, "balanceOf", (wallet,))] + [("read", url, pox, name, ()) for name in VERIFY_READS] + [
         ("read", url, registry, "getLatestTrustedZoneImageCertPublicKey", (entry.TRUSTEDZONE_IMAGE, "v3")),
         ("read", url, registry, "getLatestImageVersionPublicKey", (SECURELOCK, "v3")),
     ] + _key_set_reads(network)
@@ -327,7 +363,7 @@ def test_a_run_after_set_network_reads_and_sends_on_the_network_set(chain, first
     _run(runner)
     assert chain.log == _expected(first)
     del chain.log[:]
-    runner.set_network(*second)
+    _switch(runner, second)
     _run(runner)
     assert chain.log == _expected(second)
     assert {wallet for _, wallet in chain.wallets} == {WALLET}
@@ -336,7 +372,7 @@ def test_a_run_after_set_network_reads_and_sends_on_the_network_set(chain, first
 @EVERY_SWITCH
 def test_a_first_run_after_set_network_reads_and_sends_on_the_network_set(chain, first, second):
     runner = _runner(first)
-    runner.set_network(*second)
+    _switch(runner, second)
     assert chain.log == []
     _run(runner)
     assert chain.log == _expected(second)
@@ -347,45 +383,28 @@ def test_a_session_submitted_after_set_network_reads_and_sends_on_the_network_se
     monkeypatch.setattr(session_module, "EthernityCloudSession",
                         lambda runner, order_id, challenge=None, request=None: SimpleNamespace(order_id=order_id))
     runner = _runner(first)
-    runner.set_network(*second)
+    _switch(runner, second)
     assert runner.run_session(RESOURCES, SECURELOCK, "v3", "code").order_id == ORDER
     assert chain.log == _expected(second)
-
-
-def test_the_walks_of_the_two_amoy_networks_differ_in_the_pox_and_the_registry_alone():
-    """Their chain, RPC and token are one, so a request sent to the other network's PoX is escrowed there."""
-    at_amoy, at_pox10 = _expected(AMOY), _expected(AMOY_POX10)
-    assert len(at_amoy) == len(at_pox10) == 18
-    assert at_amoy != at_pox10
-    assert at_amoy[0] == at_pox10[0] == (
-        "read", "https://polygon-amoy-bor-rpc.publicnode.com", "0x9927809B61122B2af3f3b3A3303875e0687b8eE3",
-        "balanceOf", (WALLET,))
-    assert at_pox10[7] == ("read", "https://polygon-amoy-bor-rpc.publicnode.com",
-                           "0x9Aad82557c84c11C4031382d8Bf2cacF8f256a02", "approvalsAddress", ())
-    assert at_amoy[7][2:4] == ("0xd1182deA61CDa785C320cdBE5888EaC4178cAAF2", "approvalsAddress")
-    assert at_pox10[14] == ("send", "https://polygon-amoy-bor-rpc.publicnode.com", 80002,
-                            "0x9927809B61122B2af3f3b3A3303875e0687b8eE3", "approve",
-                            ("0x9Aad82557c84c11C4031382d8Bf2cacF8f256a02", ESCROW_WEI))
-    assert at_pox10[15][3:5] == ("0x9Aad82557c84c11C4031382d8Bf2cacF8f256a02", "_addDORequest")
-    assert at_amoy[14][5] == ("0xd1182deA61CDa785C320cdBE5888EaC4178cAAF2", ESCROW_WEI)
-    assert at_amoy[15][3:5] == ("0xd1182deA61CDa785C320cdBE5888EaC4178cAAF2", "_addDORequest")
 
 
 def test_a_switch_to_the_unsafe_twin_runs_on_the_same_contracts_with_the_unsafe_trustedzone(chain):
     runner = _runner(TESTNET)
     _run(runner)
     del chain.log[:]
-    runner.set_network(*TESTNET_UNSAFE)
+    _switch(runner, TESTNET_UNSAFE)
     runner.run(RESOURCES, f"{SECURELOCK}-unsafe", "v3", "code")
     runner.task_thread.join(10)
     assert runner.status == ECStatus.SUCCESS
     # The -unsafe twin's walk: its trustedzone's entry, and the two key sets
     # alone, with no session and no record read.
     walk = _expected(TESTNET_UNSAFE)
-    assert walk[2] == walk[2][:4] + (("etny-pynithy-testnet-unsafe", "v3"),)
-    walk[3] = walk[3][:4] + ((f"{SECURELOCK}-unsafe", "v3"),)
-    assert [step[3] for step in walk[4:6]] == ["imageKeySet", "trustedZoneImageKeySet"]
-    assert (walk[6][3], walk[7][4]) == ("allowance", "approve")
+    registry_reads = 1 + len(VERIFY_READS)
+    assert walk[registry_reads] == walk[registry_reads][:4] + (("etny-pynithy-testnet-pox20-unsafe", "v3"),)
+    walk[registry_reads + 1] = walk[registry_reads + 1][:4] + ((f"{SECURELOCK}-unsafe", "v3"),)
+    assert [step[3] for step in walk[registry_reads + 2:registry_reads + 4]] == ["imageKeySet",
+                                                                                 "trustedZoneImageKeySet"]
+    assert (walk[registry_reads + 4][3], walk[registry_reads + 5][4]) == ("allowance", "approve")
     assert chain.log == walk
 
 
@@ -395,33 +414,33 @@ def test_a_switch_to_the_unsafe_twin_runs_on_the_same_contracts_with_the_unsafe_
 def test_a_connected_runner_holds_the_contracts_of_the_network_set(chain, first, second):
     runner = _runner(first)
     left = runner.contract
-    runner.set_network(*second)
+    _switch(runner, second)
     entry = _entry(second)
+    pox, token = _deployment(second)
     assert (runner.network_name, runner.network_type) == second
     assert runner.network_config is entry
     assert runner.contract is not left
     assert runner.contract.network_config is entry
     assert runner.contract.chain_id == entry.CHAIN_ID
     assert runner.contract.provider.provider.url == entry.RPC_URL
-    assert runner.contract.get_protocol_address() == entry.PROTOCOL_ADDRESS
-    assert runner.contract.get_token_address() == entry.TOKEN_ADDRESS
+    assert runner.contract.get_protocol_address() == pox
+    assert runner.contract.get_token_address() == token
     assert runner.protocol_contract is runner.contract.protocol_contract
-    assert runner.protocol_contract.address == entry.PROTOCOL_ADDRESS
+    assert runner.protocol_contract.address == pox
     assert runner.token_contract is runner.contract.token_contract
-    assert runner.token_contract.address == entry.TOKEN_ADDRESS
+    assert runner.token_contract.address == token
     assert runner.contract.signer is runner.signer
     assert runner.trustedZoneImage == entry.TRUSTEDZONE_IMAGE
     assert runner.block_time == entry.BLOCK_TIME
-    assert runner.escrow_needs_allowance() is (entry.PROTOCOL_ADDRESS != entry.TOKEN_ADDRESS)
     assert chain.log == []
 
 
 def test_a_read_outside_a_run_goes_to_the_pox_of_the_network_set(chain):
     runner = _runner(AMOY)
-    runner.set_network(*AMOY_POX10)
+    _switch(runner, SEPOLIA)
     assert runner.list_sessions() == []
-    assert chain.log == [("read", "https://polygon-amoy-bor-rpc.publicnode.com",
-                          "0x9Aad82557c84c11C4031382d8Bf2cacF8f256a02", "_getMyDOOrders", ())]
+    assert chain.log == [("read", ECNetwork.ETHEREUM.SEPOLIA.RPC_URL, DEPLOYMENTS[SEPOLIA]["pox"],
+                          "_getMyDOOrders", ())]
 
 
 def test_the_network_left_keeps_nothing_of_its_last_run(chain):
@@ -435,8 +454,9 @@ def test_the_network_left_keeps_nothing_of_its_last_run(chain):
     assert runner.image_registry_contract is not None
     assert (runner.order_id, runner.enclave_image_ipfs_hash) == (ORDER, "QmSecurelock")
     assert runner.node_address == "0x" + "00" * 20
-    runner.set_network(*AMOY_POX10)
+    _switch(runner, SEPOLIA)
     assert runner.image_registry_contract is None
+    assert runner.release_contracts is None
     assert (runner.order, runner.order_id, runner.do_request, runner.do_hash) == (None, -1, -1, None)
     assert (runner.challenge_hash, runner.request_start_block, runner.current_order_index) == (b"", None, 0)
     assert runner.node_address == ""
@@ -454,28 +474,28 @@ def test_the_network_left_keeps_nothing_of_its_last_run(chain):
 def test_the_ceiling_set_with_set_max_fee_per_gas_is_the_ceiling_on_the_network_set(chain):
     runner = _runner(AMOY)
     runner.set_max_fee_per_gas(600)
-    runner.set_network(*SEPOLIA)
+    _switch(runner, SEPOLIA)
     assert runner.contract.fee_ceiling() == (600 * 10 ** 9, "set with set_max_fee_per_gas")
 
 
 def test_without_a_ceiling_set_the_fees_are_those_of_the_network_set(chain):
     runner = _runner(AMOY)
     assert runner.contract.fee_ceiling() == (500 * 10 ** 9, "the network's default")
-    runner.set_network(*SEPOLIA)
+    _switch(runner, SEPOLIA)
     assert runner.contract.fee_ceiling() == (15 * 10 ** 9, "the network's default")
     assert runner.contract.max_priority_fee_per_gas == 1
 
 
 def test_an_unconnected_runner_is_moved_without_a_contract_and_connects_on_the_network_set(chain):
     runner = _runner(AMOY, connect=False)
-    runner.set_network(*AMOY_POX10)
-    assert (runner.network_name, runner.network_type) == AMOY_POX10
-    assert runner.network_config is ECNetwork.POLYGON.AMOY_POX10
+    _switch(runner, IOTEX)
+    assert (runner.network_name, runner.network_type) == IOTEX
+    assert runner.network_config is ECNetwork.IOTEX.TESTNET
     assert (runner.contract, runner.protocol_contract, runner.token_contract) == (None, None, None)
     runner.connect()
-    assert runner.protocol_contract.address == "0x9Aad82557c84c11C4031382d8Bf2cacF8f256a02"
+    assert runner.protocol_contract.address == DEPLOYMENTS[IOTEX]["pox"]
     _run(runner)
-    assert chain.log == _expected(AMOY_POX10)
+    assert chain.log == _expected(IOTEX)
 
 
 def test_the_block_time_is_the_one_of_the_network_set():
@@ -489,7 +509,7 @@ def test_the_block_time_is_the_one_of_the_network_set():
 
 IN_PROGRESS = ("A run or a session of this runner is in progress on POLYGON AMOY: set_network() is refused "
                "until the run has ended or, after a session, the session is closed with session.close(wait=True) "
-               "or the runner with close(). Use another EthernityCloudRunner for POLYGON AMOY_POX10.")
+               "or the runner with close(). Use another EthernityCloudRunner for ETHEREUM SEPOLIA.")
 
 
 def test_set_network_is_refused_while_a_run_is_in_progress(chain):
@@ -507,7 +527,7 @@ def test_set_network_is_refused_while_a_run_is_in_progress(chain):
         assert reached.wait(10)
         held = _held(runner)
         with pytest.raises(RuntimeError) as refusal:
-            runner.set_network(*AMOY_POX10)
+            _switch(runner, SEPOLIA)
         assert str(refusal.value) == IN_PROGRESS
         assert _held(runner) == held
     finally:
@@ -516,8 +536,8 @@ def test_set_network_is_refused_while_a_run_is_in_progress(chain):
     assert runner.status == ECStatus.SUCCESS
     assert chain.log == _expected(AMOY)
     # The run has ended: the switch is taken.
-    runner.set_network(*AMOY_POX10)
-    assert runner.protocol_contract.address == "0x9Aad82557c84c11C4031382d8Bf2cacF8f256a02"
+    _switch(runner, SEPOLIA)
+    assert runner.protocol_contract.address == DEPLOYMENTS[SEPOLIA]["pox"]
 
 
 def test_set_network_is_refused_while_a_session_is_open(chain, monkeypatch):
@@ -527,7 +547,7 @@ def test_set_network_is_refused_while_a_session_is_open(chain, monkeypatch):
     runner.run_session(RESOURCES, SECURELOCK, "v3", "code")
     held = _held(runner)
     with pytest.raises(RuntimeError) as refusal:
-        runner.set_network(*AMOY_POX10)
+        _switch(runner, SEPOLIA)
     assert str(refusal.value) == IN_PROGRESS
     assert _held(runner) == held
     assert runner.is_running()
@@ -541,13 +561,13 @@ def test_set_network_is_refused_while_a_submission_holds_the_runners_lock(chain)
     with runner._run_lock:
         assert not runner.is_running()
         with pytest.raises(RuntimeError) as refusal:
-            runner.set_network(*AMOY_POX10)
+            _switch(runner, SEPOLIA)
     assert str(refusal.value) == IN_PROGRESS
     assert _held(runner) == held
-    runner.set_network(*AMOY_POX10)
+    _switch(runner, IOTEX)
     assert not runner._run_lock.locked()
     _run(runner)
-    assert chain.log == _expected(AMOY_POX10)
+    assert chain.log == _expected(IOTEX)
 
 
 @pytest.mark.parametrize("name, kind, message", [
@@ -570,21 +590,21 @@ def test_a_provider_that_does_not_answer_leaves_the_runner_on_its_network(chain)
     _run(runner)
     held = _held(runner)
     order = runner.order_id
-    chain.down.add(ECNetwork.BLOXBERG.TESTNET_POX10.RPC_URL)
+    chain.down.add(ECNetwork.BLOXBERG.TESTNET.RPC_URL)
     with pytest.raises(ConnectionError, match="^Failed to connect to Web3 provider.$"):
-        runner.set_network(*TESTNET_POX10)
+        _switch(runner, TESTNET)
     assert _held(runner) == held
     assert runner.order_id == order
     chain.down.clear()
-    runner.set_network(*TESTNET_POX10)
-    assert runner.protocol_contract.address == "0x69A7bEB5Da2d3dA711d52E491D71e51296b08745"
+    _switch(runner, TESTNET)
+    assert runner.protocol_contract.address == "0x692De5b4AB4f782a97CCBf795903824710D4DB71"
 
 
 def test_an_intake_client_is_rebuilt_under_the_key_of_the_network_set_on_a_connected_runner(chain):
     runner = _runner(TESTNET)
     runner.set_public_intake()
     left = runner.ipfs_client
-    runner.set_network(*AMOY)
+    _switch(runner, AMOY)
     assert runner.ipfs_client is not left
     assert runner.ipfs_client.network == "polygon_amoy"
     assert runner.ipfs_client.intake_url == left.intake_url

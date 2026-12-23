@@ -19,13 +19,10 @@ setup(
     install_requires=[
         "web3==7.6.0",
         "eth-typing",
-        "python-dotenv",
-        "tinyec",
         # ML-KEM-768 and ML-KEM-1024 of suite 2 (suite2_kem), the version
         # the Python trustedzone's image pins.
         "cryptography==50.0.2",
         "requests",
-        "pyasn1",
         "pynacl",
         "ckzg==2.0.1"
     ],

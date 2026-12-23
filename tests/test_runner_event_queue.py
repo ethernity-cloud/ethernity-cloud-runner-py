@@ -60,8 +60,9 @@ def _runner(monkeypatch):
     runner.contract = SimpleNamespace(
         protocol_address=POX,
         get_balance=lambda: runner.calls.append("balance") or 100,
-        get_orders_count=lambda: 0,
         get_protocol_address=lambda: POX)
+    runner.verify_protocol = lambda: {}
+    runner.release_contracts = {"image_registry": POX}
     runner.token_contract = SimpleNamespace(functions=SimpleNamespace(
         allowance=lambda owner, spender: SimpleNamespace(call=lambda: 10**30)))
     runner._resolve_storage = lambda: None

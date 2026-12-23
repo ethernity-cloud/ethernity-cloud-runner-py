@@ -37,8 +37,8 @@ from ethernity_cloud_runner_py.session import EthernityCloudSession, SessionErro
 from suite2_reference import hybrid_key_pair, open_envelope
 
 from test_set_network import (  # noqa: F401 (chain is the fixture the cases ask for)
-    AMOY, AMOY_POX10, KEY, ORDER, RESOURCES, REVERTS, SECURELOCK, TRUSTEDZONE_PRIVATE_KEY, WALLET,
-    _called, _entry, _expected, _held, _run, _runner, chain,
+    AMOY, DEPLOYMENTS, IOTEX, KEY, ORDER, RESOURCES, REVERTS, SECURELOCK, TRUSTEDZONE_PRIVATE_KEY, WALLET,
+    _called, _deployment, _entry, _expected, _held, _run, _runner, _switch, chain,
 )
 
 # A second wallet, of a key generated when the module is loaded and compared in no assert.
@@ -67,8 +67,8 @@ def _in_progress(call, instead):
 
 # The two changes of a runner, each with the text of its refusal on POLYGON AMOY.
 SWITCHES = {
-    "set_network": (lambda runner: runner.set_network(*AMOY_POX10),
-                    _in_progress("set_network()", "Use another EthernityCloudRunner for POLYGON AMOY_POX10.")),
+    "set_network": (lambda runner: _switch(runner, IOTEX),
+                    _in_progress("set_network()", "Use another EthernityCloudRunner for IOTEX TESTNET.")),
     "set_private_key": (lambda runner: runner.set_private_key(OTHER_KEY),
                         _in_progress("set_private_key()", "Use another EthernityCloudRunner for another wallet.")),
 }
@@ -101,12 +101,12 @@ def _sends(chain, start=0):
 def _row(network, value):
     """The transaction of a session row `value` on DO_REQUEST at the PoX of `network`."""
     entry = _entry(network)
-    return ("send", entry.RPC_URL, entry.CHAIN_ID, Web3.to_checksum_address(entry.PROTOCOL_ADDRESS),
-            "_addMetadataToRequest", (DO_REQUEST, "etny-si", value))
+    return ("send", entry.RPC_URL, entry.CHAIN_ID, _pox(network), "_addMetadataToRequest",
+            (DO_REQUEST, "etny-si", value))
 
 
 def _pox(network):
-    return Web3.to_checksum_address(_entry(network).PROTOCOL_ADDRESS)
+    return _deployment(network)[0]
 
 
 def _contract_of(entry):
@@ -163,7 +163,7 @@ def test_the_runners_lock_is_made_with_the_runner_and_stays_the_same(chain):
     runner = _runner(AMOY)
     lock = runner._run_lock
     _run(runner)
-    runner.set_network(*AMOY_POX10)
+    _switch(runner, IOTEX)
     runner.set_private_key(KEY)
     runner.connect()
     _open(runner)
@@ -181,7 +181,7 @@ def test_a_submission_leaves_nothing_of_itself_in_the_thread_that_made_it(chain)
     fresh = vars(runner._calling).copy()
     _open(runner)
     runner.attach_session(ORDER)
-    with pytest.raises(ValueError, match="^Unable to find enclave in registry$"):
+    with pytest.raises(RuntimeError, match=f"did not give the newest certified images of {UNREGISTERED} "):
         runner.attach_session(ORDER, UNREGISTERED)
     assert vars(runner._calling) == fresh == {}
     assert runner._run is None
@@ -204,7 +204,7 @@ def test_a_session_stays_in_progress_after_a_later_submission_of_its_runner_fail
         REVERTS if arguments[0] == UNREGISTERED else ["QmSecurelock", "securelock certificate", "QmCompose"])
     runner = _runner(AMOY)
     session = _open(runner)
-    with pytest.raises(ValueError, match="^Unable to find enclave in registry$"):
+    with pytest.raises(RuntimeError, match=f"did not give the newest certified images of {UNREGISTERED} "):
         FAILURES[failure](runner, session)
     assert runner.is_running()
     change, refused = SWITCHES[switch]
@@ -238,15 +238,15 @@ def test_a_submission_that_fails_on_an_idle_runner_leaves_it_idle(chain, failure
     _in_session(chain)
     chain.answers["getLatestImageVersionPublicKey"] = REVERTS
     runner = _runner(AMOY)
-    with pytest.raises(ValueError, match="^Unable to find enclave in registry$"):
+    with pytest.raises(RuntimeError, match=f"did not give the newest certified images of {UNREGISTERED} "):
         if failure == "run_session":
             runner.run_session(RESOURCES, UNREGISTERED, "v3", "code")
         else:
             runner.attach_session(ORDER, UNREGISTERED)
     assert not runner.is_running()
     assert not runner._run_lock.locked()
-    runner.set_network(*AMOY_POX10)
-    assert (runner.network_name, runner.network_type) == AMOY_POX10
+    _switch(runner, IOTEX)
+    assert (runner.network_name, runner.network_type) == IOTEX
 
 
 @EVERY_SWITCH
@@ -338,11 +338,11 @@ def _attach_in_a_thread(runner, outcome):
 def test_an_attach_session_that_waited_for_a_set_network_is_refused_on_the_network_set(chain):
     """The network set holds an order of the same number, a session of the same wallet: the order id was
     given for the network the runner was on, and that other session is not attached."""
-    _in_session(chain, network=AMOY_POX10)
+    _in_session(chain, network=IOTEX)
     runner = _runner(AMOY)
     hold = _Hold(chain, lambda url, method, params: method == "is_connected")
     outcome = {}
-    switch = threading.Thread(target=lambda: runner.set_network(*AMOY_POX10))
+    switch = threading.Thread(target=lambda: _switch(runner, IOTEX))
     attach = _attach_in_a_thread(runner, outcome)
     switch.start()
     try:
@@ -355,10 +355,10 @@ def test_an_attach_session_that_waited_for_a_set_network_is_refused_on_the_netwo
         switch.join(10)
         attach.join(10)
     assert waiting
-    assert (runner.network_name, runner.network_type) == AMOY_POX10
+    assert (runner.network_name, runner.network_type) == IOTEX
     assert list(outcome) == ["raised"]
     assert type(outcome["raised"]) is RuntimeError
-    assert str(outcome["raised"]) == _waited_for_a_change(AMOY_POX10, WALLET)
+    assert str(outcome["raised"]) == _waited_for_a_change(IOTEX, WALLET)
     # Nothing was read for the attachment or sent, and the runner holds no handle and is idle.
     assert chain.log == []
     assert runner._sessions == []
@@ -458,7 +458,7 @@ def test_a_set_network_during_a_connect_is_refused_and_the_runner_stays_whole(ch
     try:
         assert reached.wait(10)
         with pytest.raises(RuntimeError) as refusal:
-            runner.set_network(*AMOY_POX10)
+            _switch(runner, IOTEX)
     finally:
         go.set()
         connecting.join(10)
@@ -476,7 +476,7 @@ def test_a_handle_sends_and_reads_through_the_contract_it_was_made_with(chain):
     _in_session(chain)
     runner = _runner(AMOY)
     session = _open(runner)
-    runner._hold_contract(runner._protocol_contract(*AMOY_POX10, Account.from_key(OTHER_KEY)))
+    runner._hold_contract(runner._protocol_contract(*IOTEX, Account.from_key(OTHER_KEY), DEPLOYMENTS[IOTEX]))
     mark = len(chain.log)
     del chain.wallets[:]
     assert session.is_running()
@@ -528,7 +528,7 @@ def _left_closed(runner):
 
 
 def _moved_to_another_network(runner):
-    runner.set_network(*AMOY_POX10)
+    _switch(runner, IOTEX)
     runner.set_private_key(KEY)
     runner.set_storage_ipfs("http://kubo.invalid:5001/api/v0", "writer-token")
     runner.connect()
@@ -608,7 +608,7 @@ def test_the_contract_of_a_closed_runner_sends_nothing(chain):
 
 
 @pytest.mark.parametrize("switch, reason", [
-    ("set_network", "The runner was moved to POLYGON AMOY_POX10 with set_network()"),
+    ("set_network", "The runner was moved to IOTEX TESTNET with set_network()"),
     ("set_private_key", "The runner was given another wallet with set_private_key()"),
 ])
 def test_the_contract_a_change_leaves_sends_nothing(chain, switch, reason):
@@ -684,7 +684,7 @@ def test_a_contract_retired_between_the_signature_and_the_send_does_not_send(cha
 # ---- the thread of a run close() ended ----
 
 NEXT_CALLS = {
-    "set_network()": lambda runner: runner.set_network(*AMOY_POX10),
+    "set_network()": lambda runner: _switch(runner, IOTEX),
     "set_private_key()": lambda runner: runner.set_private_key(KEY),
     "connect()": lambda runner: runner.connect(),
     "run()": lambda runner: runner.run(RESOURCES, SECURELOCK, "v3", "code"),
@@ -723,7 +723,7 @@ def test_the_calls_after_close_are_refused_while_the_closed_runs_thread_is_at_wo
     del chain.log[:]
     _moved_to_another_network(runner)
     _run(runner)
-    assert chain.log == _expected(AMOY_POX10)
+    assert chain.log == _expected(IOTEX)
 
 
 @pytest.mark.parametrize("call", list(NEXT_CALLS))
@@ -754,19 +754,19 @@ def test_a_call_after_close_waits_for_the_closed_runs_thread_within_the_bound(ch
     assert _sends(chain) == []
 
 
-@pytest.mark.parametrize("held_at", ["_getOrdersCount", "allowance"])
+@pytest.mark.parametrize("held_at", ["reservationBrokerAddress", "allowance"])
 def test_a_closed_runs_thread_sends_nothing_through_a_contract_the_runner_holds_later(chain, held_at):
     """What the runner would hold were a connect() on another network taken while the thread is at work: the
-    thread goes on from its read, stops at its next check (the read of the order count is followed by the
-    enclave's registry entry, which a run that has ended does not read) or at its next send (the allowance
-    read is followed by the approval), and sends and reads nothing."""
+    thread goes on from its read, stops at its next check (the last read of the PoX's check is followed by
+    the enclave's registry entry, which a run that has ended does not read) or at its next send (the
+    allowance read is followed by the approval), and sends and reads nothing."""
     runner = _runner(AMOY)
     thread, hold = _held_run(chain, runner, _read_of(held_at))
     try:
         runner.close()
         signer = Account.from_key(KEY)
         runner.signer, runner.running = signer, True
-        runner._hold_contract(runner._protocol_contract(*AMOY_POX10, signer))
+        runner._hold_contract(runner._protocol_contract(*IOTEX, signer, DEPLOYMENTS[IOTEX]))
         mark = len(chain.log)
     finally:
         hold.release()
@@ -802,7 +802,7 @@ def test_a_session_submission_the_runner_was_closed_during_sends_nothing(chain, 
         runner.close()
         signer = Account.from_key(KEY)
         runner.signer = signer
-        runner._hold_contract(runner._protocol_contract(*AMOY_POX10, signer))
+        runner._hold_contract(runner._protocol_contract(*IOTEX, signer, DEPLOYMENTS[IOTEX]))
     finally:
         hold.release()
         thread.join(10)
@@ -846,5 +846,5 @@ def test_an_attachment_the_runner_was_closed_during_returns_no_handle(chain):
     assert not runner._run_lock.locked()
     assert not runner.is_running()
     # The runner takes a change at once: nothing of the attachment is in progress.
-    runner.set_network(*AMOY_POX10)
-    assert (runner.network_name, runner.network_type) == AMOY_POX10
+    _switch(runner, IOTEX)
+    assert (runner.network_name, runner.network_type) == IOTEX

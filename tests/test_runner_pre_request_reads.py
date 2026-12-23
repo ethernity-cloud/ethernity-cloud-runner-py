@@ -28,7 +28,6 @@ WALLET = "0x" + "11" * 20
 TX = "0x" + "ab" * 32
 TESTNET_TOKEN = ECNetwork.BLOXBERG.TESTNET.TOKEN_ADDRESS
 TESTNET_PROTOCOL = ECNetwork.BLOXBERG.TESTNET.PROTOCOL_ADDRESS
-MAINNET_TOKEN = ECNetwork.BLOXBERG.MAINNET.TOKEN_ADDRESS
 ESCROW = 5
 RESOURCES = {"taskPrice": ESCROW, "cpu": 1, "memory": 1, "storage": 40,
              "bandwidth": 1, "duration": 1, "validators": 1}
@@ -132,13 +131,6 @@ def test_a_balance_read_the_node_refuses_names_the_nodes_message():
         f"could not read the tETNY balance of {WALLET} at {TESTNET_TOKEN}: header not found")
 
 
-def test_a_failed_balance_read_names_the_networks_token():
-    with pytest.raises(RuntimeError) as failure:
-        _contract(_answers(DROPPED), "MAINNET").get_balance()
-    assert str(failure.value) == (
-        f"could not read the ETNY balance of {WALLET} at {MAINNET_TOKEN}: Failed to fetch")
-
-
 # EthernityCloudRunner._check_balance
 
 def test_the_balance_check_raises_a_failed_reads_error_as_it_is(monkeypatch):
@@ -155,14 +147,6 @@ def test_a_failed_balance_read_draws_no_faucet(monkeypatch):
     runner = _runner(monkeypatch, _contract(_answers(DROPPED, DROPPED, DROPPED)))
     with pytest.raises(RuntimeError):
         runner._check_balance()
-    assert runner.contract.calls == []
-
-
-def test_a_failed_balance_read_on_the_mainnet_does_not_report_an_unfunded_wallet(monkeypatch):
-    runner = _runner(monkeypatch, _contract(_answers(DROPPED, DROPPED, DROPPED), "MAINNET"))
-    with pytest.raises(RuntimeError) as failure:
-        runner._check_balance()
-    assert "Insufficient" not in str(failure.value)
     assert runner.contract.calls == []
 
 
@@ -191,12 +175,6 @@ def test_the_faucet_is_drawn_on_a_read_that_answered_an_empty_wallet(monkeypatch
     runner._check_balance()
     assert runner.contract.calls == [("faucet",)]
     assert runner.sleeps == [PRE_REQUEST_READ_RETRY_SECONDS] * 2
-
-
-def test_an_unfunded_mainnet_wallet_is_reported_on_a_read_that_answered(monkeypatch):
-    runner = _runner(monkeypatch, _contract(_answers(Web3.to_wei(ESCROW - 1, "ether")), "MAINNET"))
-    with pytest.raises(ValueError, match="Insufficient wallet balance. Required: 5, Available: 4"):
-        runner._check_balance()
 
 
 def test_a_failed_balance_read_refuses_the_request_with_the_cause(monkeypatch):

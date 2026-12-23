@@ -12,7 +12,9 @@ D306).
   name the suite of the digit less 2, a session with `s:`; any other first
   bytes name suite 1 and no session. The bytes are compared as they stand.
 - raw_cid_digest gives the SHA-256 digest a CIDv1 of one raw block names (the
-  challenge CID), the digest a payload's and an input's seal is bound to.
+  challenge CID), the digest a payload's and an input's seal is bound to,
+  for a CID in its canonical spelling alone (challenge-binding.json
+  rule.cidForm).
 """
 
 import base64
@@ -24,8 +26,9 @@ PREFIX = f"v{SUITE + 2}"
 SESSION_PREFIX = f"{PREFIX}s"
 IMAGE_PREFIX = "v3"
 # A CIDv1 of one raw block with a SHA-256 digest in lower-case base32: b and
-# the base32 of 0x01 0x55 0x12 0x20 and the 32-byte digest.
-RAW_CID_FORM = re.compile(r"bafkrei[a-z2-7]{52}")
+# the base32 of 0x01 0x55 0x12 0x20 and the 32-byte digest, 59 characters,
+# the two bits of the last character beyond the 36 bytes 0.
+RAW_CID_FORM = re.compile(r"bafkrei[a-z2-7]{51}[aeimquy4]")
 RAW_CID_PREFIX = bytes([0x01, 0x55, 0x12, 0x20])
 
 
@@ -53,8 +56,11 @@ def input_string(cid: str, checksum: str, session: bool) -> str:
 
 def raw_cid_digest(cid: str) -> Optional[bytes]:
     """The SHA-256 digest the CIDv1 of one raw block `cid` names, or None for
-    a text of another form."""
+    a text of another form or spelling: the bytes it decodes to, encoded
+    again, are the text."""
     if not RAW_CID_FORM.fullmatch(cid):
         return None
     decoded = base64.b32decode(cid[1:].upper() + "=" * (-len(cid[1:]) % 8))
-    return decoded[4:36] if decoded[:4] == RAW_CID_PREFIX else None
+    if decoded[:4] != RAW_CID_PREFIX or "b" + base64.b32encode(decoded).decode("ascii").lower().rstrip("=") != cid:
+        return None
+    return decoded[4:36]

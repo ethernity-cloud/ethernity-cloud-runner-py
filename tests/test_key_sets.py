@@ -12,7 +12,7 @@ import pytest
 from eth_utils import function_abi_to_4byte_selector
 
 from ethernity_cloud_runner_py import key_sets
-from ethernity_cloud_runner_py.contract.abi.imageRegistryAbi import contract as registry_abi
+from ethernity_cloud_runner_py.contract.abi.poxAbi import REGISTRY_ABI
 from ethernity_cloud_runner_py.contract.abi.keySetAbi import (APPROVALS_ABI, KEY_STORE_ABI, POX_APPROVALS_ABI,
                                                              VALIDATOR_REGISTRY_ABI)
 from ethernity_cloud_runner_py.key_sets import (ChainKeySetReads, KeySet, KeySetRefused, image_refusal,
@@ -49,7 +49,7 @@ def test_the_registry_views_are_the_files_selectors():
     selectors = {view["signature"]: view["selector"] for view in key_set_spec()["registry"]["views"]}
     entries = {entry["signature"]: entry.get("selector", entry.get("value"))
                for entry in spec("abi-selectors.json")["entries"]}
-    by_name = {entry["name"]: entry for entry in registry_abi["abi"] if entry.get("type") == "function"}
+    by_name = {entry["name"]: entry for entry in REGISTRY_ABI if entry.get("type") == "function"}
     for name in ("imageKeySet", "trustedZoneImageKeySet", "getImageSession", "getTrustedZoneImageSession",
                  "getLatestImageVersionPublicKey", "getLatestTrustedZoneImageCertPublicKey"):
         entry = by_name[name]
@@ -254,7 +254,9 @@ def test_an_unsafe_run_reads_no_session_and_no_record_and_holds_values_to_k1_to_
     assert runner.status == ECStatus.SUCCESS
     assert runner.trustedzone_key_set == KeySet(1, TRUSTEDZONE_PUBLIC_KEY)
     read = [step[3] for step in chain.log if step[0] == "read"]
-    assert "getImageSession" not in read and "identityKey" not in read and "approvalsAddress" not in read
+    # approvalsAddress is read once, by the check of the PoX before the images.
+    assert "getImageSession" not in read and "identityKey" not in read and read.count("approvalsAddress") == 1
+    assert read.index("approvalsAddress") < read.index("imageKeySet")
     chain.answers.update({"imageKeySet": [SECURELOCK_KEY_SET[:6] + b"\x00\x00\x00\x00" + SECURELOCK_KEY_SET[10:]]})
     del chain.log[:]
     runner.run(RESOURCES, f"{SECURELOCK}-unsafe", "v3", "code")

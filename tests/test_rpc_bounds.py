@@ -32,7 +32,10 @@ from ethernity_cloud_runner_py.rpc import RPC_CONNECT_RETRIES, RPC_REQUEST_MAX_S
 from ethernity_cloud_runner_py.runner import CHAIN_POLL_SECONDS, RUN_END_WAIT_SECONDS, EthernityCloudRunner
 from ethernity_cloud_runner_py.session import EthernityCloudSession
 
-from test_set_network import AMOY, ORDER, _runner, chain  # noqa: F401 (chain is the fixture a case asks for)
+from test_set_network import (  # noqa: F401 (chain is the fixture a case asks for)
+    AMOY, DEPLOYMENTS, ORDER, REGISTRY, _runner, _switch, chain)
+
+GIVEN = DEPLOYMENTS[AMOY]
 
 SIGNER = Account.from_key("0x" + "11" * 32)
 TX = "0x" + "ab" * 32
@@ -40,7 +43,8 @@ NOT_ANSWERED = requests.exceptions.ReadTimeout("Read timed out. (read timeout=10
 
 
 def _contracts():
-    return (protocolContract(SIGNER, *AMOY), ESRContract(*AMOY), ImageRegistryContract(*AMOY))
+    return (protocolContract(SIGNER, *AMOY, contracts=GIVEN), ESRContract(*AMOY),
+            ImageRegistryContract(*AMOY, REGISTRY))
 
 
 # ---- the providers ----
@@ -87,11 +91,13 @@ def hanging_rpc(monkeypatch):
 
 
 READS = {
-    "the protocol contract": lambda kwargs: protocolContract(SIGNER, *AMOY, request_kwargs=kwargs).get_orders_count(),
+    "the protocol contract": lambda kwargs: protocolContract(
+        SIGNER, *AMOY, request_kwargs=kwargs, contracts=GIVEN).token_contract.functions.balanceOf(
+        SIGNER.address).call(),
     "the Enclave State Registry": lambda kwargs: ESRContract(*AMOY, request_kwargs=kwargs).get_state(
         SIGNER.address, "counter"),
-    "the image registry": lambda kwargs: ImageRegistryContract(*AMOY, request_kwargs=kwargs).get_enclave_details_v3(
-        "ecld-pynithy-amoy", "v3"),
+    "the image registry": lambda kwargs: ImageRegistryContract(
+        *AMOY, REGISTRY, request_kwargs=kwargs).get_enclave_details_v3("ecld-pynithy-amoy-pox20"),
 }
 
 
@@ -142,9 +148,9 @@ def test_a_provider_keeps_the_chain_id_and_asks_every_other_request_each_time(an
     """web3 asks eth_chainId before every eth_call; the provider asks it at its first call (and once more, as
     web3 sets up its cache) and keeps the answer, while web3_clientVersion, the question whether the RPC
     answers, is asked each time."""
-    contract = protocolContract(SIGNER, *AMOY)
+    contract = protocolContract(SIGNER, *AMOY, contracts=GIVEN)
     for _ in range(5):
-        assert contract.get_orders_count() == 0
+        assert contract.pox_contract.functions._getDORequestsCount().call() == 0
     for _ in range(3):
         assert contract.get_provider().is_connected() is True
     assert answering_rpc.count("eth_call") == 5
@@ -162,7 +168,7 @@ def short_questions(monkeypatch):
 
 
 def _keyed(network=AMOY):
-    runner = EthernityCloudRunner(*network)
+    runner = EthernityCloudRunner(*network, contracts=DEPLOYMENTS.get(network))
     runner.set_private_key("0x" + "11" * 32)
     return runner
 
@@ -171,7 +177,7 @@ QUESTIONS = {
     "connect()": lambda runner: runner.connect(),
     # A connected runner moved to POLYGON AMOY; the stand-in is the contract it holds.
     "set_network()": lambda runner: (setattr(runner, "contract", SimpleNamespace()),
-                                     runner.set_network(*AMOY)),
+                                     _switch(runner, AMOY)),
 }
 
 
@@ -259,7 +265,7 @@ class _Flaky(BaseProvider):
 
 
 def test_the_image_registry_read_is_made_again_after_a_read_the_rpc_did_not_answer():
-    registry = ImageRegistryContract(*AMOY)
+    registry = ImageRegistryContract(*AMOY, REGISTRY)
     flaky = _Flaky("0x" + encode(["string", "string", "string"], ["QmImage", "certificate", "QmCompose"]).hex())
     registry.provider.provider = flaky
     runner = EthernityCloudRunner(*AMOY)

@@ -1,187 +1,98 @@
-"""The network table, held by value: every network name and type
-EthernityCloudRunner takes, every field of every ECNetwork entry, the esrAbi
+"""The network table, held by value: the PoX 2.0 networks alone, every field
+of every ECNetwork entry, the PoX and the token of the bloxberg testnet's
+deployment, None on every other entry, the figures held to pox-smart-contract-
+litvm at SPEC_COMMIT (result-fields.json v6.run, contract-blocks.json
+networks and readingDepth), the default trustedzones, the words of the PoX
+1.x networks, a deployment's contracts given to the runner, the esrAbi
 address table, ipfs.INTAKE_NETWORKS and what the runner derives from an entry
-(its intake key, is_mainnet, is_unsafe, escrow_needs_allowance,
-token_has_faucet, its default trustedzone and its Enclave State Registry). An
-identifier or a value of a published network that changes fails here. No
-chain: the runners are constructed without a key or a connection."""
+(its intake key, is_unsafe, its default trustedzone and its Enclave State
+Registry). No chain: the runners are constructed without a key, and the ones
+that connect have a provider that answers nothing."""
 import pytest
+from web3 import Web3
 
 from ethernity_cloud_runner_py import ipfs
 from ethernity_cloud_runner_py.contract.abi.esrAbi import contract as esr_abi
 from ethernity_cloud_runner_py.contract.operation.esrContract import ESRContract
-from ethernity_cloud_runner_py.enums import ECNetwork, UNSAFE_NETWORK_SUFFIX, UNSAFE_TRUSTEDZONE_SUFFIX
+from ethernity_cloud_runner_py.contract.operation.protocolContract import deployment
+from ethernity_cloud_runner_py.enums import (ECNetwork, POX10_NETWORKS, POX10_PACKAGE, UNSAFE_NETWORK_SUFFIX,
+                                             UNSAFE_TRUSTEDZONE_SUFFIX, network_entry)
 from ethernity_cloud_runner_py.runner import EthernityCloudRunner
+from litvm_spec import SPEC_COMMIT, spec_or_skip
 
 # The network names and, under each, its types, in the order ECNetwork defines them.
 NETWORKS = {
-    "BLOXBERG": ["TESTNET", "TESTNET_UNSAFE", "MAINNET", "TESTNET_POX10"],
-    "POLYGON": ["MAINNET", "AMOY", "AMOY_UNSAFE", "AMOY_POX10"],
+    "BLOXBERG": ["TESTNET", "TESTNET_UNSAFE"],
+    "POLYGON": ["AMOY", "AMOY_UNSAFE"],
     "IOTEX": ["TESTNET"],
     "ETHEREUM": ["SEPOLIA", "SEPOLIA_UNSAFE"],
     "LITVM": ["LITEFORGE", "LITEFORGE_UNSAFE"],
 }
-
-# The fields every entry holds with one value.
-EVERY_ENTRY = {"TASK_EXECUTION_PRICE_DEFAULT": 1, "NETWORK_FEE": 5, "ENCLAVE_FEE": 10}
-# Chain 8995, which sends at a fixed gas price, as the bloxberg entries hold it.
-BLOXBERG_CHAIN = {
-    "RPC_URL": "https://bloxberg.ethernity.cloud", "CHAIN_ID": 8995, "MIDDLEWARE": "POA", "BLOCK_TIME": 5,
-    "MINIMUM_GAS_AT_START": 100000000000, "GAS_PRICE_MEASURE": "wei", "EIP1559": False,
-    "GAS_PRICE": 2000000, "GAS_LIMIT": 2000000, "MAX_FEE_PER_GAS": 0, "MAX_PRIORITY_FEE_PER_GAS": 0,
-    "REWARD_TYPE": 1,
-}
-# Chain 80002 as the Polygon Amoy entries hold it.
-AMOY_CHAIN = {
-    "RPC_URL": "https://polygon-amoy-bor-rpc.publicnode.com", "RPC_DELAY": 200, "CHAIN_ID": 80002,
-    "MIDDLEWARE": "POA", "BLOCK_TIME": 2, "MINIMUM_GAS_AT_START": 100000000000000000,
-    "GAS_PRICE_MEASURE": "gwei", "EIP1559": True, "GAS_PRICE": 0, "GAS_LIMIT": 0,
-    "MAX_FEE_PER_GAS": 500, "MAX_PRIORITY_FEE_PER_GAS": 32, "REWARD_TYPE": 1,
-}
+# The PoX and the token of the bloxberg testnet's PoX 2.0 deployment of 2026-12-22.
+BLOXBERG_POX = "0x692De5b4AB4f782a97CCBf795903824710D4DB71"
+BLOXBERG_TOKEN = "0x02882F03097fE8cD31afbdFbB5D72a498B41112c"
 
 BLOXBERG_TESTNET = {
-    **EVERY_ENTRY, **BLOXBERG_CHAIN, "RPC_DELAY": 0,
-    "IMAGE_REGISTRY_CONTRACT_ADDRESS": "0xa372a6e1Eb7Fcf343AF6b91E809b900C55001CD1",
-    "PROTOCOL_ADDRESS": "0x830c781F0352050343211B6BFA83600B3e77647C",
-    "TOKEN_ADDRESS": "0x02882F03097fE8cD31afbdFbB5D72a498B41112c",
-    "HEARTBEAT_CONTRACT_ADDRESS": "0x9B105aefF69Cd26050798d575db17ffc2eAC4E4d",
-    "TOKEN_NAME": "tETNY",
-    "INTEGRATION_TEST_IMAGE": "etny-pynithy-testnet",
-    "TRUSTEDZONE_IMAGE": "etny-pynithy-testnet",
-}
-BLOXBERG_MAINNET = {
-    **EVERY_ENTRY, **BLOXBERG_CHAIN, "RPC_DELAY": 200,
-    "IMAGE_REGISTRY_CONTRACT_ADDRESS": "0x15D73a742529C3fb11f3FA32EF7f0CC3870ACA31",
-    "PROTOCOL_ADDRESS": "0x549A6E06BB2084100148D50F51CF77a3436C3Ae7",
-    "TOKEN_ADDRESS": "0x549A6E06BB2084100148D50F51CF77a3436C3Ae7",
-    "HEARTBEAT_CONTRACT_ADDRESS": "0x5c190f7253930C473822AcDED40B2eF1936B4075",
-    "TOKEN_NAME": "ETNY",
-    "INTEGRATION_TEST_IMAGE": "etny-pynithy",
-    "TRUSTEDZONE_IMAGE": "etny-pynithy",
-}
-BLOXBERG_TESTNET_POX10 = {
-    **EVERY_ENTRY, **BLOXBERG_CHAIN, "RPC_DELAY": 200,
-    "IMAGE_REGISTRY_CONTRACT_ADDRESS": "0x7dBC1b591cc3b7136D863bc7430C6Db50E929665",
-    "PROTOCOL_ADDRESS": "0x69A7bEB5Da2d3dA711d52E491D71e51296b08745",
-    "TOKEN_ADDRESS": "0x69A7bEB5Da2d3dA711d52E491D71e51296b08745",
-    "HEARTBEAT_CONTRACT_ADDRESS": "0x4426C87484038F9B720a6012A1191DA73bDa0ad3",
-    "TOKEN_NAME": "tE10",
-    "TOKEN_FAUCET": False,
-    "INTEGRATION_TEST_IMAGE": "etny-pynithy-testnet-pox10",
-    "TRUSTEDZONE_IMAGE": "etny-pynithy-testnet-pox10",
-    "TRUSTEDZONES": ("etny-pynithy-testnet-pox10", "etny-nodenithy-testnet-pox10"),
-}
-POLYGON_MAINNET = {
-    **EVERY_ENTRY,
-    "IMAGE_REGISTRY_CONTRACT_ADDRESS": "0x689f3806874d3c8A973f419a4eB24e6fBA7E830F",
-    "PROTOCOL_ADDRESS": "0x439945BE73fD86fcC172179021991E96Beff3Cc4",
-    "TOKEN_ADDRESS": "0xc6920888988cAcEeA7ACCA0c96f2D65b05eE22Ba",
-    "HEARTBEAT_CONTRACT_ADDRESS": "0x2baddae93fdb8fae61a60587b789f27bf407406f",
-    "TOKEN_NAME": "ECLD",
-    "RPC_URL": "https://polygon-bor-rpc.publicnode.com", "RPC_DELAY": 10, "CHAIN_ID": 137,
-    "MIDDLEWARE": "POA", "BLOCK_TIME": 2, "MINIMUM_GAS_AT_START": 100000000000000000,
-    "GAS_PRICE_MEASURE": "gwei", "EIP1559": True, "GAS_PRICE": 0, "GAS_LIMIT": 0,
-    "MAX_FEE_PER_GAS": 500, "MAX_PRIORITY_FEE_PER_GAS": 32, "REWARD_TYPE": 1,
-    "INTEGRATION_TEST_IMAGE": "ecld-pynithy",
-    "TRUSTEDZONE_IMAGE": "ecld-pynithy",
+    "PROTOCOL_ADDRESS": BLOXBERG_POX, "TOKEN_ADDRESS": BLOXBERG_TOKEN, "TOKEN_NAME": "tETNY",
+    "RPC_URL": "https://bloxberg.ethernity.cloud", "CHAIN_ID": 8995, "MIDDLEWARE": "POA", "BLOCK_TIME": 5,
+    "GAS_PRICE_MEASURE": "wei", "EIP1559": False, "GAS_PRICE": 2000000, "MAX_FEE_PER_GAS": 0,
+    "MAX_PRIORITY_FEE_PER_GAS": 0, "TRUSTEDZONE_IMAGE": "etny-pynithy-testnet-pox20",
+    "SPEC_NAME": "bloxberg_testnet", "CONTRACT_BLOCKS": "own", "RUN_ALLOWANCE": (600, 10), "READING_DEPTH": 8,
 }
 POLYGON_AMOY = {
-    **EVERY_ENTRY, **AMOY_CHAIN,
-    "IMAGE_REGISTRY_CONTRACT_ADDRESS": "0x0C0f52ebd72cd2d2cBe94F385c9e23cec528b706",
-    "PROTOCOL_ADDRESS": "0xd1182deA61CDa785C320cdBE5888EaC4178cAAF2",
-    "TOKEN_ADDRESS": "0x9927809B61122B2af3f3b3A3303875e0687b8eE3",
-    "HEARTBEAT_CONTRACT_ADDRESS": "0x2E27677fb67531eb09134fE331C27899f87ADe10",
-    "TOKEN_NAME": "tECLD",
-    "TOKEN_FAUCET_BELOW": 100,
-    "INTEGRATION_TEST_IMAGE": "ecld-pynithy-amoy",
-    "TRUSTEDZONE_IMAGE": "ecld-pynithy-amoy",
-}
-POLYGON_AMOY_POX10 = {
-    **EVERY_ENTRY, **AMOY_CHAIN,
-    "IMAGE_REGISTRY_CONTRACT_ADDRESS": "0xa2EE2a9118d0011AF05a6196c862D37d8c29F8eC",
-    "PROTOCOL_ADDRESS": "0x9Aad82557c84c11C4031382d8Bf2cacF8f256a02",
-    "TOKEN_ADDRESS": "0x9927809B61122B2af3f3b3A3303875e0687b8eE3",
-    "HEARTBEAT_CONTRACT_ADDRESS": "0x937F74419E31c1200e86B6D2439D9f12b3Fa12c9",
-    "TOKEN_NAME": "tECLD",
-    "TOKEN_FAUCET_BELOW": 100,
-    "INTEGRATION_TEST_IMAGE": "ecld-pynithy-amoy-pox10",
-    "TRUSTEDZONE_IMAGE": "ecld-pynithy-amoy-pox10",
-    "TRUSTEDZONES": ("ecld-pynithy-amoy-pox10", "ecld-nodenithy-amoy-pox10"),
+    "PROTOCOL_ADDRESS": None, "TOKEN_ADDRESS": None, "TOKEN_NAME": "tECLD", "TOKEN_FAUCET_BELOW": 100,
+    "RPC_URL": "https://polygon-amoy-bor-rpc.publicnode.com", "CHAIN_ID": 80002, "MIDDLEWARE": "POA",
+    "BLOCK_TIME": 2, "GAS_PRICE_MEASURE": "gwei", "EIP1559": True, "GAS_PRICE": 0, "MAX_FEE_PER_GAS": 500,
+    "MAX_PRIORITY_FEE_PER_GAS": 32, "TRUSTEDZONE_IMAGE": "ecld-pynithy-amoy-pox20", "SPEC_NAME": "amoy",
+    "CONTRACT_BLOCKS": "own", "RUN_ALLOWANCE": (360, 180), "READING_DEPTH": "finalized",
 }
 IOTEX_TESTNET = {
-    **EVERY_ENTRY,
-    "IMAGE_REGISTRY_CONTRACT_ADDRESS": "0xa7467A6391816be9367a1cC52E0ef0c15FfE3cCC",
-    "PROTOCOL_ADDRESS": "0xD56385A97413Ed80E28B1b54A193b98F2C49c975",
-    "TOKEN_ADDRESS": "0x95Aa17fCFaAB75e8ed7d7DF218045795dCeB9c50",
-    "HEARTBEAT_CONTRACT_ADDRESS": "0x379456B819f61eF775B0Fd80Cf1DbE47399eB6F7",
-    "TOKEN_NAME": "tECLD",
-    "RPC_URL": "https://babel-api.testnet.iotex.io", "RPC_DELAY": 200, "CHAIN_ID": 4690,
-    "MIDDLEWARE": None, "BLOCK_TIME": 5, "MINIMUM_GAS_AT_START": 5000000000000000000,
-    "GAS_PRICE_MEASURE": "gwei", "EIP1559": True, "GAS_PRICE": 0, "GAS_LIMIT": 0,
-    "MAX_FEE_PER_GAS": 1500, "MAX_PRIORITY_FEE_PER_GAS": 1, "REWARD_TYPE": 2,
-    "INTEGRATION_TEST_IMAGE": "ecld-pynithy-iotex-testnet",
-    "TRUSTEDZONE_IMAGE": "ecld-pynithy-iotex-testnet",
+    "PROTOCOL_ADDRESS": None, "TOKEN_ADDRESS": None, "TOKEN_NAME": "tECLD",
+    "RPC_URL": "https://babel-api.testnet.iotex.io", "CHAIN_ID": 4690, "MIDDLEWARE": None, "BLOCK_TIME": 5,
+    "GAS_PRICE_MEASURE": "gwei", "EIP1559": True, "GAS_PRICE": 0, "MAX_FEE_PER_GAS": 1500,
+    "MAX_PRIORITY_FEE_PER_GAS": 1, "TRUSTEDZONE_IMAGE": "ecld-pynithy-iotex-testnet-pox20", "SPEC_NAME": None,
+    "CONTRACT_BLOCKS": "own", "RUN_ALLOWANCE": (360, 0), "READING_DEPTH": "finalized",
 }
 ETHEREUM_SEPOLIA = {
-    **EVERY_ENTRY,
-    "IMAGE_REGISTRY_CONTRACT_ADDRESS": "0xa7E43a269E3307cf9d246b07df2B89CAA1b4C42F",
-    "PROTOCOL_ADDRESS": "0x798975F9FdD90A21Cb11Ac26F1377e1542c58f9c",
-    "TOKEN_ADDRESS": "0x2E27677fb67531eb09134fE331C27899f87ADe10",
-    "HEARTBEAT_CONTRACT_ADDRESS": "0x6D7F920958dfb9a13729723C1007b04eB7950E58",
-    "TOKEN_NAME": "tECLD",
-    "RPC_URL": "https://ethereum-sepolia-rpc.publicnode.com", "RPC_DELAY": 200, "CHAIN_ID": 11155111,
-    "MIDDLEWARE": None, "BLOCK_TIME": 30, "MINIMUM_GAS_AT_START": 200000000000000000,
-    "GAS_PRICE_MEASURE": "gwei", "EIP1559": True, "GAS_PRICE": 0, "GAS_LIMIT": 0,
-    "MAX_FEE_PER_GAS": 15, "MAX_PRIORITY_FEE_PER_GAS": 1, "REWARD_TYPE": 2,
-    "INTEGRATION_TEST_IMAGE": "ecld-pynithy-ethereum-sepolia",
-    "TRUSTEDZONE_IMAGE": "ecld-pynithy-ethereum-sepolia",
+    "PROTOCOL_ADDRESS": None, "TOKEN_ADDRESS": None, "TOKEN_NAME": "tECLD",
+    "RPC_URL": "https://ethereum-sepolia-rpc.publicnode.com", "CHAIN_ID": 11155111, "MIDDLEWARE": None,
+    "BLOCK_TIME": 30, "GAS_PRICE_MEASURE": "gwei", "EIP1559": True, "GAS_PRICE": 0, "MAX_FEE_PER_GAS": 15,
+    "MAX_PRIORITY_FEE_PER_GAS": 1, "TRUSTEDZONE_IMAGE": "ecld-pynithy-ethereum-sepolia-pox20",
+    "SPEC_NAME": "sepolia", "CONTRACT_BLOCKS": "own", "RUN_ALLOWANCE": (360, 20), "READING_DEPTH": "finalized",
 }
 LITVM_LITEFORGE = {
-    **EVERY_ENTRY,
-    "IMAGE_REGISTRY_CONTRACT_ADDRESS": "0xAf8Ce29103E1f59feDD49688ff070Ffc2346AF1D",
-    "PROTOCOL_ADDRESS": "0xE35991de1f2A435e29E70406FA2781b1AffCb168",
-    "TOKEN_ADDRESS": "0x95Aa17fCFaAB75e8ed7d7DF218045795dCeB9c50",
-    "HEARTBEAT_CONTRACT_ADDRESS": "0x6D7F920958dfb9a13729723C1007b04eB7950E58",
-    "TOKEN_NAME": "tECLD",
-    "RPC_URL": "https://rpc.testnet.liteforge.zeeve.net/", "RPC_DELAY": 200, "CHAIN_ID": 4441,
-    "MIDDLEWARE": None, "BLOCK_TIME": 1, "MINIMUM_GAS_AT_START": 200000000000000000,
-    "GAS_PRICE_MEASURE": "gwei", "EIP1559": True, "GAS_PRICE": 0, "GAS_LIMIT": 0,
-    "MAX_FEE_PER_GAS": 2, "MAX_PRIORITY_FEE_PER_GAS": 0, "REWARD_TYPE": 2,
-    "INTEGRATION_TEST_IMAGE": "ecld-pynithy-litvm-testnet",
-    "TRUSTEDZONE_IMAGE": "ecld-pynithy-litvm-testnet",
+    "PROTOCOL_ADDRESS": None, "TOKEN_ADDRESS": None, "TOKEN_NAME": "tECLD",
+    "RPC_URL": "https://rpc.testnet.liteforge.zeeve.net/", "CHAIN_ID": 4441, "MIDDLEWARE": None, "BLOCK_TIME": 1,
+    "GAS_PRICE_MEASURE": "gwei", "EIP1559": True, "GAS_PRICE": 0, "MAX_FEE_PER_GAS": 2,
+    "MAX_PRIORITY_FEE_PER_GAS": 0, "TRUSTEDZONE_IMAGE": "ecld-pynithy-litvm-testnet-pox20",
+    "SPEC_NAME": "litvm_liteforge", "CONTRACT_BLOCKS": "parent", "RUN_ALLOWANCE": (360, 0), "READING_DEPTH": 8,
 }
 
 
-def _with_images(entry, image):
-    """`entry` with `image` as its integration test image and its trustedzone."""
-    return {**entry, "INTEGRATION_TEST_IMAGE": image, "TRUSTEDZONE_IMAGE": image}
+def _twin(entry, **changes):
+    """An -unsafe twin's fields: its chain's, with its own trustedzone."""
+    return dict(entry, TRUSTEDZONE_IMAGE=entry["TRUSTEDZONE_IMAGE"] + "-unsafe", **changes)
 
 
-# Every field of every entry.
 TABLE = {
     ("BLOXBERG", "TESTNET"): BLOXBERG_TESTNET,
-    ("BLOXBERG", "TESTNET_UNSAFE"): _with_images(BLOXBERG_TESTNET, "etny-pynithy-testnet-unsafe"),
-    ("BLOXBERG", "MAINNET"): BLOXBERG_MAINNET,
-    ("BLOXBERG", "TESTNET_POX10"): BLOXBERG_TESTNET_POX10,
-    ("POLYGON", "MAINNET"): POLYGON_MAINNET,
+    ("BLOXBERG", "TESTNET_UNSAFE"): _twin(BLOXBERG_TESTNET, PROTOCOL_ADDRESS=None, TOKEN_ADDRESS=None),
     ("POLYGON", "AMOY"): POLYGON_AMOY,
-    ("POLYGON", "AMOY_UNSAFE"): _with_images(POLYGON_AMOY, "ecld-pynithy-amoy-unsafe"),
-    ("POLYGON", "AMOY_POX10"): POLYGON_AMOY_POX10,
+    ("POLYGON", "AMOY_UNSAFE"): _twin(POLYGON_AMOY),
     ("IOTEX", "TESTNET"): IOTEX_TESTNET,
     ("ETHEREUM", "SEPOLIA"): ETHEREUM_SEPOLIA,
-    ("ETHEREUM", "SEPOLIA_UNSAFE"): _with_images(ETHEREUM_SEPOLIA, "ecld-pynithy-ethereum-sepolia-unsafe"),
+    ("ETHEREUM", "SEPOLIA_UNSAFE"): _twin(ETHEREUM_SEPOLIA),
     ("LITVM", "LITEFORGE"): LITVM_LITEFORGE,
-    ("LITVM", "LITEFORGE_UNSAFE"): _with_images(LITVM_LITEFORGE, "ecld-pynithy-litvm-testnet-unsafe"),
+    ("LITVM", "LITEFORGE_UNSAFE"): _twin(LITVM_LITEFORGE),
 }
 
-BLOXBERG_ESR = "0x4Bf5cDE3BFD73dd10B707f8B123Ba631D2EBEAD2"
 BLOXBERG_TESTNET_ESR = "0x0Ea1728EAE108FD3B9340ae91451348E2Cc6b4E4"
 LITVM_ESR = "0x709052Fe77Af543d3d9FE2Ac06a15c635c8D4Be5"
 SEPOLIA_ESR = "0x9927809B61122B2af3f3b3A3303875e0687b8eE3"
 AMOY_ESR = "0x1DC58496ed1cA66FD1E0b51fA28A9E7451970843"
 # The address entries of the esrAbi table.
 ESR_TABLE = {
-    "address_bloxberg": BLOXBERG_ESR,
+    "address_bloxberg": "0x4Bf5cDE3BFD73dd10B707f8B123Ba631D2EBEAD2",
     "address_bloxberg_testnet": BLOXBERG_TESTNET_ESR,
     "address_bloxberg_testnet_unsafe": BLOXBERG_TESTNET_ESR,
     "address_bloxberg_testnet_pox10": BLOXBERG_TESTNET_ESR,
@@ -197,27 +108,23 @@ ESR_TABLE = {
 INTAKE_NETWORKS = ("bloxberg_testnet", "bloxberg_testnet_unsafe", "polygon_amoy", "polygon_amoy_unsafe",
                    "litvm_liteforge", "litvm_liteforge_unsafe", "ethereum_sepolia", "ethereum_sepolia_unsafe")
 
-# What the runner derives from each entry: its intake key, is_mainnet(),
-# is_unsafe(), escrow_needs_allowance(), token_has_faucet() and the Enclave
-# State Registry its free ESR reads go to (None: the network has none).
+# What the runner derives from each entry: its intake key, is_unsafe() and the Enclave State Registry its
+# free ESR reads go to (None: the network has none).
 DERIVED = {
-    ("BLOXBERG", "TESTNET"): ("bloxberg_testnet", False, False, True, True, BLOXBERG_TESTNET_ESR),
-    ("BLOXBERG", "TESTNET_UNSAFE"): ("bloxberg_testnet_unsafe", False, True, True, True, BLOXBERG_TESTNET_ESR),
-    ("BLOXBERG", "MAINNET"): ("bloxberg_mainnet", True, False, False, False, BLOXBERG_ESR),
-    ("BLOXBERG", "TESTNET_POX10"): ("bloxberg_testnet_pox10", False, False, False, False, BLOXBERG_TESTNET_ESR),
-    ("POLYGON", "MAINNET"): ("polygon_mainnet", True, False, True, False, None),
-    ("POLYGON", "AMOY"): ("polygon_amoy", False, False, True, True, AMOY_ESR),
-    ("POLYGON", "AMOY_UNSAFE"): ("polygon_amoy_unsafe", False, True, True, True, AMOY_ESR),
-    ("POLYGON", "AMOY_POX10"): ("polygon_amoy_pox10", False, False, True, True, None),
-    ("IOTEX", "TESTNET"): ("iotex_testnet", False, False, True, True, None),
-    ("ETHEREUM", "SEPOLIA"): ("ethereum_sepolia", False, False, True, True, SEPOLIA_ESR),
-    ("ETHEREUM", "SEPOLIA_UNSAFE"): ("ethereum_sepolia_unsafe", False, True, True, True, SEPOLIA_ESR),
-    ("LITVM", "LITEFORGE"): ("litvm_liteforge", False, False, True, True, LITVM_ESR),
-    ("LITVM", "LITEFORGE_UNSAFE"): ("litvm_liteforge_unsafe", False, True, True, True, LITVM_ESR),
+    ("BLOXBERG", "TESTNET"): ("bloxberg_testnet", False, BLOXBERG_TESTNET_ESR),
+    ("BLOXBERG", "TESTNET_UNSAFE"): ("bloxberg_testnet_unsafe", True, BLOXBERG_TESTNET_ESR),
+    ("POLYGON", "AMOY"): ("polygon_amoy", False, AMOY_ESR),
+    ("POLYGON", "AMOY_UNSAFE"): ("polygon_amoy_unsafe", True, AMOY_ESR),
+    ("IOTEX", "TESTNET"): ("iotex_testnet", False, None),
+    ("ETHEREUM", "SEPOLIA"): ("ethereum_sepolia", False, SEPOLIA_ESR),
+    ("ETHEREUM", "SEPOLIA_UNSAFE"): ("ethereum_sepolia_unsafe", True, SEPOLIA_ESR),
+    ("LITVM", "LITEFORGE"): ("litvm_liteforge", False, LITVM_ESR),
+    ("LITVM", "LITEFORGE_UNSAFE"): ("litvm_liteforge_unsafe", True, LITVM_ESR),
 }
 
 ENTRIES = pytest.mark.parametrize("network_name, network_type", list(TABLE),
                                   ids=[f"{name} {kind}" for name, kind in TABLE])
+GIVEN = {"pox": Web3.to_checksum_address("0x" + "b1" * 20), "token": Web3.to_checksum_address("0x" + "c1" * 20)}
 
 
 def _defined(holder):
@@ -248,28 +155,84 @@ def test_every_field_of_the_entry(network_name, network_type):
     assert _fields(entry) == TABLE[(network_name, network_type)]
 
 
-def _holding(field):
-    """The entries that hold `field`."""
-    return [(network_name, kind) for network_name, kind in TABLE
-            if hasattr(getattr(getattr(ECNetwork, network_name), kind), field)]
+def test_the_bloxberg_testnet_alone_holds_a_deployment():
+    held = [network for network in TABLE if TABLE[network]["PROTOCOL_ADDRESS"] is not None]
+    assert held == [("BLOXBERG", "TESTNET")]
+    assert deployment("BLOXBERG", "TESTNET") == (BLOXBERG_POX, BLOXBERG_TOKEN)
 
 
-def test_the_fields_the_pox_1_0_testnets_alone_hold():
-    assert _holding("TOKEN_FAUCET") == [("BLOXBERG", "TESTNET_POX10")]
-    assert ECNetwork.BLOXBERG.TESTNET_POX10.TOKEN_FAUCET is False
-    assert _holding("TRUSTEDZONES") == [("BLOXBERG", "TESTNET_POX10"), ("POLYGON", "AMOY_POX10")]
+@ENTRIES
+def test_the_run_allowance_is_result_fields_row_of_the_network(network_name, network_type):
+    run = spec_or_skip("result-fields.json", SPEC_COMMIT)["v6"]["run"]
+    entry = network_entry(network_name, network_type)
+    row = next((r for r in run["networks"] if r["network"] == entry.SPEC_NAME), run["unlisted"])
+    assert entry.RUN_ALLOWANCE == (row["allowanceSeconds"], row["allowanceBlocks"])
 
 
-def test_the_networks_of_the_amoy_token_alone_hold_the_balance_below_which_its_faucet_gives():
-    """The three Polygon Amoy networks share the tECLD token 0x9927809B..., whose faucet() gives only to a
-    wallet holding less than 100."""
-    assert _holding("TOKEN_FAUCET_BELOW") == [("POLYGON", "AMOY"), ("POLYGON", "AMOY_UNSAFE"),
-                                              ("POLYGON", "AMOY_POX10")]
-    assert {ECNetwork.POLYGON.AMOY.TOKEN_FAUCET_BELOW, ECNetwork.POLYGON.AMOY_UNSAFE.TOKEN_FAUCET_BELOW,
-            ECNetwork.POLYGON.AMOY_POX10.TOKEN_FAUCET_BELOW} == {100}
-    assert {_entry.TOKEN_ADDRESS for _entry in (ECNetwork.POLYGON.AMOY, ECNetwork.POLYGON.AMOY_UNSAFE,
-                                                ECNetwork.POLYGON.AMOY_POX10)} == {
-        "0x9927809B61122B2af3f3b3A3303875e0687b8eE3"}
+@ENTRIES
+def test_the_contract_blocks_and_the_reading_depth_are_contract_blocks_json(network_name, network_type):
+    blocks = spec_or_skip("contract-blocks.json", SPEC_COMMIT)
+    entry = network_entry(network_name, network_type)
+    assert entry.CONTRACT_BLOCKS == blocks["networks"].get(entry.SPEC_NAME, "own")
+    assert entry.READING_DEPTH == blocks["readingDepth"].get(entry.SPEC_NAME, "finalized")
+
+
+def test_the_spec_names_are_the_gas_tables():
+    networks = spec_or_skip("gas-table.json", SPEC_COMMIT)["networks"]
+    for network in TABLE:
+        name = network_entry(*network).SPEC_NAME
+        assert name is None or name in networks, network
+    assert network_entry("IOTEX", "TESTNET").SPEC_NAME is None
+
+
+@ENTRIES
+def test_the_default_trustedzone_names_the_pox_2_0_line(network_name, network_type):
+    image = network_entry(network_name, network_type).TRUSTEDZONE_IMAGE
+    if network_type.endswith(UNSAFE_NETWORK_SUFFIX):
+        twin = network_entry(network_name, network_type[:-len(UNSAFE_NETWORK_SUFFIX)])
+        assert image == twin.TRUSTEDZONE_IMAGE + UNSAFE_TRUSTEDZONE_SUFFIX
+    else:
+        assert image.endswith("-pox20")
+
+
+@pytest.mark.parametrize("network_name, network_type", sorted(POX10_NETWORKS))
+def test_a_word_of_the_pox_1_x_networks_names_the_package_that_serves_it(network_name, network_type):
+    with pytest.raises(ValueError) as refusal:
+        EthernityCloudRunner(network_name, network_type)
+    assert str(refusal.value) == (f"{network_name} {network_type} is a network of the PoX 1.x contracts, which "
+                                  f"this release does not serve: {POX10_PACKAGE} installs the release that does.")
+    assert POX10_PACKAGE == 'pip install "ethernity-cloud-runner-py<2"'
+
+
+@pytest.mark.parametrize("network", [n for n in TABLE if TABLE[n]["PROTOCOL_ADDRESS"] is None],
+                         ids=[f"{n[0]} {n[1]}" for n in TABLE if TABLE[n]["PROTOCOL_ADDRESS"] is None])
+def test_a_network_without_a_deployment_takes_no_connection_and_reads_nothing(network, monkeypatch):
+    asked = []
+    monkeypatch.setattr(Web3.HTTPProvider, "make_request", lambda self, method, params: asked.append(method))
+    runner = EthernityCloudRunner(*network)
+    runner.set_private_key("0x" + "11" * 32)
+    with pytest.raises(ValueError) as refusal:
+        runner.connect()
+    assert str(refusal.value).startswith(f"This release holds no PoX 2.0 contract of {network[0]} {network[1]}.")
+    assert runner.contract is None
+    assert asked == []
+
+
+def test_the_contracts_given_are_the_runners():
+    runner = EthernityCloudRunner("POLYGON", "AMOY", contracts=GIVEN)
+    runner.set_private_key("0x" + "11" * 32)
+    contract = runner._protocol_contract("POLYGON", "AMOY", runner.signer, runner.contracts)
+    assert (contract.get_protocol_address(), contract.get_token_address()) == (GIVEN["pox"], GIVEN["token"])
+    assert contract.pox_contract.address == GIVEN["pox"]
+    assert contract.token_contract.address == GIVEN["token"]
+
+
+@pytest.mark.parametrize("contracts", [{"pox": GIVEN["pox"]}, {"token": GIVEN["token"]},
+                                       dict(GIVEN, broker=GIVEN["pox"]), {"pox": "0x12", "token": GIVEN["token"]}],
+                         ids=["no token", "no pox", "another key", "no address"])
+def test_contracts_of_another_form_are_refused(contracts):
+    with pytest.raises(ValueError, match="contracts"):
+        EthernityCloudRunner("POLYGON", "AMOY", contracts=contracts)
 
 
 def test_the_esr_address_table():
@@ -288,14 +251,11 @@ def test_the_unsafe_suffixes():
 
 @ENTRIES
 def test_what_the_runner_derives_from_the_entry(network_name, network_type):
-    intake_key, mainnet, unsafe, allowance, faucet, esr = DERIVED[(network_name, network_type)]
+    intake_key, unsafe, esr = DERIVED[(network_name, network_type)]
     runner = EthernityCloudRunner(network_name, network_type)
     assert (runner.network_name, runner.network_type) == (network_name, network_type)
     assert runner._intake_network() == intake_key
-    assert runner.is_mainnet() is mainnet
     assert runner.is_unsafe() is unsafe
-    assert runner.escrow_needs_allowance() is allowance
-    assert runner.token_has_faucet() is faucet
     assert runner.trustedZoneImage == TABLE[(network_name, network_type)]["TRUSTEDZONE_IMAGE"]
     assert runner.block_time == TABLE[(network_name, network_type)]["BLOCK_TIME"]
     if esr is None:
@@ -318,9 +278,9 @@ def test_the_default_network_is_the_bloxberg_testnet():
 
 
 @pytest.mark.parametrize("network_name, network_type, message", [
-    ("BLOXBERG", "AMOY_POX10", "Invalid network type: AMOY_POX10 for network BLOXBERG"),
-    ("POLYGON", "TESTNET_POX10", "Invalid network type: TESTNET_POX10 for network POLYGON"),
-    ("AMOY", "POX10", "Invalid network name: AMOY"),
+    ("BLOXBERG", "AMOY", "Invalid network type: AMOY for network BLOXBERG"),
+    ("POLYGON", "TESTNET", "Invalid network type: TESTNET for network POLYGON"),
+    ("AMOY", "TESTNET", "Invalid network name: AMOY"),
 ])
 def test_a_type_is_taken_under_its_own_network_only(network_name, network_type, message):
     with pytest.raises(ValueError, match=f"^{message}$"):

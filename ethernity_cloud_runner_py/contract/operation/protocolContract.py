@@ -15,11 +15,41 @@ from web3.exceptions import BadResponseFormat, Web3RPCError
 import requests
 from urllib3.exceptions import ConnectTimeoutError, MaxRetryError
 from ..abi.polygonProtocolAbi import contract as polygonAbi
-from ..abi.ECLDAbi import contract as ECLDAbi
-from ...enums import ECNetwork
+from ..abi.poxAbi import POX_ABI, TOKEN_ABI
+from ...enums import network_entry
 from ...errors import (suppress_web3_friendly_prefix, raw_rpc_error_message, raw_rpc_error_code, provider_message,
                        FeeCeilingError, RunEndedError)
 from ...rpc import rpc_provider
+
+# What a runner is told for a network whose PoX 2.0 contracts it does not
+# hold: its table entry records none and no contracts were given.
+NO_POX = ("This release holds no PoX 2.0 contract of {network}. EthernityCloudRunner(network_name, network_type, "
+          "contracts={{\"pox\": ..., \"token\": ...}}) takes the PoX and the token of a deployment.")
+
+
+def deployment(network_name: str, network_type: str, contracts: Optional[dict] = None) -> tuple:
+    """(PoX, token) of a network: `contracts`' "pox" and "token" where
+    given, else the table entry's PROTOCOL_ADDRESS and TOKEN_ADDRESS, each
+    in its EIP-55 form. ValueError (NO_POX) where neither names a PoX, and
+    for contracts that name a PoX and no token, or an address that is no
+    address."""
+    entry = network_entry(network_name, network_type)
+    network = f"{network_name.upper()} {network_type.upper()}"
+    if contracts is not None:
+        unknown = sorted(set(contracts) - {"pox", "token"})
+        if unknown or not contracts.get("pox") or not contracts.get("token"):
+            raise ValueError(f"contracts names the PoX and the token of a deployment of {network}, as "
+                             "{\"pox\": <address>, \"token\": <address>}, and nothing else; given "
+                             f"{sorted(contracts)}.")
+        pox, token = contracts["pox"], contracts["token"]
+    else:
+        pox, token = entry.PROTOCOL_ADDRESS, entry.TOKEN_ADDRESS
+    if pox is None or token is None:
+        raise ValueError(NO_POX.format(network=network))
+    try:
+        return Web3.to_checksum_address(pox), Web3.to_checksum_address(token)
+    except ValueError as error:
+        raise ValueError(f"contracts of {network}: {pox!r} or {token!r} is no address ({error})") from error
 
 # The environment variable that names the fee ceiling, a positive whole number
 # of gwei, where EthernityCloudRunner.set_max_fee_per_gas gave none
@@ -118,17 +148,14 @@ class protocolContract:
 
     def __init__(
         self, signer: Any, network_name="BLOXBERG", network_type="TESTNET", request_kwargs=None,
-        max_fee_per_gas=None,
+        max_fee_per_gas=None, contracts: Optional[dict] = None,
     ) -> None:
-
-        # Access the network class (e.g., ECNetwork.BLOXBERG)
-        network_class = getattr(ECNetwork, network_name.upper())
-
-        # Access the network type class within the network class (e.g., ECNetwork.BLOXBERG.TESTNET)
-        self.network_config = getattr(network_class, network_type.upper())
+        """The contracts of a network's PoX 2.0 deployment for `signer`: the
+        PoX and the token of `contracts`, else of the table entry
+        (deployment, which raises ValueError where neither names them)."""
+        self.network_config = network_entry(network_name, network_type)
         self.chain_id = self.network_config.CHAIN_ID
-        self.token_address =  self.network_config.TOKEN_ADDRESS
-        self.protocol_address = self.network_config.PROTOCOL_ADDRESS
+        self.protocol_address, self.token_address = deployment(network_name, network_type, contracts)
         # The fee ceiling EthernityCloudRunner.set_max_fee_per_gas gave, in
         # gwei; None where it gave none (fee_ceiling).
         self.max_fee_per_gas = max_fee_per_gas
@@ -148,9 +175,16 @@ class protocolContract:
         self.protocol_contract = self.provider.eth.contract(
             address=self.protocol_address, abi=polygonAbi["abi"]
         )
-        self.token_contract = self.provider.eth.contract(
-            address=self.token_address, abi=ECLDAbi["abi"]
-        )
+        self._pox_contract = None
+        self.token_contract = self.provider.eth.contract(address=self.token_address, abi=TOKEN_ABI)
+
+    @property
+    def pox_contract(self) -> Contract:
+        """The PoX through the fragments of the release (poxAbi.POX_ABI),
+        built on first use on the contract's provider."""
+        if self._pox_contract is None:
+            self._pox_contract = self.provider.eth.contract(address=self.protocol_address, abi=POX_ABI)
+        return self._pox_contract
     def retire(self, reason: str) -> None:
         """Ends this contract's sends. `reason` says what its runner did (it
         was closed, moved to another network, given another wallet): every
@@ -476,18 +510,6 @@ class protocolContract:
         return self.protocol_contract.caller()._getResultFromOrder(order_id)
     def get_status_from_order(self, order_id: int) -> Any:
         return self.protocol_contract.caller()._getOrder(order_id)[4]
-    def get_orders_count(self) -> int:
-        """The number of orders placed on this PoX (_getOrdersCount). A read
-        the contract or the RPC refuses is raised."""
-        return self.protocol_contract.functions._getOrdersCount().call()
-    # The reads storage_admission makes: the EthernityCloudStorage an
-    # EthernityImplementationV2 names, and that storage's allow-list.
-    STORAGE_POINTER_ABI = [{"inputs": [], "name": "ethStorageAddress",
-                            "outputs": [{"name": "", "type": "address"}],
-                            "stateMutability": "view", "type": "function"}]
-    ALLOWED_CALLERS_ABI = [{"inputs": [{"name": "", "type": "address"}], "name": "allowedCallers",
-                            "outputs": [{"name": "", "type": "bool"}],
-                            "stateMutability": "view", "type": "function"}]
 
     def is_node_operator(self, account: str) -> bool:
         """Whether `account` holds a DP request on this PoX. The read is made
@@ -500,21 +522,6 @@ class protocolContract:
         )
         return len(requests) > 0
 
-    def storage_admission(self):
-        """(storage, admitted): the EthernityCloudStorage this implementation
-        names (ethStorageAddress) and whether that storage lists the
-        implementation among its allowed callers; None when either read
-        fails. The storage refuses every call, reads included, made through
-        an implementation it does not list ("Allowed caller: caller is not
-        allowed"); its owner takes an implementation off the list when
-        another one replaces it."""
-        try:
-            pointer = self.provider.eth.contract(address=self.protocol_address, abi=self.STORAGE_POINTER_ABI)
-            storage = pointer.functions.ethStorageAddress().call()
-            allow_list = self.provider.eth.contract(address=storage, abi=self.ALLOWED_CALLERS_ABI)
-            return storage, bool(allow_list.functions.allowedCallers(self.protocol_address).call())
-        except Exception:
-            return None
     def sign_message(self, message: str) -> Any:
         if isinstance(message, bytes):
             message = message.decode("utf-8")

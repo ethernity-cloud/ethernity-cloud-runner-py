@@ -39,14 +39,15 @@ from ethernity_cloud_runner_py.utils import generate_wallet
 from suite2_reference import seal_result
 from test_runner_lifetime import _in_session, _open
 from test_session_wallet import attestation, certificate
-from test_set_network import AMOY, _runner as _runner_of, chain  # noqa: F401 (chain is the fixture a case asks for)
+from test_set_network import (  # noqa: F401 (chain is the fixture a case asks for)
+    AMOY, DEPLOYMENTS, _runner as _runner_of, chain)
 
 KEY = "0x" + "11" * 32
 WALLET = Account.from_key(KEY).address
 NODE = "0x" + "22" * 20
 ORDER, DO_REQUEST, DP_REQUEST = 2022, 12, 9
 SECURELOCK = "my-securelock"
-PROTOCOL = ECNetwork.POLYGON.AMOY.PROTOCOL_ADDRESS
+PROTOCOL = DEPLOYMENTS[AMOY]["pox"]
 CHAIN_ID = ECNetwork.POLYGON.AMOY.CHAIN_ID
 ENCLAVE_CHALLENGE = "5e" * 16
 ATTACKER = "0x00000000000000000000000000000000000BAD01"

@@ -22,8 +22,8 @@ import ethernity_cloud_runner_py.session as session_module
 from ethernity_cloud_runner_py.enums import ECStatus
 
 from test_set_network import (  # noqa: F401 (chain is the fixture the cases ask for)
-    AMOY, AMOY_POX10, MAINNET, ORDER, RESOURCES, SECURELOCK, TESTNET, TESTNET_POX10, TX,
-    _entry, _expected, _run, _runner, chain,
+    AMOY, IOTEX, ORDER, RESOURCES, SECURELOCK, SEPOLIA, TESTNET, TESTNET_UNSAFE, TX,
+    _deployment, _entry, _expected, _run, _runner, _switch, chain,
 )
 
 
@@ -34,7 +34,7 @@ def _generated_key():
 
 KEY_A, KEY_B = _generated_key(), _generated_key()
 A, B = Account.from_key(KEY_A).address, Account.from_key(KEY_B).address
-NETWORKS = [AMOY, AMOY_POX10, TESTNET, TESTNET_POX10, MAINNET]
+NETWORKS = [AMOY, IOTEX, TESTNET, TESTNET_UNSAFE]
 EVERY_NETWORK = pytest.mark.parametrize("network", NETWORKS, ids=[f"{name} {kind}" for name, kind in NETWORKS])
 IN_PROGRESS = ("A run or a session of this runner is in progress on POLYGON AMOY: set_private_key() is refused "
                "until the run has ended or, after a session, the session is closed with session.close(wait=True) "
@@ -78,8 +78,7 @@ def test_a_run_after_set_private_key_is_signed_by_and_read_for_the_new_wallet(ch
     # The balance and allowance reads name B, and the approval, the request and the order's approval are B's.
     assert chain.log == _expected(network, B)
     assert _wallets(chain) == {B}
-    assert [kind for kind, _ in chain.wallets if kind == "signed"] == ["signed"] * (
-        3 if _entry(network).PROTOCOL_ADDRESS != _entry(network).TOKEN_ADDRESS else 2)
+    assert [kind for kind, _ in chain.wallets if kind == "signed"] == ["signed"] * 3
 
 
 @EVERY_NETWORK
@@ -127,9 +126,9 @@ def test_a_connected_runner_holds_a_contract_of_its_network_for_the_new_wallet(c
     assert runner.contract.network_config is entry
     assert runner.contract.provider.provider.url == entry.RPC_URL
     assert runner.protocol_contract is runner.contract.protocol_contract
-    assert runner.protocol_contract.address == entry.PROTOCOL_ADDRESS
+    assert runner.protocol_contract.address == _deployment(network)[0]
     assert runner.token_contract is runner.contract.token_contract
-    assert runner.token_contract.address == entry.TOKEN_ADDRESS
+    assert runner.token_contract.address == _deployment(network)[1]
     # The network and the storage are the runner's as before.
     assert (runner.network_name, runner.network_type) == network
     assert runner.network_config is entry
@@ -310,7 +309,7 @@ def test_no_log_line_exception_text_or_repr_holds_a_key(chain, caplog, capsys):
     _run(runner)
     for name, call in {
         "the refusal during a submission": lambda: runner.set_private_key(KEY_A),
-        "the refusal of set_network during a submission": lambda: runner.set_network(*AMOY_POX10),
+        "the refusal of set_network during a submission": lambda: _switch(runner, SEPOLIA),
     }.items():
         with runner._run_lock, pytest.raises(RuntimeError) as refusal:
             call()

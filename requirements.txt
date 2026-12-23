@@ -1,7 +1,4 @@
 web3
-python-dotenv
-tinyec
 cryptography==50.0.2
 requests
-pyasn1
 pynacl

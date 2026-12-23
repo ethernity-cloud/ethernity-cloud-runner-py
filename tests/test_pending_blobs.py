@@ -46,11 +46,11 @@ def sealed(monkeypatch, tmp_path):
 
 
 def _runner(send, receipt=None, event=True):
-    """A POLYGON AMOY runner over the intake INTAKE whose DO request is `send`: its receipt is `receipt` (a
+    """A BLOXBERG TESTNET runner over the intake INTAKE whose DO request is `send`: its receipt is `receipt` (a
     mined one by default) and carries the request event of REQUEST unless `event` is false. Its wallet is
     KEY's, and the trustedzone's key set the gate took is TRUSTEDZONE_KEY_SET's (test_set_network), to which
     it seals."""
-    runner = EthernityCloudRunner("POLYGON", "AMOY")
+    runner = EthernityCloudRunner("BLOXBERG", "TESTNET")
     runner.set_public_intake(INTAKE)
     runner.private_key, runner.enclave_public_key = KEY, "certificate"
     runner.signer = Account.from_key(KEY)

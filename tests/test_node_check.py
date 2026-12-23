@@ -5,26 +5,18 @@ _getMyDPRequests read as a call from the node's address
 form whatever spelling the caller used). An answer decides: a node with a DP
 request passes, one with none is not a node operator. A read the contract or
 the RPC refuses decides nothing about the node and raises RuntimeError with
-what it is: a PoX its storage does not list as an allowed caller
-(EthernityCloudStorage.allowedCallers, read through the implementation's
-ethStorageAddress: protocolContract.storage_admission) as out of service,
-with the storage and the advice to upgrade the runner; any other failure with
 the contract's address and the provider's message (errors.provider_message: a
 revert by its message, not by the tuple of message and revert data web3
 prints). A run and a session whose check fails end with that message
-(_process_events, run_session). No chain: the runner-level cases use
-stand-in contracts, raising what web3 7.6 raises (ContractLogicError for a
-reverted eth_call, Web3RPCError for an RPC error that is no revert, requests'
-ConnectionError for a dropped connection), and the storage_admission cases a
-real Web3 over a provider that answers eth_call from a table."""
+(_process_events, run_session). No chain: the cases use stand-in contracts,
+raising what web3 7.6 raises (ContractLogicError for a reverted eth_call,
+Web3RPCError for an RPC error that is no revert, requests' ConnectionError for
+a dropped connection)."""
 from types import SimpleNamespace
 
 import pytest
-from eth_utils import keccak
 from requests.exceptions import ConnectionError as RequestsConnectionError
-from web3 import Web3
 from web3.exceptions import ContractLogicError, Web3RPCError
-from web3.providers.base import BaseProvider
 
 from ethernity_cloud_runner_py import runner as runner_module
 from ethernity_cloud_runner_py.contract.operation.protocolContract import protocolContract
@@ -35,13 +27,8 @@ from ethernity_cloud_runner_py.runner import EthernityCloudRunner
 WALLET = "0x" + "11" * 20
 NODE = "0x837EA0A09612CFF93a787db84Bbe11c65E431133"
 POX = ECNetwork.BLOXBERG.TESTNET.PROTOCOL_ADDRESS
-STORAGE = "0xEE3aAa1A7a8C00BeBBb5DfC570F80f6FA12a968d"
 RESOURCES = {"taskPrice": 5, "cpu": 1, "memory": 1, "storage": 40, "bandwidth": 1, "duration": 1, "validators": 1}
-OUT_OF_SERVICE = (f"The protocol contract {POX} is out of service: its storage {STORAGE} does not list it as an "
-                  "allowed caller, so every call through it is refused. That is the state of a contract another "
-                  "one has replaced: upgrade ethernity-cloud-runner-py to a release that carries the network's "
-                  "current contract.")
-# The storage's refusal of a call made through a contract it does not list.
+# A contract's refusal of a call.
 GUARD = "execution reverted: Allowed caller: caller is not allowed"
 
 
@@ -77,12 +64,11 @@ def _requests_read(outcome, calls):
     return SimpleNamespace(functions=SimpleNamespace(_getMyDPRequests=lambda: SimpleNamespace(call=call)))
 
 
-def _runner(is_node_operator, admission=None):
-    """A BLOXBERG TESTNET runner whose contract answers is_node_operator with the given function and
-    storage_admission with `admission`; runner.errors lists what it logged as errors."""
+def _runner(is_node_operator):
+    """A BLOXBERG TESTNET runner whose contract answers is_node_operator with the given function;
+    runner.errors lists what it logged as errors."""
     runner = EthernityCloudRunner("BLOXBERG", "TESTNET")
-    runner.contract = SimpleNamespace(protocol_address=POX, is_node_operator=is_node_operator,
-                                      storage_admission=lambda: admission)
+    runner.contract = SimpleNamespace(protocol_address=POX, is_node_operator=is_node_operator)
     runner.errors = []
     runner.logger = SimpleNamespace(error=runner.errors.append, info=lambda *a: None, warning=lambda *a: None)
     return runner
@@ -124,70 +110,6 @@ def test_is_node_operator_raises_what_the_read_raises():
     assert raised.value is refused
 
 
-# ---- protocolContract.storage_admission, through web3 ----
-
-class _Chain(BaseProvider):
-    """A provider answering eth_call from `answers`, {(to, data): result hex}, and reverting every other call;
-    `requests` lists the calls made. `down` makes every call a dropped connection."""
-
-    def __init__(self, answers, down=False):
-        super().__init__()
-        self.answers = answers
-        self.down = down
-        self.requests = []
-
-    def make_request(self, method, params):
-        if method == "eth_chainId":
-            return {"jsonrpc": "2.0", "id": 1, "result": hex(8995)}
-        if method != "eth_call":
-            raise AssertionError(f"unexpected request {method}")
-        if self.down:
-            raise RequestsConnectionError("Failed to fetch")
-        call = (params[0]["to"].lower(), params[0]["data"].lower())
-        self.requests.append(call)
-        if call in self.answers:
-            return {"jsonrpc": "2.0", "id": 1, "result": self.answers[call]}
-        return {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "execution reverted"}}
-
-
-def _selector(signature):
-    return "0x" + keccak(text=signature)[:4].hex()
-
-
-def _word(value):
-    return value.lower().replace("0x", "").rjust(64, "0")
-
-
-POINTER_CALL = (POX.lower(), _selector("ethStorageAddress()"))
-ALLOW_LIST_CALL = (STORAGE.lower(), _selector("allowedCallers(address)") + _word(POX))
-
-
-@pytest.mark.parametrize("admitted", [False, True])
-def test_storage_admission_asks_the_storage_the_implementation_names(admitted):
-    contract = _contract()
-    chain = _Chain({POINTER_CALL: "0x" + _word(STORAGE), ALLOW_LIST_CALL: "0x" + _word("0x1" if admitted else "0x0")})
-    contract.provider = Web3(chain)
-    assert contract.storage_admission() == (STORAGE, admitted)
-    assert chain.requests == [POINTER_CALL, ALLOW_LIST_CALL]
-
-
-def test_storage_admission_is_none_when_a_read_fails():
-    # An implementation without ethStorageAddress: the read reverts.
-    contract = _contract()
-    without_pointer = _Chain({})
-    contract.provider = Web3(without_pointer)
-    assert contract.storage_admission() is None
-    assert without_pointer.requests == [POINTER_CALL]
-    # The storage's read reverts.
-    without_allow_list = _Chain({POINTER_CALL: "0x" + _word(STORAGE)})
-    contract.provider = Web3(without_allow_list)
-    assert contract.storage_admission() is None
-    assert without_allow_list.requests == [POINTER_CALL, ALLOW_LIST_CALL]
-    # The RPC drops the connection.
-    contract.provider = Web3(_Chain({}, down=True))
-    assert contract.storage_admission() is None
-
-
 # ---- EthernityCloudRunner.is_node_operator_address ----
 
 def test_a_node_with_a_request_passes_and_one_without_is_not_a_node_operator():
@@ -217,21 +139,9 @@ REFUSED_READS = [
 ]
 
 
-@pytest.mark.parametrize("error", [error for error, _ in REFUSED_READS])
-def test_a_refused_read_on_a_pox_its_storage_does_not_list_is_a_contract_out_of_service(error):
-    runner = _runner(_raises(error), admission=(STORAGE, False))
-    with pytest.raises(RuntimeError) as raised:
-        runner.is_node_operator_address(NODE)
-    assert str(raised.value) == OUT_OF_SERVICE
-    assert raised.value.__cause__ is error
-    assert runner.errors == [OUT_OF_SERVICE]
-    assert "not a valid node operator" not in OUT_OF_SERVICE
-
-
-@pytest.mark.parametrize("admission", [(STORAGE, True), None])
 @pytest.mark.parametrize("error, reason", REFUSED_READS)
-def test_a_refused_read_otherwise_names_the_contract_and_the_providers_message(admission, error, reason):
-    runner = _runner(_raises(error), admission=admission)
+def test_a_refused_read_names_the_contract_and_the_providers_message(error, reason):
+    runner = _runner(_raises(error))
     with pytest.raises(RuntimeError) as raised:
         runner.is_node_operator_address(NODE)
     assert str(raised.value) == _generic(reason)
@@ -247,7 +157,7 @@ def test_a_revert_is_reported_by_its_message_not_by_the_tuple_web3_prints():
 
 # ---- a run and a session whose node check fails ----
 
-def _submitting_runner(monkeypatch, admission):
+def _submitting_runner(monkeypatch):
     """A BLOXBERG TESTNET runner with a funded wallet whose protocol check is answered and whose node check
     read is refused; runner.calls lists that read and every later step of a submission that is reached."""
     runner = EthernityCloudRunner("BLOXBERG", "TESTNET")
@@ -263,12 +173,11 @@ def _submitting_runner(monkeypatch, admission):
     runner.contract = SimpleNamespace(
         protocol_address=POX,
         get_balance=lambda: 100,
-        get_orders_count=lambda: 163,
         get_protocol_address=lambda: POX,
         is_node_operator=is_node_operator,
-        storage_admission=lambda: admission,
         faucet=lambda: runner.calls.append(("faucet",)),
         set_allowance=lambda tokens: runner.calls.append(("approve", tokens)))
+    runner.verify_protocol = lambda: {}
     runner.token_contract = SimpleNamespace(functions=SimpleNamespace(
         allowance=lambda owner, spender: runner.calls.append(("allowance",)) or SimpleNamespace(call=lambda: 10**30)))
     runner.check_web3_connection = lambda: runner.calls.append(("web3",)) or True
@@ -280,29 +189,24 @@ def _submitting_runner(monkeypatch, admission):
     return runner
 
 
-@pytest.mark.parametrize("admission, expected", [
-    ((STORAGE, False), OUT_OF_SERVICE),
-    ((STORAGE, True), _generic(GUARD)),
-    (None, _generic(GUARD)),
-])
-def test_a_run_whose_node_check_read_fails_ends_with_the_checks_message(monkeypatch, admission, expected):
-    runner = _submitting_runner(monkeypatch, admission)
+def test_a_run_whose_node_check_read_fails_ends_with_the_checks_message(monkeypatch):
+    runner = _submitting_runner(monkeypatch)
     runner._populate_event_queue()
     # The runner's run in progress, as run() makes it for its thread.
     run = runner_module._Run(runner.contract)
     runner._run = run
     runner._process_events("code", NODE, RESOURCES, run)
     assert runner.status == ECStatus.ERROR
-    assert runner.last_error == expected
+    assert runner.last_error == _generic(GUARD)
     assert runner.processed_events == []
     assert runner.calls == [("requests", NODE)]
     assert runner.running is False
 
 
 def test_a_session_whose_node_check_read_fails_raises_the_checks_message(monkeypatch):
-    runner = _submitting_runner(monkeypatch, (STORAGE, False))
+    runner = _submitting_runner(monkeypatch)
     with pytest.raises(RuntimeError) as raised:
         runner.run_session(RESOURCES, "securelock", "v1", "code", NODE)
-    assert str(raised.value) == OUT_OF_SERVICE
+    assert str(raised.value) == _generic(GUARD)
     assert runner.calls == [("requests", NODE)]
     assert runner.running is False

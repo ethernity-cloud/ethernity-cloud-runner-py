@@ -43,6 +43,6 @@ def test_esr_nonce_builds_the_contract_from_the_network_alone(amoy_runner):
 
 
 def test_a_network_without_a_registry_refuses_the_free_read():
-    runner = EthernityCloudRunner("POLYGON", "MAINNET")
-    with pytest.raises(ValueError, match="POLYGON/MAINNET"):
+    runner = EthernityCloudRunner("IOTEX", "TESTNET")
+    with pytest.raises(ValueError, match="IOTEX/TESTNET"):
         runner.esr_nonce("counter", enclave_wallet=WALLET)

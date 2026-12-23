@@ -27,15 +27,15 @@ def test_every_unsafe_entry_shares_its_network_registry():
 
 
 def test_a_network_without_a_registry_is_refused():
-    with pytest.raises(ValueError, match="POLYGON/MAINNET"):
-        ESRContract("POLYGON", "MAINNET")
+    with pytest.raises(ValueError, match="IOTEX/TESTNET"):
+        ESRContract("IOTEX", "TESTNET")
     with pytest.raises(ValueError):
         ESRContract.registry_address_for("IOTEX", "TESTNET")
 
 
 def test_an_explicit_registry_address_is_used_as_given():
     given = "0x" + "ab" * 20
-    esr = ESRContract("POLYGON", "MAINNET", registry_address=given)
+    esr = ESRContract("IOTEX", "TESTNET", registry_address=given)
     assert esr.contract.address.lower() == given
 
 

@@ -10,7 +10,6 @@ from eth_utils.hexadecimal import decode_hex, encode_hex
 
 from .crypto import sha256
 
-# from eth_abi import decode_abi
 from eth_utils import function_signature_to_4byte_selector
 
 
@@ -60,12 +59,6 @@ def generate_wallet(client_challenge: str, enclave_challenge: str) -> Any:
         return False
 
 
-# def generate_wallet(challenge_hash, enclave_challenge):
-#     private_key_bytes = hashlib.sha256((challenge_hash + enclave_challenge).encode()).digest()
-#     private_key = keys.PrivateKey(private_key_bytes)
-#     return private_key.public_key.to_checksum_address()
-
-
 def is_address(address: str) -> bool:
     try:
         checksum_address = to_checksum_address(address)
@@ -84,47 +77,6 @@ def normalize_node_address(node_address: str) -> str:
     if address == "" or (is_address(address) and int(address, 16) == 0):
         return ""
     return address
-
-
-# def parse_transaction_bytes_ut(contract_abi: Any, bytes_input: bytes) -> Any:
-#     contract = w3.eth.contract(abi=contract_abi)
-#     decoded_data = contract.decode_function_input(bytes_input)
-#     return decoded_data
-
-
-# def parse_transaction_bytes_ut(contract_abi, bytes_input):
-#     # Connect to a Web3 provider (e.g., Infura, local node)
-#     w3 = Web3(
-#         Web3.HTTPProvider("https://core.bloxberg.org")
-#     )  # Replace with your provider
-
-#     # Parse the transaction
-#     parsed_transaction = w3.eth.account.decode_transaction(bytes_input)
-#     parsed_transaction = w3.eth.account.recover_transaction(bytes_input)
-#     # Create a contract interface
-#     contract_interface = w3.eth.contract(abi=contract_abi)
-
-#     # Find the function signature
-#     function_selector = parsed_transaction.input[:10]
-#     function_abi = next(
-#         (
-#             item
-#             for item in contract_abi
-#             if function_signature_to_4byte_selector(item["name"]) == function_selector
-#         ),
-#         None,
-#     )
-
-#     if function_abi is None:
-#         raise ValueError("Function ABI not found for the given selector")
-
-#     # Decode the transaction data
-#     decoded_data = contract_interface.decode_function_input(parsed_transaction.input)
-
-#     return {
-#         "from": parsed_transaction["from"],
-#         "result": decoded_data[1][1],  # Assuming the result is the second argument
-#     }
 
 
 def parse_transaction_bytes_ut(contract_abi, bytes_input):
@@ -200,12 +152,6 @@ def parse_transaction_bytes_ut(contract_abi, bytes_input):
         v_standard = v
 
     try:
-        # Build the signature object
-        # signature = keys.Signature(vrs=(v_standard, tx.r, tx.s))
-
-        # Recover the public key
-        # public_key = signature.recover_public_key_from_msg_hash(tx_hash)
-
         sender_address = w3.eth.account.recover_transaction(bytes_input)
     except Exception as e:
         print(f"Error recovering sender address: {e}")

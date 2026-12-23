@@ -48,7 +48,7 @@ from test_pending_blobs import INTAKE, REQUEST, TX, _runner
 from test_set_network import TRUSTEDZONE_PRIVATE_KEY, TRUSTEDZONE_PUBLIC_KEY
 
 API = "http://ipfs-api.invalid:5001/api/v0"
-NETWORK = "polygon_amoy"
+NETWORK = "bloxberg_testnet"
 # The tasks each road is checked over.
 TASKS = 64
 

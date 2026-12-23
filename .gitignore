@@ -1,6 +1,6 @@
-# Local copies of pox-smart-contract-litvm spec/ files, written by
-# tests/litvm_spec.py and never committed: tests/spec holds the files of
-# RESULT_V5_COMMIT with that commit's MANIFEST.sha256.
+# Local copies of pox-smart-contract-litvm spec/ and abi/ files, written by
+# tests/litvm_spec.py and never committed: tests/spec/<commit> holds the files
+# of SPEC_COMMIT with that commit's MANIFEST.sha256.
 /tests/spec/
 
 # Byte-compiled / optimized / DLL files
