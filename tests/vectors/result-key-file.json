@@ -1,0 +1,39 @@
+{
+  "description": "An entry of the runners' key store of the results' keys: the text each wallet signs (EIP-191 personal_sign), r and s of its signature (s the lower of s and n - s), the entry's key (HKDF-SHA-256 of r || s, the entry's salt, the info ecld-result-key-file-1, 0x00 and the account's 20 bytes, 32 bytes) and the entry of the first wallet, sealed (AES-256-GCM, the associated data its bytes 0 to 69 and the digest of the challenge's CID) and not sealed. Every value is made from its label: a wallet's private key, the client challenge, the seed and the salt are keccak256 of the label's UTF-8 bytes, the nonce the first 12 bytes of keccak256 of its label, the digest the SHA-256 of its label. The JavaScript runner and this one take these bytes as they stand.",
+  "textForm": "Ethernity Cloud result keys, version 1\n\nThis signature unlocks the keys that open your task results. It sends no transaction and costs no gas. Give it only to an application you trust with your results.\n\nAccount: <the account, 0x and 40 lower-case hex digits>",
+  "info": "ecld-result-key-file-1",
+  "wallets": [
+    {
+      "keyLabel": "result key file wallet 1",
+      "account": "0xe9f3c28e5cf726d664daad68f2f8b097ae3d0793",
+      "textBytes": 255,
+      "textSha256": "cc98006930aa843e07c2aa9573f241deb4744b7ba170d29da8be41f5dcab9795",
+      "r": "7448f82de3499789e60b2573f7e77e7a41b4f2fd5c699f751392735f216b31dc",
+      "s": "2b1ac0b5ff55ae0e687a68e8d770226e1056550610bfcf34976ef8c5e34e8252"
+    },
+    {
+      "keyLabel": "result key file wallet 2",
+      "account": "0x083671d08e46a0ef36c67fda672d960438efeb33",
+      "textBytes": 255,
+      "textSha256": "eb1d162b008c5970ead3312e4192307c5462590f3fd82c6227eb2c5881c4fdf6",
+      "r": "83b21335dc3ec6fbd6d534c8299208844f599eec82ca477cac9a6fd3dd565474",
+      "s": "7fb3f22d78248ff915f26bdc77ae7d4c3f20f6c00099ce476e6586a380d87528"
+    }
+  ],
+  "entry": {
+    "wallet": "result key file wallet 1",
+    "challengeLabel": "result key file challenge",
+    "challenge": "65f8721221ba5b875f1a23f6b823f61516b3b2a2aba0e481cfb3fb5d292a8dd6",
+    "seedLabel": "result key file seed",
+    "seed": "96324a335bc377156f5adb572a334dd97dbc5e74584d08d80abbb2d34ccd0770",
+    "saltLabel": "result key file salt",
+    "nonceLabel": "result key file nonce",
+    "digestLabel": "result key file challenge line",
+    "cid": "bafkreidmd2uj55llidg7lq3hpledbovmife3qhi7noelakz65tdtvy6dcq",
+    "entryKey": "d1caad30d21f4d6bd42e53b6945196d43d178444f5da1eecb13b5e37716b8542",
+    "sealed": "4543524b0101e9f3c28e5cf726d664daad68f2f8b097ae3d0793f787f411916b701866e43cf194c9ce506dff5f5ef29ea6c5e05de234dda7b354a2faa8bc825e0e2848e9e5472a224b04b9914d9be2ec8ac886f67a0991784cf9635ed2f480ecd9701ba7c62015a7f6e016c0a83e8278cb3c83bf7358fc5f05f424c50ebf9afc63c08eed0012b829eed6759c63508100732c757bc45b",
+    "sealedBytes": 150,
+    "notSealedBytes": 90,
+    "notSealedTextSha256": "01335f07663124a8d8104b1b3c26e50032865dbe6bff18988fc817df1bb4e591"
+  }
+}

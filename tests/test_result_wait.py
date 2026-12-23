@@ -216,7 +216,7 @@ def test_the_keys_of_another_processs_request_are_the_key_stores(monkeypatch):
     stored, result_txt, cid = _posts(w, keys)
     endpoints.served[API] = {cid: (200, result_txt)}
     challenge = unixfs_cid(b"the request's challenge")
-    w.runner.key_store.keep(challenge, keys)
+    w.runner.key_ring.keep(challenge, keys)
     w.runner.request_keys = None
     request = {"challenge_cid": challenge, "input_transaction_hash": "0x" + "a1" * 32}
     read = w.runner.get_result_from_order(0, request=request)

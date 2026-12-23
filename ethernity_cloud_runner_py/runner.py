@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import List, Optional, Dict, Any, Tuple
 import requests
 from eth_account import Account
+from eth_account.messages import encode_defunct
 from web3 import Web3
 from web3.contract.contract import Contract
 from eth_abi import decode as abi_decode
@@ -32,7 +33,7 @@ from . import suite2_envelope
 from .challenge_blob import challenge_line, make_blob
 from .crypto import sha256
 from .request_strings import image_string, input_string, payload_string, raw_cid_digest, reserved_prefix, suite_of
-from .result_keys import FileKeyStore, KeyStoreError, RequestKeys, ResultKeyStore, new_request_keys
+from .result_keys import FileKeyStore, KeyRing, KeyStoreError, RequestKeys, ResultKeyStore, new_request_keys
 from .result_seal import RESULT_TXT_MAX_BYTES, ResultRefused, open_result
 from .suite2_envelope import KIND_CHALLENGE, KIND_INPUT, KIND_PAYLOAD, SealOf
 from .suite2_kem import KEM
@@ -287,8 +288,10 @@ class EthernityCloudRunner:
         self.request_keys: Optional[RequestKeys] = None
         self.challenge_ipfs_hash: str = ""
         self.challenge_line: str = ""
-        # Where the keys of the runner's requests are kept (set_key_store).
+        # Where the keys of the runner's requests are kept (set_key_store),
+        # and the wallet's keys in it (key_ring).
         self.key_store: ResultKeyStore = FileKeyStore()
+        self._key_ring: Optional[KeyRing] = None
         self.do_hash: Optional[str] = None
         self.do_request: int = -1
         # The count of requests read before the add of the request in hand,
@@ -837,8 +840,36 @@ class EthernityCloudRunner:
     def set_key_store(self, store: ResultKeyStore) -> None:
         """Keeps the keys of the runner's requests in `store`, a
         result_keys.ResultKeyStore, in place of the FileKeyStore a runner
-        makes (~/.ethernity-cloud/keys, or ETHERNITY_CLOUD_KEY_DIR)."""
+        makes (~/.ethernity-cloud/keys, or ETHERNITY_CLOUD_KEY_DIR, its
+        entries sealed by the wallet's signature); FileKeyStore(seal="none")
+        keeps them not sealed."""
         self.key_store = store
+
+    @property
+    def key_ring(self) -> KeyRing:
+        """The keys of this wallet's requests in the runner's key store
+        (result_keys.KeyRing): its signature of the fixed text asked of the
+        wallet once, before the first entry is written or read, and held in
+        memory for the store and the wallet. RuntimeError on a runner
+        without a key."""
+        if self.signer is None:
+            raise RuntimeError("The keys of requests are a wallet's: give the runner a key with set_private_key().")
+        signer, store = self.signer, self.key_store
+        ring = self._key_ring
+        if ring is None or ring.store is not store or ring.account != signer.address.lower():
+            ring = KeyRing(store, signer.address,
+                           lambda text: bytes(signer.sign_message(encode_defunct(text=text)).signature),
+                           self.logger.warning)
+            self._key_ring = ring
+        return ring
+
+    def export_result_key(self, challenge_cid: str) -> str:
+        """The not-sealed text of the entry of the request whose challenge
+        CID is `challenge_cid` (result_keys.KeyRing.export), for a copy the
+        customer keeps where it chooses: either runner's key store reads it
+        as it reads an entry. result_keys.KeyStoreError where none is kept
+        or it does not open."""
+        return self.key_ring.export(challenge_cid)
     def _request_seal(self, kind: int, challenge_digest: Optional[bytes]) -> SealOf:
         """What an object of the request being made is sealed for: `kind`,
         the trustedzone's key set the gate took (trustedzone_key_set), the
@@ -856,14 +887,17 @@ class EthernityCloudRunner:
         (result_keys.new_request_keys), seals the blob of the client
         challenge and the result key as a challenge (kind 0x01) to the
         trustedzone's key set and makes its stored line, whose CID is that
-        of one raw block; the keys are kept under the CID
-        (key_store.keep) before anything else of the request is sealed."""
+        of one raw block; the keys are kept under the CID (key_ring.keep:
+        sealed, flushed, read back and compared) before anything else of the
+        request is sealed, and a wallet that signs the text of the result
+        keys differently twice sends no request
+        (result_keys.SIGNS_DIFFERENTLY)."""
         held_cache = self.storage().held_cache
         asked = [(KIND_PAYLOAD, payload)] + ([(KIND_INPUT, input_data)] if input_data else [])
         for kind, plaintext in asked:
             held = held_cache.held_challenge(self._request_seal(kind, None).reuse_prefix(plaintext))
             if held is not None:
-                keys = self.key_store.find(held["cid"])
+                keys = self._found_keys(held["cid"])
                 if keys is not None:
                     return keys, held["cid"], held["line"]
         keys = new_request_keys()
@@ -874,7 +908,7 @@ class EthernityCloudRunner:
             key_set.key_version, self.network_config.CHAIN_ID, self.contract.get_protocol_address())
         line = challenge_line(envelope)
         cid = cidv1_raw(line.encode("ascii"))
-        self.key_store.keep(cid, keys)
+        self.key_ring.keep(cid, keys)
         return keys, cid, line
     def image_metadata(self, payload: bytes, input_data: Optional[bytes] = None) -> str:
         """The image string of the request being made (metadata1): the
@@ -1196,12 +1230,12 @@ class EthernityCloudRunner:
         }
 
     def _found_keys(self, challenge_cid: Optional[str]) -> Optional[RequestKeys]:
-        """The keys the key store gives under `challenge_cid`, None where it
-        gives none or cannot read them (logged)."""
+        """The keys the wallet's key ring gives under `challenge_cid`, None
+        where it gives none or cannot open them (logged, with the reason)."""
         if not challenge_cid:
             return None
         try:
-            return self.key_store.find(challenge_cid)
+            return self.key_ring.find(challenge_cid)
         except (KeyStoreError, ValueError) as error:
             self.logger.error(f"The keys of the request of {challenge_cid} are not read: {error}")
             return None
@@ -1652,8 +1686,8 @@ class EthernityCloudRunner:
         challenge = challenge_of(strings[0])
         keys = self._found_keys(challenge)
         if keys is None:
-            location = getattr(self.key_store, "location", lambda: "the key store")()
-            raise RequestError(KEYS_NOT_HELD.format(id=request_id, location=location), request_id, order_id)
+            raise RequestError(KEYS_NOT_HELD.format(id=request_id, location=self.key_store.location()), request_id,
+                               order_id)
         gateway = getattr(self.network_config, "IPFS_GATEWAY", None) or ETHERNITY_GATEWAY
         files = [challenge] + [str(text).split(":")[1] for text in strings[1:3]
                                if len(str(text).split(":")) > 1 and str(text).split(":")[1]]
@@ -2005,11 +2039,12 @@ class EthernityCloudRunner:
                 "keys_held": self._keys_held(challenge_of(metadata1))}
 
     def _keys_held(self, challenge_cid: Optional[str]) -> bool:
-        """Whether the key store gives the keys kept under `challenge_cid`."""
+        """Whether the wallet's key ring gives the keys kept under
+        `challenge_cid`."""
         if not challenge_cid:
             return False
         try:
-            return self.key_store.find(challenge_cid) is not None
+            return self.key_ring.find(challenge_cid) is not None
         except (KeyStoreError, ValueError):
             return False
 

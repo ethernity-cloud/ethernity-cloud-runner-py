@@ -298,7 +298,7 @@ def _attachable(monkeypatch, served=True, kept=True, placed_ago=0, approved=Fals
     challenge, payload = b"the challenge's line", b"the sealed payload"
     challenge_cid, payload_cid = unixfs_cid(challenge), unixfs_cid(payload)
     if kept:
-        w.runner.key_store.keep(challenge_cid, keys)
+        w.runner.key_ring.keep(challenge_cid, keys)
     endpoints.served[wait.API] = {challenge_cid: (200, challenge)}
     if served:
         endpoints.served[wait.API][payload_cid] = (200, payload)

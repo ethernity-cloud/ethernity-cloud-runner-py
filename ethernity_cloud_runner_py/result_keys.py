@@ -9,28 +9,44 @@ account. The public half of the result key rides in the sealed challenge
 (result_seal), and the client challenge gives the task wallet the result's
 signer is checked against and the order's proof key. Both are named by the
 request's challenge CID, field 4 of the request's image string: one request
-one record, and every order whose request carries that challenge opens with
+one entry, and every order whose request carries that challenge opens with
 it.
 
-The runner keeps a record before the request is sent and finds it again by
-the challenge CID: ResultKeyStore is the interface, FileKeyStore the store of
-one file a request.
-A record that is lost cannot be made again: the results sealed to its key do
+A ResultKeyStore keeps the entries' texts by name (the challenge CID) and
+never sees a key: put, get, delete, names and location, and its `seal`,
+"wallet" or "none". FileKeyStore is the store of one file an entry,
+`<challenge CID>.key`. KeyRing keeps and finds a wallet's keys in a store:
+an entry sealed under a key made from the wallet's signature over a fixed
+text (entry_seal) where the store's seal is "wallet", the default; not
+sealed where the caller chose "none" by its name. The signature is asked of
+the wallet before the first entry is written or read, twice, and held in
+memory alone; a wallet that signs the text differently twice keeps no entry
+and the runner sends no request (KeyStoreError, SIGNS_DIFFERENTLY). A
+written entry is read back, opened and compared before its request is sent.
+An entry that is lost cannot be made again: the results sealed to its key do
 not open for anyone.
 """
 
-import json
+import ctypes
 import os
-import re
 import secrets
-from typing import NamedTuple, Optional, Protocol
+import sys
+from typing import Callable, List, NamedTuple, Optional, Protocol
 
-from .utils import generate_client_challenge
+from . import entry_seal
+from .request_strings import raw_cid_digest
 from .suite2_kem import SEED_BYTES
+from .utils import generate_client_challenge
 
-# A challenge CID as the runner writes it: a CIDv1 in lower-case base32.
-CID_FORM = re.compile(r"b[a-z2-7]{20,120}")
-CHALLENGE_FORM = re.compile(r"[0-9a-f]{64}")
+SEALS = ("wallet", "none")
+ENTRY_SUFFIX = ".key"
+MOVEFILE_REPLACE_EXISTING = 0x1
+MOVEFILE_WRITE_THROUGH = 0x8
+SIGNS_DIFFERENTLY = ("The wallet {account} signs the text of the result keys differently each time it is asked, so "
+                     "its entries could not be opened again: no request is sent. FileKeyStore(seal=\"none\") keeps "
+                     "the keys of requests not sealed.")
+OTHER_SIGNATURE = ("{count} entries of the wallet {account} in {location} do not open with its signature: the wallet "
+                   "signs the text differently than it did when they were written. They are left as they are.")
 
 
 class KeyStoreError(RuntimeError):
@@ -52,14 +68,25 @@ def new_request_keys() -> RequestKeys:
 
 
 class ResultKeyStore(Protocol):
-    """Where a runner keeps the keys of its requests, by challenge CID."""
+    """Where a runner keeps the entries of its requests, by challenge CID,
+    as their texts; `seal` is "wallet" or "none"."""
+    seal: str
 
-    def keep(self, challenge_cid: str, keys: RequestKeys) -> None:
-        """Keeps `keys` under `challenge_cid`; raises KeyStoreError when it
-        cannot."""
+    def put(self, name: str, text: str) -> None:
+        """Keeps `text` under `name`, on lasting storage before it returns;
+        raises KeyStoreError when it cannot."""
 
-    def find(self, challenge_cid: str) -> Optional[RequestKeys]:
-        """The keys kept under `challenge_cid`, or None."""
+    def get(self, name: str) -> Optional[str]:
+        """The text kept under `name`, or None."""
+
+    def delete(self, name: str) -> None:
+        """Forgets the text kept under `name`."""
+
+    def names(self) -> List[str]:
+        """The names of the texts kept."""
+
+    def location(self) -> str:
+        """Where the texts are kept, in words the customer is told."""
 
 
 def default_directory() -> str:
@@ -67,49 +94,198 @@ def default_directory() -> str:
         os.path.expanduser("~"), ".ethernity-cloud", "keys")
 
 
-class FileKeyStore:
-    """A ResultKeyStore of one file a request in a directory of the
-    customer's machine (~/.ethernity-cloud/keys, or ETHERNITY_CLOUD_KEY_DIR,
-    or the directory given): `<challenge CID>.json`, the JSON object
-    {"challenge": <64 hex digits>, "resultKeySeed": <64 hex digits>}, written
-    to a file of its own, readable and writable by its owner alone, and then
-    renamed into place. A copy of the directory opens the results of its
-    requests on another machine."""
+def _challenge_cid(name: str) -> str:
+    """`name` where it is a challenge CID in its canonical spelling, else
+    ValueError."""
+    if not isinstance(name, str) or raw_cid_digest(name) is None:
+        raise ValueError(f"not a challenge CID: {name!r}")
+    return name
 
-    def __init__(self, directory: Optional[str] = None) -> None:
+
+class FileKeyStore:
+    """A ResultKeyStore of one file an entry in a directory of the
+    customer's machine (~/.ethernity-cloud/keys, or ETHERNITY_CLOUD_KEY_DIR,
+    or the directory given): `<challenge CID>.key`, the entry's text, written
+    to a file of its own, readable and writable by its owner alone, flushed
+    to the disk, and renamed into place with the directory's entry flushed
+    (replace_flushed) before put returns. `seal`, "wallet" (the default) or
+    "none", is what KeyRing seals its entries with. A copy of the directory
+    opens the results of its requests on another machine, for the same
+    wallet."""
+
+    def __init__(self, directory: Optional[str] = None, seal: str = "wallet") -> None:
+        if seal not in SEALS:
+            raise ValueError(f"seal is one of {SEALS}, not {seal!r}")
         self.directory = directory or default_directory()
+        self.seal = seal
 
     def location(self) -> str:
         return self.directory
 
-    def path(self, challenge_cid: str) -> str:
-        if not CID_FORM.fullmatch(challenge_cid):
-            raise ValueError(f"not a challenge CID: {challenge_cid!r}")
-        return os.path.join(self.directory, f"{challenge_cid}.json")
+    def path(self, name: str) -> str:
+        return os.path.join(self.directory, _challenge_cid(name) + ENTRY_SUFFIX)
 
-    def keep(self, challenge_cid: str, keys: RequestKeys) -> None:
-        path = self.path(challenge_cid)
-        record = json.dumps({"challenge": keys.client_challenge, "resultKeySeed": keys.result_key_seed.hex()})
+    def put(self, name: str, text: str) -> None:
+        path = self.path(name)
         try:
             os.makedirs(self.directory, mode=0o700, exist_ok=True)
             fd = os.open(f"{path}.tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w") as fh:
-                fh.write(record)
-            os.replace(f"{path}.tmp", path)
+            with os.fdopen(fd, "w", encoding="ascii", newline="") as fh:
+                fh.write(text)
+                fh.flush()
+                os.fsync(fh.fileno())
+            replace_flushed(f"{path}.tmp", path)
         except OSError as e:
-            raise KeyStoreError(f"{self.directory} cannot keep the keys of the request of {challenge_cid}: {e}")
+            raise KeyStoreError(f"{self.directory} cannot keep the keys of the request of {name}: {e}")
 
-    def find(self, challenge_cid: str) -> Optional[RequestKeys]:
-        path = self.path(challenge_cid)
+    def get(self, name: str) -> Optional[str]:
+        path = self.path(name)
         try:
-            with open(path) as fh:
-                record = json.load(fh)
+            with open(path, encoding="ascii", newline="") as fh:
+                return fh.read()
         except FileNotFoundError:
             return None
         except (OSError, ValueError) as e:
-            raise KeyStoreError(f"the keys of the request of {challenge_cid} cannot be read: {e}")
-        challenge, seed = record.get("challenge"), record.get("resultKeySeed")
-        if (not isinstance(challenge, str) or not CHALLENGE_FORM.fullmatch(challenge)
-                or not isinstance(seed, str) or not CHALLENGE_FORM.fullmatch(seed)):
-            raise KeyStoreError(f"the record of the request of {challenge_cid} is not of the store's form")
-        return RequestKeys(challenge, bytes.fromhex(seed))
+            raise KeyStoreError(f"the keys of the request of {name} cannot be read: {e}")
+
+    def delete(self, name: str) -> None:
+        try:
+            os.remove(self.path(name))
+        except FileNotFoundError:
+            pass
+
+    def names(self) -> List[str]:
+        try:
+            listed = os.listdir(self.directory)
+        except FileNotFoundError:
+            return []
+        return sorted(name[:-len(ENTRY_SUFFIX)] for name in listed
+                      if name.endswith(ENTRY_SUFFIX) and raw_cid_digest(name[:-len(ENTRY_SUFFIX)]) is not None)
+
+
+def replace_flushed(source: str, target: str) -> None:
+    """Renames the file `source` to `target`, replacing it, and returns once
+    the directory's entry is on the disk: on Windows by MoveFileExW with
+    MOVEFILE_WRITE_THROUGH, which returns once the move is flushed; elsewhere
+    by os.replace and an fsync of the directory. OSError where either
+    fails."""
+    if sys.platform == "win32":
+        _move_file_ex(source, target, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+        return
+    os.replace(source, target)
+    fd = os.open(os.path.dirname(target) or ".", os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _move_file_ex(source: str, target: str, flags: int) -> None:
+    """kernel32's MoveFileExW of `source` to `target` with `flags`
+    (Windows); OSError with the system's error where it fails."""
+    move = ctypes.WinDLL("kernel32", use_last_error=True).MoveFileExW
+    move.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32)
+    move.restype = ctypes.c_int
+    if not move(source, target, flags):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+class KeyRing:
+    """The keys of the requests of the wallet `account` in `store`, sealed
+    by the wallet's signature of entry_seal.seal_text where the store's seal
+    is "wallet". `sign(text)` is the wallet's EIP-191 signature of a text,
+    65 bytes."""
+
+    def __init__(self, store: ResultKeyStore, account: str, sign: Callable[[str], bytes],
+                 told: Callable[[str], None] = lambda text: None) -> None:
+        self.store = store
+        self.account = account.lower()
+        self.sign = sign
+        self.told = told
+        self._secret: Optional[bytes] = None
+        self._refused: Optional[str] = None
+
+    def secret(self) -> bytes:
+        """The secret of the wallet's entries: r || s of its signature of
+        the fixed text, asked twice the first time and held in memory.
+        KeyStoreError (SIGNS_DIFFERENTLY) where the two differ, and for a
+        signature of another length, v or account; that answer is the ring's
+        from then on, and the wallet is not asked again. A wallet that does
+        not sign is asked again the next time. Where entries of the account
+        stand in the store and none opens with it, OTHER_SIGNATURE is
+        told."""
+        if self._secret is not None:
+            return self._secret
+        if self._refused is not None:
+            raise KeyStoreError(self._refused)
+        text = entry_seal.seal_text(self.account)
+        try:
+            first, second = bytes(self.sign(text)), bytes(self.sign(text))
+        except Exception as error:
+            raise KeyStoreError(f"The wallet {self.account} did not sign the text of the result keys ({error}): no "
+                                "request is sent.") from error
+        if first != second:
+            self._refused = SIGNS_DIFFERENTLY.format(account=self.account)
+            raise KeyStoreError(self._refused)
+        try:
+            secret = entry_seal.signature_secret(first, self.account)
+        except entry_seal.EntryRefused as refused:
+            self._refused = f"{refused} No request is sent."
+            raise KeyStoreError(self._refused) from refused
+        self._secret = secret
+        self._tell_unopened(secret)
+        return secret
+
+    def _tell_unopened(self, secret: bytes) -> None:
+        sealed, opened = 0, 0
+        for name in self.store.names():
+            text = self.store.get(name) or ""
+            if entry_seal.entry_account(text) != self.account or not entry_seal.entry_sealed(text):
+                continue
+            sealed += 1
+            try:
+                entry_seal.open_entry(text, self.account, raw_cid_digest(name), secret)
+                opened += 1
+            except entry_seal.EntryRefused:
+                continue
+        if sealed and not opened:
+            self.told(OTHER_SIGNATURE.format(count=sealed, account=self.account, location=self.store.location()))
+
+    def keep(self, challenge_cid: str, keys: RequestKeys) -> None:
+        """Keeps `keys` under `challenge_cid`, sealed where the store's seal
+        is "wallet", read back, opened and compared before it returns;
+        KeyStoreError where they do not come back."""
+        _challenge_cid(challenge_cid)
+        if self.store.seal == "wallet":
+            text = entry_seal.sealed_entry(self.account, keys.client_challenge, keys.result_key_seed,
+                                           raw_cid_digest(challenge_cid), self.secret())
+        else:
+            text = entry_seal.plain_entry(self.account, keys.client_challenge, keys.result_key_seed)
+        self.store.put(challenge_cid, text)
+        if self.find(challenge_cid) != keys:
+            raise KeyStoreError(f"The keys of the request of {challenge_cid} do not come back from "
+                                f"{self.store.location()}: no request is sent.")
+
+    def find(self, challenge_cid: str) -> Optional[RequestKeys]:
+        """The keys kept under `challenge_cid`, or None where none is kept.
+        KeyStoreError for an entry that does not open, with the reason:
+        another account's, or one the wallet's signature does not open."""
+        text = self.store.get(_challenge_cid(challenge_cid))
+        if text is None:
+            return None
+        try:
+            opened = entry_seal.open_entry(text, self.account, raw_cid_digest(challenge_cid),
+                                           self.secret() if entry_seal.entry_sealed(text) else None)
+        except entry_seal.EntryRefused as refused:
+            raise KeyStoreError(str(refused)) from refused
+        return RequestKeys(opened.client_challenge, opened.result_key_seed)
+
+    def export(self, challenge_cid: str) -> str:
+        """The not-sealed text of the entry kept under `challenge_cid`, for a
+        copy the customer keeps where it chooses; any store of either runner
+        reads it as it reads an entry. KeyStoreError where none is kept or
+        it does not open."""
+        keys = self.find(challenge_cid)
+        if keys is None:
+            raise KeyStoreError(f"{self.store.location()} holds no keys of the request of {challenge_cid}.")
+        return entry_seal.plain_entry(self.account, keys.client_challenge, keys.result_key_seed)

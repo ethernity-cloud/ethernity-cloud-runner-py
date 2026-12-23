@@ -150,7 +150,7 @@ def test_each_task_stores_its_challenge_in_the_stored_form(monkeypatch, tmp_path
         assert form_refusal(stored) is None, stored
         result_key = KEM.result_key_pair(runner.request_keys.result_key_seed)[1]
         assert read_blob(_opened(stored, runner)) == (challenge, result_key)
-        assert runner.key_store.find(cid) == runner.request_keys
+        assert runner.key_ring.find(cid) == runner.request_keys
     assert len(challenges) == TASKS, "every task draws a challenge of its own"
 
 

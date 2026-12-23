@@ -23,6 +23,7 @@ from ethernity_cloud_runner_py.challenge_blob import read_blob
 from ethernity_cloud_runner_py.enums import ZERO_CHECKSUM
 from ethernity_cloud_runner_py.ipfs import StorageLimitError, cidv1_raw
 from ethernity_cloud_runner_py.request_strings import raw_cid_digest, suite_of
+from ethernity_cloud_runner_py.result_keys import FileKeyStore
 from ethernity_cloud_runner_py.session import EthernityCloudSession, SessionError
 from ethernity_cloud_runner_py.suite2_kem import KEM
 
@@ -66,7 +67,7 @@ def test_a_request_names_suite_2_and_its_challenge_and_binds_its_objects(sealed,
     entry = runner.network_config
     challenge, result_key = read_blob(open_envelope(base64.b64decode(runner.challenge_line), TRUSTEDZONE_PRIVATE_KEY,
                                                     entry.CHAIN_ID, entry.PROTOCOL_ADDRESS).decode("utf-8"))
-    keys = runner.key_store.find(cid)
+    keys = runner.key_ring.find(cid)
     assert keys == runner.request_keys and challenge == keys.client_challenge
     assert result_key == KEM.result_key_pair(keys.result_key_seed)[1]
     added = kubo.files()
@@ -100,12 +101,12 @@ def test_a_payload_held_above_the_intakes_limit_is_named_by_the_next_request_wit
 
 
 def test_a_held_payload_whose_keys_the_store_does_not_hold_is_sealed_again_for_a_new_challenge(
-        sealed, monkeypatch):
+        sealed, monkeypatch, tmp_path):
     runner, sent, kubo = _requested(monkeypatch)
     held = _held_above_the_intakes_limit(runner, "c" * 5000)
     first = runner.challenge_ipfs_hash
     runner.set_storage_ipfs(API)
-    runner.key_store = SimpleNamespace(find=lambda cid: None, keep=lambda cid, keys: None)
+    runner.set_key_store(FileKeyStore(str(tmp_path / "another store")))
     assert runner.create_task("c" * 5000) is True
     assert runner.challenge_ipfs_hash != first and runner.script_hash != held.cid
 
