@@ -8,14 +8,17 @@ A text is an envelope by spec handover.json objects.plaintexts.result: one
 JSON text of RFC 8259 with only space, tab, LF and CR around its one value,
 no byte order mark, arrays and objects nested at most ENVELOPE_MAX_DEPTH deep
 (the outermost at 1), of a member written twice the last, its outermost
-value an object whose ecld is a number of value 1. A number is read by its
-value from its text, of any length. An envelope of a task's result is bound
-to its order where its order_id is a number of the order's value and its
-challenge a string equal to the run's enclave challenge, as both
-trustedzones read it; nothing else of it is held to anything.
-`parse_result_envelope` decodes it (and passes every other text through
-untouched), exposing both the typed view and a legacy string view so
-existing dApp code that treats results as strings keeps working.
+value an object whose ecld is a number of value 1. The ecld and the order_id
+of an envelope are read by their value from their text, of any length. An
+envelope of a task's result is bound to its order where its order_id is a
+number of the order's value and its challenge a string equal to the run's
+enclave challenge, as both trustedzones read it; nothing else of it is held
+to anything. `parse_result_envelope` decodes it (and passes every other
+text through untouched), exposing both the typed view and a legacy string
+view so existing dApp code that treats results as strings keeps working. In
+the typed view a whole-number literal is its int where it holds at most
+INT_TEXT_DIGITS digits, counted before it is converted, and stands as its
+text where it holds more.
 
 `StateCache` stores the ESR state carried by result envelopes, keyed by
 (network, enclave wallet, state key). The runner auto-populates it from every result
@@ -30,12 +33,13 @@ import re
 import threading
 import time
 from decimal import Decimal, InvalidOperation
-from typing import Optional
+from typing import Optional, Union
 
 ENVELOPE_MAX_DEPTH = 512
-# The digits of a whole number int() reads from its text; a longer one is
-# read through Decimal, which int() converts with no bound of digits.
-INT_TEXT_DIGITS = 4000
+# The most digits of a whole number Python converts to and from text by
+# default (sys.int_info.default_max_str_digits): a literal of more digits
+# stands in the typed view as its text, so the view passes json.dumps.
+INT_TEXT_DIGITS = 4300
 _STRUCTURE = re.compile(r'["\[\]{}]')
 
 
@@ -47,8 +51,11 @@ def _refused(constant):
     raise ValueError(f"{constant} is no JSON value")
 
 
-def _whole(text: str) -> int:
-    return int(text) if len(text) <= INT_TEXT_DIGITS else int(Decimal(text))
+def _whole(text: str) -> Union[int, str]:
+    """A whole-number literal's int where it holds at most INT_TEXT_DIGITS
+    digits, counted before any conversion; else its text."""
+    digits = len(text) - text.startswith("-")
+    return int(text) if digits <= INT_TEXT_DIGITS else text
 
 
 def _value(number) -> Optional[Decimal]:
@@ -150,26 +157,16 @@ def parse_result_envelope(raw, order_id: Optional[int] = None, challenge: Option
         except Exception:
             out["type"] = "text"
             out["data"] = rdata
-            out["legacy"] = _text_view(lambda: str(rdata), raw)
+            out["legacy"] = str(rdata)
     elif rtype == "json":
         out["type"] = "json"
         out["data"] = rdata
-        out["legacy"] = _text_view(lambda: json.dumps(rdata, separators=(",", ":")), raw)
+        out["legacy"] = json.dumps(rdata, separators=(",", ":"))
     else:
         out["type"] = "text"
-        out["data"] = "" if rdata is None else _text_view(lambda: str(rdata), raw)
+        out["data"] = "" if rdata is None else str(rdata)
         out["legacy"] = out["data"]
     return out
-
-
-def _text_view(view, raw: str) -> str:
-    """`view()`, the text a value is shown as; the envelope's text `raw`
-    where the value holds a whole number Python does not write as text
-    (sys.get_int_max_str_digits)."""
-    try:
-        return view()
-    except ValueError:
-        return raw
 
 
 class StateCache:

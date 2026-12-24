@@ -42,11 +42,16 @@ RUN_TEXTS = (
     "SECURELOCK_SILENT: the run started after the start allowance.",
 )
 # The texts of the limits (result-fields.json v6.limits.texts): <p> the
-# position of a session's input, a plain decimal below field 8.
+# position of a session's input, a plain decimal below field 8 and below
+# INPUT_ROW_BOUND.
 ANSWER_LATE = "SESSION_RELAY_FAULT: a finished answer was not on the chain within the limit."
 INPUT_LATE = "SESSION_RELAY_FAULT: session input <p> was not delivered within the limit."
 ANSWER_UNREAD = "CHAIN_UNAVAILABLE: the limit of a finished answer passed while the chain was not read."
 INPUT_UNREAD = "CHAIN_UNAVAILABLE: the limit of session input <p> passed while the chain was not read."
+# The input rows of a session a field 2 is held to by position: the first
+# 1,024, the rows the validators' members read and no more
+# (result-fields.json v6.membersChecks.rowBound, v6.limits.textsRule).
+INPUT_ROW_BOUND = 1024
 # The codes of a failure of the program or of its request that is paid.
 PROGRAM_CODES = tuple(range(1, 9)) + tuple(range(21, 33)) + (35, 36, 38, 60)
 # The readings of a stored result whose test the validators waive on an
@@ -154,12 +159,12 @@ RUN_TEXT_DIGESTS = frozenset(_sha256(text) for text in RUN_TEXTS)
 
 def limit_text(field2: str, texts: Tuple[str, str], inputs: Optional[int]) -> Optional[str]:
     """Which of `texts` (an answer's fixed text, an input's form) field 2 is
-    the SHA-256 of: "answer", "input" for the form at a position below
-    `inputs` (field 8), else None."""
+    the SHA-256 of: "answer", "input" for the form at a position below the
+    smaller of `inputs` (field 8) and INPUT_ROW_BOUND, else None."""
     answer, form = texts
     if field2 == _sha256(answer):
         return "answer"
-    for position in range(inputs or 0):
+    for position in range(min(inputs or 0, INPUT_ROW_BOUND)):
         if field2 == _sha256(form.replace("<p>", str(position))):
             return "input"
     return None

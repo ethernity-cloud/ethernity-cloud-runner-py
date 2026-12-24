@@ -2,7 +2,8 @@
 (verdict-word.json ends, result-fields.json v6.run.texts and v6.limits.texts):
 each row of the table, the rows paid on every class held to the codes of
 ends[0], 20 and 62 on both classes, field 20 of 0 under each kind of code,
-the texts of a 62, a 39 and a 47, the readings of a stored result, and what
+the texts of a 62, a 39 and a 47 (an input named among the first
+v6.membersChecks.rowBound input rows alone), the readings of a stored result, and what
 an -unsafe network changes. Then the runner over the stand-in chain: an end
 whose row sends the task again is kept as the run's fault only for an order
 whose session holds no row."""
@@ -118,6 +119,27 @@ def test_a_39_and_a_47_are_read_by_the_text_of_their_limit():
         assert _row(code).sent_again and not _row(code).paid, code
     for code in (47, 59, 63):
         assert not _row(code).sent_again and not _row(code).paid, code
+
+
+def test_an_input_is_named_among_the_first_input_rows_the_members_read_and_no_further():
+    """Each position of the vectors under a field 8 above it, of 1,024 and of 2^64 - 1; the form at position
+    1,024 names no input under any field 8, nor does a text that is no form's."""
+    v6 = spec("result-fields.json")["v6"]
+    assert result_report.INPUT_ROW_BOUND == v6["membersChecks"]["rowBound"] == 1024
+    limits = v6["limits"]["texts"]
+    for name, code, found, none in (("inputLate", 39, "inputLate", "relay"),
+                                    ("inputUnread", 47, "limitUnread", "chain")):
+        for vector in limits[name]["vectors"]:
+            for inputs in (vector["position"] + 1, 1024, 2 ** 64 - 1):
+                assert _row(code, field2=vector["sha256"], inputs=inputs).name == found, (name, vector, inputs)
+        beyond = _sha(limits[name]["form"].replace("<p>", "1024"))
+        assert _row(code, field2=beyond, inputs=2 ** 64 - 1).name == none
+        assert _row(code, field2=beyond, inputs=1025).name == none
+        assert _row(code, field2=_sha(limits[name]["form"]), inputs=4096).name == none
+    assert result_report.limit_text(_sha(result_report.INPUT_LATE.replace("<p>", "1023")),
+                                    (result_report.ANSWER_LATE, result_report.INPUT_LATE), 1024) == "input"
+    assert result_report.limit_text(_sha(result_report.INPUT_LATE.replace("<p>", "1024")),
+                                    (result_report.ANSWER_LATE, result_report.INPUT_LATE), 2 ** 64 - 1) is None
 
 
 @pytest.mark.parametrize("reading", READ_TESTS)
