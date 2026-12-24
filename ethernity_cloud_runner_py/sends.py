@@ -25,7 +25,8 @@ to its end:
    used or the transaction known (NOT_REFUSED) are no refusal: the node may
    have mined these very bytes. A nonce held in the pool by another program
    of the wallet (NONCE_HELD) is passed over: the call is signed at the next
-   nonce, NEXT_NONCE_ATTEMPTS times at most.
+   nonce, NEXT_NONCE_ATTEMPTS times at most. Each answer is matched as a
+   whole phrase of the node's message (_names).
 4. Settling, every POLL_SECONDS: the receipt of any of the send's hashes
    decides first, status 1 landed, status 0 reverted (SendReverted, the
    reason read by replaying the call at its block). Without one, at the
@@ -49,6 +50,7 @@ to its end:
    cap and is never signed again above it; a send that is not sent again
    (Send.again False) ends lost with SendRefused.
 """
+import re
 import threading
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
@@ -65,9 +67,11 @@ RECEIPT_NOTICE_SECONDS = 60
 STILL_SECONDS = 180
 NOTICE_EVERY_SECONDS = 60
 NEXT_NONCE_ATTEMPTS = 20
-# What a node answers, in lower case, to bytes it may have mined: no refusal.
-NOT_REFUSED = ("nonce too low", "nonce is too low", "oldnonce", "already known", "already imported",
-               "known transaction")
+# What a node answers, in lower case, to bytes it may have mined: no refusal
+# (geth's and bor's "already known", formerly "known transaction",
+# Nethermind's "AlreadyKnown" and "OldNonce", OpenEthereum's and Parity's).
+NOT_REFUSED = ("nonce too low", "nonce is too low", "oldnonce", "already known", "alreadyknown",
+               "already imported", "known transaction")
 # What a node answers, in lower case, to a nonce another transaction holds in its pool.
 NONCE_HELD = ("replacement transaction underpriced", "same nonce in the queue")
 # The least step of a fee signed again at the same nonce: 12.5 %, as 9 / 8.
@@ -137,7 +141,10 @@ _NONCE_LOCK = threading.Lock()
 
 
 def _names(message: str, texts: tuple) -> bool:
-    return any(text in message for text in texts)
+    """Whether the lower-cased `message` holds one of `texts` as a whole
+    phrase: neither preceded nor followed by a letter or a digit, so
+    "unknown transaction" does not name "known transaction"."""
+    return any(re.search(rf"(?<![a-z0-9]){re.escape(text)}(?![a-z0-9])", message) for text in texts)
 
 
 class _Open:

@@ -351,6 +351,33 @@ def _sender(contract, ended=lambda: False):
     return Sender(contract, lambda text: None, ended, Clock())
 
 
+def test_a_first_hand_over_answered_unknown_transaction_type_is_the_nodes_refusal():
+    """"rlp: unknown transaction type 7" holds "known transaction" inside a word: it is the node's refusal of
+    bytes it did not take, told, and nothing of the send is in the pool."""
+    node = _Node(80002, [{"code": -32000, "message": "rlp: unknown transaction type 7"}] * 20)
+    contract = _contract(node)
+    told = []
+    with pytest.raises(SendRefused) as refused:
+        Sender(contract, told.append, lambda: False, Clock()).send(_purpose(contract))
+    assert refused.value.reason == "rlp: unknown transaction type 7"
+    assert told == ["The approval: the node refused the transaction (rlp: unknown transaction type 7); nothing was "
+                    "sent."]
+    assert len(node.handed) == 1 and node.pool == {}
+
+
+@pytest.mark.parametrize("answer", [GETH_HELD, {"code": -32000, "message": "known transaction: 5180e592"},
+                                    {"code": -32010, "message": "AlreadyKnown"}, PARITY_HELD],
+                         ids=["geth", "geth before 1.9", "nethermind", "openethereum"])
+def test_a_first_hand_over_answered_that_the_node_holds_the_transaction_is_no_refusal_of_the_send(answer):
+    """The node's answer that it holds the bytes is no refusal: the same bytes are handed over again until the
+    node takes them, and the send lands with one transaction."""
+    node = _Node(80002, [answer])
+    contract = _contract(node)
+    landed = _sender(contract).send(_purpose(contract))
+    assert landed.transaction_hash == _taken(node)
+    assert len(set(node.handed)) == 1
+
+
 def test_a_send_whose_hand_overs_are_answered_503_hands_the_same_transaction_over_until_it_is_taken():
     """The gateway passes none of the first hand-overs on and answers each HTTP 503: the transaction may be
     held, so its bytes go to the node again until it takes them, and no other transaction is built."""
