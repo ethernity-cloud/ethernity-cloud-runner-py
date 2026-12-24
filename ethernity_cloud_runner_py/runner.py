@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import time
@@ -3358,7 +3359,6 @@ class EthernityCloudRunner:
         enclave_wallet: Optional[str] = None,
         read_code: Optional[str] = None,
         force: bool = False,
-        trust_min_version: Optional[int] = None,
         securelock_enclave: Optional[str] = None,
         securelock_version: Optional[str] = None,
         node_address: str = "",
@@ -3368,9 +3368,11 @@ class EthernityCloudRunner:
 
         Serves the state from the cache while a FREE on-chain check
         (`getState` eth_call) confirms it is current; otherwise submits one
-        state-fetch task (the SDK's built-in `esr_fetch`, or `read_code` if
-        given), whose result's states are held to the chain as every
-        result's (_hold_states), the saved one entering the cache. The
+        state-fetch task (the SDK's built-in `esr_fetch`, called with the key
+        as a string literal of the language, json.dumps(key,
+        ensure_ascii=False); or `read_code` if given, as it stands), whose
+        result's states are held to the chain as every result's
+        (_hold_states), the saved one entering the cache. The
         network is read once, as the call begins: the cache is read under
         that network's key (_state_network) and the address of the state
         registry its PoX names (_state_registry;
@@ -3381,10 +3383,8 @@ class EthernityCloudRunner:
         otherwise, before any task). A state cached on another network or of
         another registry is not served. A cached entry is served where its
         cid and the registry's are both known and the same; where either is
-        missing, where the two versions are the same; and with
-        `trust_min_version`, also where the registry's version is at or
-        below it and the entry's own version at or above it. LOCAL mode
-        reads no registry: every read runs the task.
+        missing, where the two versions are the same. LOCAL mode reads no
+        registry: every read runs the task.
 
         Wallet resolution: explicit `enclave_wallet`, else the wallet learned
         from previous result envelopes for this enclave (self-healing across
@@ -3393,7 +3393,7 @@ class EthernityCloudRunner:
         Returns {state, version, cid, wallet, from_cache, checked_on_chain,
         standing}: `standing` the result entry's (result_states) on a task,
         SAVED for a cached entry whose cid or version is the registry's, None
-        for one trust_min_version served and in LOCAL mode.
+        in LOCAL mode.
         """
         with self._change_lock:
             network_name, network_type = self.network_name, self.network_type
@@ -3410,7 +3410,7 @@ class EthernityCloudRunner:
                 try:
                     onchain = self._read_before_request(lambda: registry.at_head(wallet, key))
                     checked_on_chain = True
-                    standing = self._cached_standing(entry, onchain, trust_min_version)
+                    standing = self._cached_standing(entry, onchain)
                     if standing is not False:
                         return {
                             "state": entry.get("state"),
@@ -3430,7 +3430,7 @@ class EthernityCloudRunner:
                     checked_on_chain = False
 
         # Miss / stale / forced: run one state-fetch task and cache its result.
-        code = read_code or f"esr_fetch('{key}')"
+        code = read_code or f"esr_fetch({json.dumps(key, ensure_ascii=False)})"
         if enclave_name is None or securelock_version is None and self.securelock_version is None:
             if enclave_name is None:
                 raise ValueError(
@@ -3478,23 +3478,17 @@ class EthernityCloudRunner:
         }
 
     @staticmethod
-    def _cached_standing(entry: Dict[str, Any], onchain: State, trust_min_version: Optional[int]) -> Any:
+    def _cached_standing(entry: Dict[str, Any], onchain: State) -> Any:
         """Whether esr_read serves the cached `entry` against the registry's
         state `onchain`: SAVED where both cids are known and the same, or
-        where one is missing and the two versions are the same; with
-        `trust_min_version`, None where the registry's version is at or
-        below it and the entry's own version at or above it; else False."""
+        where one is missing and the two versions are the same; else
+        False."""
         cached = entry.get("cid")
         if cached and onchain.cid:
             served = cached == onchain.cid
         else:
             served = int(entry.get("version", -1)) == onchain.version
-        if served:
-            return SAVED
-        if (trust_min_version is not None and onchain.version <= int(trust_min_version)
-                and int(entry.get("version", -1)) >= int(trust_min_version)):
-            return None
-        return False
+        return SAVED if served else False
     def _state_registry(self, call: str) -> StateRegistry:
         """The state registry of the runner's PoX, its stateRegistryAddress()
         as verify_protocol keeps it (read where it was not), on the runner's

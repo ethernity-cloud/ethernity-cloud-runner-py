@@ -6,14 +6,15 @@ a runner moved with set_network and in a cache file two runners share. One
 esr_read reads the network once: its cache key, its free check and its
 state-fetch task are those of the network the call began on. A cached entry
 is served where its cid is the registry's; the versions decide only where a
-cid is missing; trust_min_version serves an entry of another cid only where
-the registry's version is at or below it and the entry's own at or above
-it. Over a stand-in chain with the release's contracts (runner_world.py),
+cid is missing. The state-fetch task's payload names the key as a string
+literal of the language, whatever the key holds. Over a stand-in chain with
+the release's contracts (runner_world.py),
 the runners on BLOXBERG TESTNET and on POLYGON AMOY with the deployment's
 contracts: each network's state registry holds the key "counter" of the
 wallet at version 1 with CID, and the state-fetch task is a stand-in whose
 result carries the state of the network the runner is on, held to the chain
 as a result's states are."""
+import ast
 import json
 
 import pytest
@@ -177,26 +178,41 @@ def test_the_versions_decide_only_where_a_cid_is_missing(w):
     assert _read(runner) == ({"network": "amoy"}, False, True)
 
 
-@pytest.mark.parametrize("cached, served", [(2, False), (5, True)])
-def test_trust_min_version_serves_an_entry_only_at_or_above_it(w, cached, served):
-    """The registry at version 4, the cache at `cached` with another cid, trust_min_version 5: a cached 2 runs
-    the task, a cached 5 is served."""
-    for index in range(3):
-        state_commit(w.chain, AMOY_REGISTRY, ENCLAVE_WALLET, "counter", cidv1_raw(b"%d" % index))
-        w.chain.mine()
+class _Payload(Exception):
+    """What the state-fetch task of _asked raises: its payload."""
+
+
+def _asked(w, key, **settings):
+    """The payload of the state-fetch task esr_read runs for `key` on POLYGON AMOY with `settings`: the task is a
+    stand-in that raises it."""
     runner = _runner(w, AMOY)
-    cache = runner.enable_state_cache()
-    cache.set("polygon_amoy", AMOY_REGISTRY, ENCLAVE_WALLET, "counter", {"cached": cached}, cached,
-              cidv1_raw(b"the caller's own save"))
-    w.fetched = {"version": 4, "cid": cidv1_raw(b"2")}
-    answer = runner.esr_read("counter", enclave_wallet=ENCLAVE_WALLET, securelock_enclave=SECURELOCK,
-                             securelock_version="v3", trust_min_version=5)
-    if served:
-        assert (answer["state"], answer["from_cache"], answer["standing"]) == ({"cached": 5}, True, None)
-        assert w.tasks == []
-    else:
-        assert (answer["state"], answer["from_cache"], answer["standing"]) == ({"network": "amoy"}, False, SAVED)
-        assert w.tasks == [AMOY]
+
+    def run(resources, enclave, version, code, **kwargs):
+        raise _Payload(code)
+
+    runner.run = run
+    with pytest.raises(_Payload) as asked:
+        runner.esr_read(key, enclave_wallet=ENCLAVE_WALLET, securelock_enclave=SECURELOCK, securelock_version="v3",
+                        **settings)
+    return asked.value.args[0]
+
+
+@pytest.mark.parametrize("key", ["it's", 'say "hi"', "back\\slash", "two\nlines", "zürich-état-東京", "profile-7"])
+def test_the_state_fetch_payload_names_the_key_as_a_string_literal_of_the_language(w, key):
+    """A key with a single quote, a double quote, a backslash, a line end and one outside ASCII: the payload is
+    esr_fetch(<json.dumps(key, ensure_ascii=False)>), and Python reads the literal back as the key."""
+    payload = _asked(w, key)
+    assert payload == f"esr_fetch({json.dumps(key, ensure_ascii=False)})"
+    assert payload.startswith("esr_fetch(") and payload.endswith(")")
+    assert ast.literal_eval(payload[len("esr_fetch("):-1]) == key
+
+
+def test_profile_7_gives_esr_fetch_of_its_double_quoted_literal(w):
+    assert _asked(w, "profile-7") == 'esr_fetch("profile-7")'
+
+
+def test_a_read_code_the_caller_gives_is_the_payload_as_it_stands(w):
+    assert _asked(w, "it's", read_code="read_it('x')") == "read_it('x')"
 
 
 def test_a_fetched_state_the_registry_does_not_hold_is_given_with_its_standing_and_not_cached(w):
