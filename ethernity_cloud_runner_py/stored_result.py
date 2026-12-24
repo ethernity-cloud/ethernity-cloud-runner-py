@@ -19,11 +19,12 @@ the pointer of the CID after the transaction, its twenty-two fields, then the
 task code. The fields
 of the result string are read by position: closing_position its fields 18
 and 19 and run_block its field 20, on a suite-2 result of twenty-two fields
-or more with its tag.
+or more with its tag, and plain_rows its fields 10, 9 and 15 on a plain
+task's.
 """
 import base64
 import re
-from typing import List, NamedTuple, Optional, Union
+from typing import List, NamedTuple, Optional, Tuple, Union
 
 from eth_keys import keys
 from eth_utils import keccak
@@ -62,6 +63,13 @@ CLOSE_FIELDS = (18, 19)
 CLOSING_READ_FIELDS = 20
 SESSION_STATUS_FIELD = 11
 PLAIN_STATUS = "0f"
+# A plain task's rows (result-fields.json v6.plainTaskRows, fields): field
+# 10 the count of its output rows, a plain decimal of at most 2^32 - 1;
+# field 9 their head, 64 lower-case hex digits; field 15 the time the last
+# landed, a plain decimal of at most 2^64 - 1.
+OUTPUTS_FIELD, OUTPUT_HEAD_FIELD, LANDED_AT_FIELD = 10, 9, 15
+UINT32_MAX = 2 ** 32 - 1
+HEAD_TEXT = re.compile(r"[0-9a-f]{64}")
 
 
 class StoredRead(NamedTuple):
@@ -332,6 +340,24 @@ def closing_position(fields: List[str], session_request: bool) -> Union[None, tu
     if close_block == 0:
         return None
     return close_block, close_rows
+
+
+def plain_rows(fields: List[str]) -> Optional[Tuple[Optional[int], Optional[str], Optional[int]]]:
+    """(outputs counted, output head, landed at) of the result whose fields
+    are `fields`, a plain task's (field 11 0f): fields 10, 9 and 15, each
+    None where it is absent or outside its form; None for a result whose
+    field 11 is not 0f."""
+    if len(fields) <= SESSION_STATUS_FIELD or fields[SESSION_STATUS_FIELD] != PLAIN_STATUS:
+        return None
+
+    def plain(index: int, maximum: int) -> Optional[int]:
+        if len(fields) <= index or field_refusal(fields[index], maximum) is not None:
+            return None
+        return int(fields[index])
+
+    head = fields[OUTPUT_HEAD_FIELD]
+    return (plain(OUTPUTS_FIELD, UINT32_MAX), head if HEAD_TEXT.fullmatch(head) else None,
+            plain(LANDED_AT_FIELD, UINT64_MAX))
 
 
 def run_block(body: List[str]) -> Union[int, FieldRefused]:

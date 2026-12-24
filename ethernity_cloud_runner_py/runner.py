@@ -82,6 +82,9 @@ ENDED_UNRESULTED = {2: "the validators refunded the order while it ran", 3: "it 
                     4: "it was rejected"}
 STARTED_NO_PROGRAM = "No program was started."
 STARTED_LATE = "The program started {s} s after the order's start was recorded."
+PLAIN_COVER = ("Order {order}: the result counts {counted} output rows with the head {head}, and the order's session "
+               "holds {outputs} with the head {session_head}: its node posted a cover other than the result's. "
+               "Nothing else of the result changes.")
 SAVES_STAND = ("The order's session holds rows on the chain: its saves stand, and the task is not sent again.")
 LARGE_FILES_KEPT = ("The order's files are above the bound the validators check, so a fault of their delivery is "
                     "the requester's: the task is not sent again.")
@@ -1394,8 +1397,9 @@ class EthernityCloudRunner:
         names held to the chain at the head the order's end was read at
         ("result_states", _hold_states; [] for every other text). "success" where every
         test stands and the code is 0. The run's block and the start's time
-        (_run_fields), and the row of the end (result_report.row_of: its
-        "report" and "result_told", _report) stand beside them."""
+        (_run_fields), a plain task's output rows (_plain_rows), and the row
+        of the end (result_report.row_of: its "report" and "result_told",
+        _report) stand beside them."""
         if keys is None:
             if request is None:
                 keys, request = self.request_keys, self._request_fields()
@@ -1461,6 +1465,7 @@ class EthernityCloudRunner:
             "result_reading": reading.why,
             "result_note": note,
             **self._run_fields(reads, order_id, end.head, run, reading.why is None),
+            **self._plain_rows(reads, order_id, end.head, result_fields, reading.why is None),
             **self._report(row, order_id, code),
         })
         binding = (order_id, result_fields[3]) if reading.why is None and code == 0 else None
@@ -1507,6 +1512,28 @@ class EthernityCloudRunner:
         if started_at and run_at - started_at > seconds and (blocks == 0 or run - start_block > blocks):
             self.logger.warning(f"Order {order_id}: " + STARTED_LATE.format(s=run_at - started_at))
         return fields
+
+    def _plain_rows(self, reads: ChainReads, order_id: int, head: int, fields: List[str],
+                    read: bool) -> Dict[str, Any]:
+        """The result's fields of a plain task's output rows, of a result
+        whose reading stands (`read`) and whose field 11 is 0f
+        (stored_result.plain_rows): "outputs_counted" field 10,
+        "output_head" field 9 and "landed_at" field 15, each None where its
+        field is outside its form; None for each on every other result.
+        Fields 10 and 9 are held to sessionOf's outputs and outputHead at
+        `head`: a difference is told (PLAIN_COVER) and changes nothing
+        else."""
+        rows = stored_result.plain_rows(fields) if read else None
+        if rows is None:
+            return {"outputs_counted": None, "output_head": None, "landed_at": None}
+        counted, output_head, landed_at = rows
+        session = self._polled(lambda: reads.call_at(head, self.contract.pox_contract.functions.sessionOf(order_id)))
+        outputs, session_head = int(session[4]), bytes(session[10]).hex()
+        if counted != outputs or output_head != session_head:
+            self.logger.warning(PLAIN_COVER.format(order=order_id, counted=fields[stored_result.OUTPUTS_FIELD],
+                                                   head=fields[stored_result.OUTPUT_HEAD_FIELD], outputs=outputs,
+                                                   session_head=session_head))
+        return {"outputs_counted": counted, "output_head": output_head, "landed_at": landed_at}
 
     def _run_allowance(self, reads: ChainReads, head: int, order_id: int) -> Tuple[int, int]:
         """(seconds, blocks) a program may start after its order's start was

@@ -8,6 +8,8 @@ it, and the endpoints that serve its result.txt.
   object), signed by the task wallet the client challenge and the enclave
   challenge derive as the call _addResultToOrder, v3:, the transaction and
   the CID of result.txt, the text sealed to the request's result key.
+- output_head(...): an order's output head, its start head folded over its
+  rows, which a plain task's result states as its field 9.
 - Endpoints: requests.post and requests.get of ipfs.py, each endpoint (the
   caller's API, a gateway) answering from a dict of its own; `asked` keeps
   the URLs in the order they were asked."""
@@ -15,6 +17,7 @@ import hashlib
 
 from eth_abi import encode
 from eth_account import Account
+from eth_utils import keccak
 from web3 import Web3
 
 from ethernity_cloud_runner_py import proof_tags
@@ -33,13 +36,25 @@ def task_key(client_challenge, enclave_challenge=ENCLAVE_CHALLENGE):
     return "0x" + hashlib.sha256(inner.encode()).hexdigest()
 
 
+def output_head(chain_id, pox, order_id, task_wallet, attestation, rows):
+    """The output head of an order's session (session-rows.json heads): the start head of the start of
+    `task_wallet` with `attestation`, folded over the bytes of each row of `rows`."""
+    head = keccak(encode(["string", "uint256", "address", "uint256", "address", "bytes32"],
+                         ["PoxSessions.start", chain_id, Web3.to_checksum_address(pox), order_id,
+                          Web3.to_checksum_address(task_wallet), keccak(attestation)]))
+    for row in rows:
+        head = keccak(head + keccak(row))
+    return head
+
+
 def result_string(keys, order_id, chain_id, pox, code, text_sha256, cid, run_block="30001190", status="0f",
-                  key=None):
+                  key=None, outputs="0", head="1" * 64, landed_at="0"):
     """The v6t result string of `code` whose field 2 is `text_sha256`, tagged for the order over `cid`'s
-    pointer (None: no object) by the task wallet of `key` (the derived one where None)."""
+    pointer (None: no object) by the task wallet of `key` (the derived one where None); fields 10, 9 and 15
+    `outputs`, `head` and `landed_at`."""
     key = key or task_key(keys.client_challenge)
-    body = ":".join(["v6t", str(code), text_sha256, ENCLAVE_CHALLENGE, "0" * 64, "00", "", "0" * 64, "0", "1" * 64,
-                     "0", status, "etny-esr-commits=0", "etny-cu-delivered-gflops=", "etny-esr-gas=0", "0",
+    body = ":".join(["v6t", str(code), text_sha256, ENCLAVE_CHALLENGE, "0" * 64, "00", "", "0" * 64, "0", head,
+                     outputs, status, "etny-esr-commits=0", "etny-cu-delivered-gflops=", "etny-esr-gas=0", landed_at,
                      "1795464060", "0", "0", "0", run_block])
     order = proof_tags.OrderOf(chain_id, pox, order_id, Account.from_key(key).address)
     tag = proof_tags.tag(proof_tags.proof_key(keys.client_challenge),
@@ -59,9 +74,10 @@ def signed_stored(result, key, chain_id, pox, order_id, cid):
 
 
 def stored_of(keys, order_id, chain_id, pox, code=0, text="Hello, World!", stored_object=True, key=None,
-              run_block="30001190"):
+              run_block="30001190", **fields):
     """(stored result, result.txt, its CID) of an order whose enclave ended under `code` over `text`; with
-    `stored_object` False no result.txt is stored (None, None)."""
+    `stored_object` False no result.txt is stored (None, None); `fields` the result_string's status and
+    output rows' fields."""
     plain = text.encode("utf-8")
     result_txt = cid = None
     if stored_object:
@@ -70,7 +86,7 @@ def stored_of(keys, order_id, chain_id, pox, code=0, text="Hello, World!", store
         cid = unixfs_cid(result_txt)
     key = key or task_key(keys.client_challenge)
     result = result_string(keys, order_id, chain_id, pox, code, hashlib.sha256(plain).hexdigest(), cid,
-                           run_block=run_block, key=key)
+                           run_block=run_block, key=key, **fields)
     return signed_stored(result, key, chain_id, pox, order_id, cid), result_txt, cid
 
 
