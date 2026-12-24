@@ -36,20 +36,21 @@ BLOXBERG_TESTNET = {
     "GAS_PRICE_MEASURE": "wei", "EIP1559": False, "GAS_PRICE": 2000000, "MAX_FEE_PER_GAS": 0,
     "MAX_PRIORITY_FEE_PER_GAS": 0, "TRUSTEDZONE_IMAGE": "etny-pynithy-testnet-pox20",
     "SPEC_NAME": "bloxberg_testnet", "CONTRACT_BLOCKS": "own", "RUN_ALLOWANCE": (600, 10), "READING_DEPTH": 8,
+    "INPUT_LIMIT": (120, 3),
 }
 POLYGON_AMOY = {
     "PROTOCOL_ADDRESS": None, "TOKEN_ADDRESS": None, "TOKEN_NAME": "tECLD", "TOKEN_FAUCET_BELOW": 100,
     "RPC_URL": "https://polygon-amoy-bor-rpc.publicnode.com", "CHAIN_ID": 80002, "MIDDLEWARE": "POA",
     "BLOCK_TIME": 2, "GAS_PRICE_MEASURE": "gwei", "EIP1559": True, "GAS_PRICE": 0, "MAX_FEE_PER_GAS": 500,
     "MAX_PRIORITY_FEE_PER_GAS": 32, "TRUSTEDZONE_IMAGE": "ecld-pynithy-amoy-pox20", "SPEC_NAME": "amoy",
-    "CONTRACT_BLOCKS": "own", "RUN_ALLOWANCE": (360, 180), "READING_DEPTH": "finalized",
+    "CONTRACT_BLOCKS": "own", "RUN_ALLOWANCE": (360, 180), "READING_DEPTH": "finalized", "INPUT_LIMIT": (120, 62),
 }
 IOTEX_TESTNET = {
     "PROTOCOL_ADDRESS": None, "TOKEN_ADDRESS": None, "TOKEN_NAME": "tECLD",
     "RPC_URL": "https://babel-api.testnet.iotex.io", "CHAIN_ID": 4690, "MIDDLEWARE": None, "BLOCK_TIME": 5,
     "GAS_PRICE_MEASURE": "gwei", "EIP1559": True, "GAS_PRICE": 0, "MAX_FEE_PER_GAS": 1500,
     "MAX_PRIORITY_FEE_PER_GAS": 1, "TRUSTEDZONE_IMAGE": "ecld-pynithy-iotex-testnet-pox20", "SPEC_NAME": None,
-    "CONTRACT_BLOCKS": "own", "RUN_ALLOWANCE": (360, 0), "READING_DEPTH": "finalized",
+    "CONTRACT_BLOCKS": "own", "RUN_ALLOWANCE": (360, 0), "READING_DEPTH": "finalized", "INPUT_LIMIT": (120, 0),
 }
 ETHEREUM_SEPOLIA = {
     "PROTOCOL_ADDRESS": None, "TOKEN_ADDRESS": None, "TOKEN_NAME": "tECLD",
@@ -57,6 +58,7 @@ ETHEREUM_SEPOLIA = {
     "BLOCK_TIME": 30, "GAS_PRICE_MEASURE": "gwei", "EIP1559": True, "GAS_PRICE": 0, "MAX_FEE_PER_GAS": 15,
     "MAX_PRIORITY_FEE_PER_GAS": 1, "TRUSTEDZONE_IMAGE": "ecld-pynithy-ethereum-sepolia-pox20",
     "SPEC_NAME": "sepolia", "CONTRACT_BLOCKS": "own", "RUN_ALLOWANCE": (360, 20), "READING_DEPTH": "finalized",
+    "INPUT_LIMIT": (120, 7),
 }
 LITVM_LITEFORGE = {
     "PROTOCOL_ADDRESS": None, "TOKEN_ADDRESS": None, "TOKEN_NAME": "tECLD",
@@ -64,6 +66,7 @@ LITVM_LITEFORGE = {
     "GAS_PRICE_MEASURE": "gwei", "EIP1559": True, "GAS_PRICE": 0, "MAX_FEE_PER_GAS": 2,
     "MAX_PRIORITY_FEE_PER_GAS": 0, "TRUSTEDZONE_IMAGE": "ecld-pynithy-litvm-testnet-pox20",
     "SPEC_NAME": "litvm_liteforge", "CONTRACT_BLOCKS": "parent", "RUN_ALLOWANCE": (360, 0), "READING_DEPTH": 8,
+    "INPUT_LIMIT": (120, 242),
 }
 
 
@@ -142,6 +145,14 @@ def test_the_run_allowance_is_result_fields_row_of_the_network(network_name, net
     entry = network_entry(network_name, network_type)
     row = next((r for r in run["networks"] if r["network"] == entry.SPEC_NAME), run["unlisted"])
     assert entry.RUN_ALLOWANCE == (row["allowanceSeconds"], row["allowanceBlocks"])
+
+
+@ENTRIES
+def test_the_input_limit_is_result_fields_row_of_the_network(network_name, network_type):
+    limits = spec_or_skip("result-fields.json", SPEC_COMMIT)["v6"]["limits"]
+    entry = network_entry(network_name, network_type)
+    row = next((r for r in limits["networks"] if r["network"] == entry.SPEC_NAME), limits["unlisted"])
+    assert entry.INPUT_LIMIT == (row["inputSeconds"], row["inputBlocks"])
 
 
 @ENTRIES

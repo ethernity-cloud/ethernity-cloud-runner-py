@@ -81,6 +81,9 @@ def test_an_order_whose_start_never_comes_is_expired_60_s_past_its_deadline_at_a
     assert (name, max_fee) == ("expire", None) and at >= _due(w) + CANCEL_AFTER_SECONDS
     assert (result["ended"], result["outcome"]) == ("it expired", 3)
     assert result["report"]["row"] == "ended" and result["report"]["sent_again"]
+    # The members of a stored result's read stand on an order canceled with no result as well.
+    assert [result[key] for key in ("result_states", "outputs_counted", "output_head", "landed_at")] == [
+        [], None, None, None]
     assert w.pox.ledger[WALLET.lower()] == w.pox.requests[0]["escrow"]
 
 

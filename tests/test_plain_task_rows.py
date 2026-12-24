@@ -2,10 +2,11 @@
 spec/ at SPEC_COMMIT (result-fields.json v6.plainTaskRows and v6.limits.texts,
 agent-objects.json vectors.result.plain and result.call), over a stand-in
 chain with the release's contracts (runner_world.py) whose node starts the
-order and posts its result (test_result_wait): a result of field 11 0f whose
-every test stands gives fields 10, 9 and 15 as outputs_counted, output_head
-and landed_at, each None outside its form; fields 10 and 9 are held to the
-order's session, a difference told and nothing else changed; the rows of a 39
+order and posts its result (test_result_wait): a result whose every test
+stands and that holds field 11 (0f, or a session's status) gives fields 10, 9
+and 15 as outputs_counted, output_head and landed_at, each None outside its
+form; fields 10 and 9 are held to the order's session, a difference told and
+nothing else changed; the rows of a 39
 and a 43 stand, and the task is not sent again where the session holds a
 row."""
 import json
@@ -16,7 +17,7 @@ from web3 import Web3
 import test_result_wait as wait
 from ethernity_cloud_runner_py import stored_result
 from ethernity_cloud_runner_py.result_report import ANSWER_LATE
-from ethernity_cloud_runner_py.runner import PLAIN_COVER, SAVES_STAND
+from ethernity_cloud_runner_py.runner import OUTPUT_COVER, SAVES_STAND
 from result_standin import output_head
 from runner_world import POX
 
@@ -65,9 +66,9 @@ def test_a_count_or_a_head_that_is_not_the_sessions_is_told_and_changes_nothing_
         caplog.clear()
         w, _ = _result(monkeypatch, caplog, **fields)
         result = w.runner.get_result_from_order(0)
-        told = PLAIN_COVER.format(order=0, counted=fields.get("outputs", "2"),
-                                  head=fields.get("head", _head(ROWS).hex()), outputs=2,
-                                  session_head=_head(ROWS).hex())
+        told = OUTPUT_COVER.format(order=0, counted=fields.get("outputs", "2"),
+                                   head=fields.get("head", _head(ROWS).hex()), outputs=2,
+                                   session_head=_head(ROWS).hex())
         assert caplog.messages.count(told) == 1, fields
         for key in ("success", "value", "result_task_code_int", "result_reading", "report", "result_states",
                     "landed_at"):
@@ -80,21 +81,27 @@ def test_a_field_outside_its_form_is_none_and_a_count_outside_it_is_told(monkeyp
                    landed_at=str(2 ** 64))
     result = w.runner.get_result_from_order(0)
     assert [result[m] for m in MEMBERS] == [None, None, None] and result["success"]
-    assert caplog.messages.count(PLAIN_COVER.format(order=0, counted="02", head=_head(ROWS).hex().upper(),
-                                                    outputs=2, session_head=_head(ROWS).hex())) == 1
-    assert stored_result.plain_rows(["v6t"] + ["0"] * 9 + [str(2 ** 32 - 1), "0f"])[0] == 2 ** 32 - 1
-    assert stored_result.plain_rows(["v6t"] + ["0"] * 9 + [str(2 ** 32), "0f"])[0] is None
+    assert caplog.messages.count(OUTPUT_COVER.format(order=0, counted="02", head=_head(ROWS).hex().upper(),
+                                                     outputs=2, session_head=_head(ROWS).hex())) == 1
+    assert stored_result.output_rows(["v6t"] + ["0"] * 9 + [str(2 ** 32 - 1), "0f"])[0] == 2 ** 32 - 1
+    assert stored_result.output_rows(["v6t"] + ["0"] * 9 + [str(2 ** 32), "0f"])[0] is None
 
 
-def test_a_result_that_fails_a_test_or_is_no_plain_tasks_gives_none_and_is_not_held_to_the_session(monkeypatch,
-                                                                                                    caplog):
-    for fields in ({"key": "0x" + "77" * 32}, {"status": "01"}):
-        caplog.clear()
-        w, _ = _result(monkeypatch, caplog, session_rows=[], **fields)
-        result = w.runner.get_result_from_order(0)
-        assert [result[m] for m in MEMBERS] == [None, None, None], fields
-        assert not [m for m in caplog.messages if "posted a cover" in m], fields
-    assert result["result_reading"] is None and stored_result.plain_rows(["v6t"] + ["0"] * 10 + ["01"]) is None
+def test_a_result_that_fails_a_test_gives_none_and_a_sessions_status_gives_its_rows_held_to_the_session(
+        monkeypatch, caplog):
+    """A result whose signer fails is not held to the session; a result of field 11 01, a session's status,
+    gives its three members, and fields 10 and 9 are held to the session, which holds no row: one cover line."""
+    w, _ = _result(monkeypatch, caplog, session_rows=[], key="0x" + "77" * 32)
+    result = w.runner.get_result_from_order(0)
+    assert [result[m] for m in MEMBERS] == [None, None, None]
+    assert not [m for m in caplog.messages if "posted a cover" in m]
+    caplog.clear()
+    w, landed = _result(monkeypatch, caplog, session_rows=[], status="01")
+    result = w.runner.get_result_from_order(0)
+    assert result["result_reading"] is None
+    assert [result[m] for m in MEMBERS] == [2, _head(ROWS).hex(), landed]
+    told = OUTPUT_COVER.format(order=0, counted="2", head=_head(ROWS).hex(), outputs=0, session_head=_head([]).hex())
+    assert [m for m in caplog.messages if "posted a cover" in m] == [told]
 
 
 def test_a_39_over_the_answers_limit_on_a_plain_task_with_rows_is_its_row_and_not_sent_again(monkeypatch, caplog):
@@ -117,7 +124,7 @@ def test_a_43_with_one_row_is_terminated_and_gives_its_row(monkeypatch, caplog):
 def test_the_agents_plain_result_is_read_by_position_and_its_call_covers_fields_10_8_9_and_7():
     vector = spec("agent-objects.json")["vectors"]["result"]["plain"]
     fields = vector["result"].split(":")
-    counted, head, landed_at = stored_result.plain_rows(fields)
+    counted, head, landed_at = stored_result.output_rows(fields)
     assert (counted, landed_at) == (0, 0) and head == fields[9] and fields[11] == "0f"
     _, order, outputs, inputs, call_head, input_head, _, _ = vector["call"].split(":")
     assert (int(outputs), call_head) == (counted, "0x" + head)

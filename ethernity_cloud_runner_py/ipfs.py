@@ -2,7 +2,6 @@ import base64
 import hashlib
 import secrets
 import threading
-import time
 from typing import Hashable, Optional, Tuple
 
 import requests  # type: ignore
@@ -22,26 +21,11 @@ BLOCK_SIZE = 262144
 LINKS_PER_NODE = 174
 RAW_BLOCK_PARAMS = {"cid-version": "1", "raw-leaves": "true", "chunker": f"size-{BLOCK_SIZE}"}
 
-# The bootnode's payload intake: a runner with no IPFS API of its own delivers
-# each artefact to POST {intake}/payload/<network>/<doRequestId>/<cid> after
-# the DO request is on chain; the intake accepts it only when that request
-# names the CID and the bytes hash to it (mvp-pox-node ipfs_intake.py).
+# The bootnode's payload intake: the public API a client of it reads
+# through (mvp-pox-node ipfs_intake.py).
 PUBLIC_INTAKE = "https://ipfs.ethernity.cloud"
-# The intake answers 403 with this text while its own RPC replica has not yet
-# seen the row that names the cid; the answer changes within seconds.
 from .held_cache import HeldCache
 
-INTAKE_NOT_NAMED = "does not name this cid"
-INTAKE_NOT_NAMED_ATTEMPTS = 12
-# A blob the DO request does not name yet is lodged with the intake under the
-# request owner's EIP-191 signature of owner_signature_message(network,
-# do_request) (this header; one signature serves every blob of the request),
-# so the bytes are at the bootnode before the row that names them is
-# committed: a runner that stops between the two leaves no row without bytes,
-# and the node reads the bytes the moment it reads the row (mvp-pox-node
-# ipfs_intake.py). An intake without the signed path answers a lodged blob
-# with the 403 INTAKE_NOT_NAMED; its row path still delivers, after the row.
-OWNER_SIGNATURE_HEADER = "X-Etny-Owner-Signature"
 # What the public intake takes per blob (mvp-pox-node ipfs_intake.py,
 # max_bytes); the limit of an intake of the application's own is given to
 # IPFSClient. A blob above it is not sent to the intake: it is held in the
@@ -101,11 +85,6 @@ class StorageLimitError(RuntimeError):
         self.size = size
         self.limit = limit
 
-
-def owner_signature_message(network: str, do_request: int) -> str:
-    """The text the owner of DO request `do_request` on `network` signs to
-    lodge blobs with the intake before the request names them."""
-    return f"etny-intake|{network}|{int(do_request)}"
 
 # The gateways an object is read from after an API of the caller's own: the
 # network's, ETHERNITY_GATEWAY where its table entry names none, then
@@ -263,14 +242,12 @@ def pointer_cid(kind: int, digest: bytes) -> str:
 class IPFSClient:
     """Uploads go to the Kubo RPC API at `api_url`, with `token` as the
     Authorization header of every request, or, when `intake_url` is set, are
-    computed locally and delivered to the public intake once the DO request
-    exists (`flush_pending`). Reads always use `api_url`.
+    computed locally and queued for the public intake. Reads always use
+    `api_url`.
 
     Each blob queued for the intake belongs to the operation that queued it,
     the `operation` key given to upload_to_ipfs (the runner gives a task's
-    creation one and each session handle one; None when none is given):
-    flush_pending, deliver_signed and drop_pending act on the blobs of one
-    operation, so no operation posts or drops another's."""
+    creation one; None when none is given)."""
 
     def __init__(
         self, api_url: str, token: str = "", intake_url: str = "", network: str = "",
@@ -305,11 +282,9 @@ class IPFSClient:
         a node that CID by the pointer rule.
 
         Through the intake the CID is computed here (unixfs_cid) and the bytes
-        are queued under `operation`, for flush_pending or deliver_signed of
-        that operation to deliver once the request names the CID; a blob
-        above intake_max_bytes is held in the held cache under `held_key` (the
-        artefact key, or its CID) with `held_challenge` and raised as
-        StorageLimitError."""
+        are queued under `operation`; a blob above intake_max_bytes is held in
+        the held cache under `held_key` (the artefact key, or its CID) with
+        `held_challenge` and raised as StorageLimitError."""
         content = self._data_bytes(data)
         if self.intake_url:
             cid = unixfs_cid(content)
@@ -392,73 +367,6 @@ class IPFSClient:
             self.clock.sleep(UPLOAD_RETRY_SECONDS)
             quiet += UPLOAD_RETRY_SECONDS
 
-    def flush_pending(self, do_request: int, attempts: int = 3, delay: float = 5.0,
-                      operation: Hashable = None) -> None:
-        """Deliver the blobs `operation` queued to the intake for
-        `do_request`; the blobs of every other operation stay as they are. A
-        blob the intake confirms (200) leaves the queue; one it refuses (4xx)
-        raises at once, since retrying the same bytes cannot change the
-        answer, except the 403 INTAKE_NOT_NAMED, which the intake answers
-        while its own RPC replica has not yet seen the row that names the cid
-        (the row is on chain, its receipt came back before the delivery) and
-        which is retried up to INTAKE_NOT_NAMED_ATTEMPTS times; the 404 for a
-        network the intake does not serve names the storage such a network
-        needs; a connection failure or 5xx is retried `attempts` times. No-op
-        without an intake."""
-        if not self.intake_url:
-            return
-        for cid, content in self._queued(operation):
-            url = f"{self.intake_url}/payload/{self.network}/{do_request}/{cid}"
-            last = None
-            allowed = attempts
-            attempt = 0
-            while attempt < allowed:
-                try:
-                    response = requests.post(url, data=content, timeout=120,
-                                             headers={"Content-Type": "application/octet-stream"})
-                except requests.RequestException as e:
-                    last = f"{e}"
-                else:
-                    if response.status_code == 200:
-                        self._delivered(operation, cid)
-                        break
-                    if response.status_code == 404 and "unknown network" in response.text:
-                        raise RuntimeError(
-                            f"{self.intake_url} does not serve network {self.network} (the "
-                            "intake serves the networks the bootnode's agent runs), so "
-                            f"{cid} for request {do_request} stays undelivered: on this "
-                            "network deliver through set_storage_ipfs(url, token), a Kubo "
-                            "RPC API of your own or the public API with a writer token.")
-                    not_named_yet = response.status_code == 403 and INTAKE_NOT_NAMED in response.text
-                    if not_named_yet:
-                        allowed = max(allowed, INTAKE_NOT_NAMED_ATTEMPTS)
-                    if 400 <= response.status_code < 500 and response.status_code != 409 and not not_named_yet:
-                        raise RuntimeError(
-                            f"intake refused {cid} for request {do_request}: "
-                            f"{response.status_code} {response.text[:200]}")
-                    last = f"{response.status_code} {response.text[:200]}"
-                attempt += 1
-                if attempt < allowed:
-                    time.sleep(delay)
-            else:
-                raise RuntimeError(
-                    f"intake did not accept {cid} for request {do_request} after "
-                    f"{allowed} attempts: {last}")
-
-    def drop_pending(self, operation: Hashable = None, cids=None) -> None:
-        """Take the blobs `operation` queued, those among `cids` when given,
-        out of the intake queue, undelivered: those of a request that was not
-        sent, or of a row that was not committed, which no request names. A
-        CID the operation has not queued, and None, are passed over."""
-        with self._pending_lock:
-            queue = self.pending.get(operation)
-            if queue is None:
-                return
-            for cid in list(queue if cids is None else cids):
-                queue.pop(cid, None)
-            if not queue:
-                del self.pending[operation]
-
     def upload_held(self):
         """Upload the held blobs through this client's API, each read from its
         file as it goes; each one the API takes is marked uploaded and stays
@@ -495,42 +403,6 @@ class IPFSClient:
         for cid in cids:
             if cid and self.held_cache.by_cid(cid) is not None:
                 self.held_cache.release(cid)
-
-    def deliver_signed(self, do_request: int, signature: str, cids=None, attempts: int = 3,
-                       delay: float = 5.0, operation: Hashable = None):
-        """Deliver the blobs `operation` queued (those among `cids`, or every
-        one) to the intake for `do_request` before the request names them,
-        under the request owner's `signature` (OWNER_SIGNATURE_HEADER), each
-        tried `attempts` times `delay` seconds apart through connection
-        failures and 5xx. Returns (delivered, refused): the CIDs the intake
-        took leave the queue; one it did not take stays queued for
-        flush_pending of the operation after the row, with the answer in
-        `refused` (cid -> text). Never raises for an intake answer. Nothing
-        without an intake."""
-        delivered, refused = [], {}
-        if not self.intake_url:
-            return delivered, refused
-        for cid, content in self._queued(operation, cids):
-            url = f"{self.intake_url}/payload/{self.network}/{do_request}/{cid}"
-            for attempt in range(1, attempts + 1):
-                try:
-                    response = requests.post(url, data=content, timeout=120,
-                                             headers={"Content-Type": "application/octet-stream",
-                                                      OWNER_SIGNATURE_HEADER: signature})
-                except requests.RequestException as e:
-                    refused[cid] = str(e)
-                else:
-                    if response.status_code == 200:
-                        self._delivered(operation, cid)
-                        delivered.append(cid)
-                        refused.pop(cid, None)
-                        break
-                    refused[cid] = f"{response.status_code} {response.text[:200]}"
-                    if response.status_code < 500:
-                        break
-                if attempt < attempts:
-                    time.sleep(delay)
-        return delivered, refused
 
     def get_file_content(self, cid: str, gateway: str = ETHERNITY_GATEWAY,
                          max_bytes: Optional[int] = None) -> Optional[bytes]:

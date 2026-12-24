@@ -31,11 +31,10 @@ from ethernity_cloud_runner_py.runner import (CLOSED_WHILE_WAITING, NOT_CONNECTE
                                               RUN_ENDED_REQUEST_SENT, EthernityCloudRunner, _Run)
 
 from test_set_network import (  # noqa: F401 (chain is the fixture the cases ask for)
-    AMOY, IOTEX, KEY, ORDER, RESOURCES, SECURELOCK, WALLET, _expected, _run, _runner, _switch, chain,
+    AMOY, IOTEX, KEY, ORDER, RESOURCES, SECURELOCK, _expected, _run, _runner, _switch, chain, in_session,
 )
 from test_runner_lifetime import (
-    CLOSE, DO_REQUEST, DP_REQUEST, HELD_AT, NODE, OTHER_KEY, SWITCHES, _Hold, _held_run, _in_session, _open,
-    _read_of, _row, _sends,
+    CLOSE, CLOSE_ROW, DO_REQUEST, HELD_AT, OTHER_KEY, SWITCHES, _Hold, _held_run, _open, _read_of, _row, _sends,
 )
 
 REQUEST_TX = "0x" + "ab" * 32
@@ -210,7 +209,7 @@ def test_a_call_that_waited_behind_a_submission_close_ended_does_nothing(chain, 
     """A run_session() of another thread holds the runner's lock, held in its first read, the PoX's VERSION();
     the call waits for the lock, close() ends the submission, and the call raises once it has the lock. An
     attach_session() of that kind names no change of the network or the wallet: the runner was closed."""
-    _in_session(chain)
+    in_session(chain)
     runner = _runner(AMOY)
     runner.block_time = 0.05
     hold = _Hold(chain, _read_of("VERSION"))
@@ -301,7 +300,7 @@ CEILING_50 = "is above the fee ceiling of 50 gwei (set with set_max_fee_per_gas)
 
 def test_a_ceiling_set_after_a_connect_is_that_of_a_handle_made_before_it(chain):
     """The base fee is 20 gwei: a row's maxFeePerGas is 54 gwei, above a ceiling of 50."""
-    _in_session(chain)
+    in_session(chain)
     runner = _runner(AMOY)
     session = _open(runner)
     runner.connect()
@@ -317,7 +316,7 @@ def test_a_ceiling_set_after_a_connect_is_that_of_a_handle_made_before_it(chain)
 def test_a_raised_ceiling_reaches_a_handle_made_before_a_connect(chain, monkeypatch):
     """The base fee is 600 gwei: a row's maxFeePerGas is 692 gwei, above the network's 500 and within a
     ceiling of 1000 set after the connect()."""
-    _in_session(chain)
+    in_session(chain)
     runner = _runner(AMOY)
     session = _open(runner)
     runner.connect()
@@ -325,7 +324,7 @@ def test_a_raised_ceiling_reaches_a_handle_made_before_a_connect(chain, monkeypa
     runner.set_max_fee_per_gas(1000)
     mark = len(chain.log)
     session.close(wait=False)
-    assert _sends(chain, mark) == [_row(AMOY, CLOSE)]
+    assert _sends(chain, mark) == [_row(AMOY, CLOSE_ROW)]
 
 
 def test_a_ceiling_set_after_a_connect_is_that_of_a_run_that_began_before_it(chain):
@@ -382,29 +381,34 @@ def test_close_empties_the_queue_whatever_another_thread_does_with_it():
 
 # ---- a session closed with wait=True ----
 
-SUMMARY = {"success": True, "result_task_code": "SUCCESS", "result_task_code_int": 0, "value": "the summary"}
+RESULT = {"success": True, "result_task_code": "SUCCESS", "result_task_code_int": 0, "value": "the summary",
+          "result_states": [], "outputs_counted": None, "output_head": None, "landed_at": None}
+# The summary of a session whose result is RESULT: its input rows all answered, no field 10 to fold.
+SUMMARY = dict(RESULT, unanswered=[], fold_matches=None)
 
 
 def _settles_on_its_close_row(chain):
-    """The order of the session is PROCESSING until its close row is sent, and CLOSED after it."""
-    def order(arguments):
-        closed = any(entry[0] == "send" and entry[4] == "_addMetadataToRequest" and entry[5][2] == CLOSE
-                     for entry in chain.log)
-        return [WALLET, NODE, DO_REQUEST, DP_REQUEST, 2 if closed else 1]
+    """The order's session runs until its close row is sent, and takes no input after it (status 2)."""
+    running = list(chain.answers["sessionOf"])
 
-    chain.answers["_getOrder"] = order
+    def session(arguments):
+        closed = any(entry[0] == "send" and entry[4] == "addInput" and entry[5][1] == CLOSE_ROW
+                     for entry in chain.log)
+        return running[:3] + [2 if closed else 1] + running[4:]
+
+    chain.answers["sessionOf"] = session
 
 
 def _summarizing(runner):
-    """The runner's final result read answers SUMMARY; returns the order ids it was asked for."""
+    """The runner's read of the order's result answers RESULT and no field; returns the order ids it was asked
+    for."""
     asked = []
-    runner.get_result_from_order = lambda order_id, keys=None, request=None: (
-        asked.append(order_id) or dict(SUMMARY))
+    runner._order_result = lambda order_id, keys=None, request=None: (asked.append(order_id) or (dict(RESULT), []))
     return asked
 
 
 def test_a_session_closed_with_wait_leaves_the_runner_to_change_and_run(chain):
-    _in_session(chain)
+    in_session(chain)
     _settles_on_its_close_row(chain)
     runner = _runner(AMOY)
     asked = _summarizing(runner)
@@ -426,7 +430,7 @@ def test_a_session_closed_with_wait_leaves_the_runner_to_change_and_run(chain):
 
 
 def test_a_session_closed_without_wait_keeps_the_runner_until_a_close_with_wait(chain):
-    _in_session(chain)
+    in_session(chain)
     _settles_on_its_close_row(chain)
     runner = _runner(AMOY)
     _summarizing(runner)
@@ -442,7 +446,7 @@ def test_a_session_closed_without_wait_keeps_the_runner_until_a_close_with_wait(
 
 
 def test_a_runner_stays_in_progress_for_the_handles_it_still_holds(chain):
-    _in_session(chain)
+    in_session(chain)
     _settles_on_its_close_row(chain)
     runner = _runner(AMOY)
     _summarizing(runner)

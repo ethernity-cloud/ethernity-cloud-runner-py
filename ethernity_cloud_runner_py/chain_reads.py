@@ -207,6 +207,14 @@ class ChainReads:
             return None
         return ReadReverted(reason, block)
 
+    def logs_at(self, block: int, address: str, topics: list) -> list:
+        """The logs of `address` whose topics are `topics` in block `block`
+        alone, as the RPC answers eth_getLogs, made again at the block where
+        the replica does not hold it (at). A replica behind answers an empty
+        list: the caller holds the logs to what the state names."""
+        return self.at(block, lambda number: self.w3.eth.get_logs(
+            {"address": address, "fromBlock": number, "toBlock": number, "topics": topics}))
+
     def log_at(self, block: int, event, argument_filters: dict) -> Any:
         """The one log of `event` (a contract's event class) whose indexed
         arguments are `argument_filters` in block `block`, decoded; NotHeld

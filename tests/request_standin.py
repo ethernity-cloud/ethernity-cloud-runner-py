@@ -10,6 +10,7 @@ from eth_account import Account
 from ethernity_cloud_runner_py.ipfs import unixfs_cid
 from ethernity_cloud_runner_py.key_sets import KeySet
 from ethernity_cloud_runner_py.runner import EthernityCloudRunner
+from result_standin import Response
 from suite2_reference import hybrid_key_pair
 
 API = "http://kubo.invalid:5001/api/v0"
@@ -20,13 +21,24 @@ TRUSTEDZONE_PUBLIC_KEY = hybrid_key_pair(b"\x02" * 32)[1]
 class Kubo:
     """The caller's Kubo API: each add answered with the CID of the bytes it took, or as `answers` say,
     in turn (an int is the HTTP status, a str the CID answered). `added` keeps the files it took, in
-    order."""
+    order. Its cat answers the objects `served` holds by their CID, which serve() adds to, and 404 for any
+    other; get, a gateway's read, answers 404."""
 
     def __init__(self):
         self.added = []
         self.answers = []
+        self.served = {}
+
+    def serve(self, cid, content):
+        self.served[cid] = bytes(content)
+
+    def get(self, url, timeout=None, stream=False, **kwargs):
+        return Response(404, b"not found")
 
     def post(self, url, params=None, data=None, headers=None, timeout=None, **kwargs):
+        if url.endswith("/cat"):
+            held = self.served.get(params["arg"])
+            return Response(200, held) if held is not None else Response(404, b"not found")
         body = b"".join(data)
         boundary = re.search(r"boundary=(\w+)", headers["Content-Type"]).group(1).encode()
         content = body.split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n--" + boundary + b"--", 1)[0]

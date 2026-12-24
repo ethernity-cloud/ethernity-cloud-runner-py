@@ -1,22 +1,23 @@
 """What the runner asks again of an RPC that does not serve a request, now
 that web3 sends each request once (rpc.rpc_provider).
 
-A session's row (protocolContract._build_sign_send) hands its signed
-transaction to the node again, the same bytes, while the hand-over is not
-answered: an HTTP 429 or 503, a connection reset, an HTTP 504, a read timeout
-or a body that is no JSON-RPC answer after the node took it. A node that
-holds the transaction already gives its hash back, and so does any answer
-after a hand-over that lost its answer, an answer that the nonce is used
-among them, and five hand-overs none of which is answered: no second
-transaction is built for the row. A run's send (sends.Sender) over the same
+A metadata row of protocolContract (_build_sign_send, through
+add_metadata_to_request) hands its signed transaction to the node again, the
+same bytes, while the hand-over is not answered: an HTTP 429 or 503, a
+connection reset, an HTTP 504, a read timeout or a body that is no JSON-RPC
+answer after the node took it. A node that holds the transaction already
+gives its hash back, and so does any answer after a hand-over that lost its
+answer, an answer that the nonce is used among them, and five hand-overs
+none of which is answered: no second transaction is built for the row. A
+run's send (sends.Sender, which also sends a session's rows) over the same
 node hands its bytes over until a node takes them, is refused where no node
 received them, lands by its receipt or, where the receipt lags, by the count
 and its effect, and is sent again at the next nonce only where another
 sender took its nonce and its purpose does not stand. attach_session()'s
-reads of the order and its request, esr_version and esr_nonce and the
-question whether the RPC answers (connect, set_network,
+reads of the order, its request and its status, esr_version and esr_nonce
+and the question whether the RPC answers (connect, set_network,
 check_web3_connection) are asked again while the RPC does not serve them; a
-revert is raised at once.
+revert of the order's read is the contract's answer, raised at once.
 
 No chain: the node of the send cases is a provider that keeps a pool of the
 transactions it took; the other cases use test_set_network.py's chain."""
@@ -30,7 +31,7 @@ import rlp
 from eth_account import Account
 from eth_utils import keccak
 from urllib3.exceptions import ConnectTimeoutError, MaxRetryError, NewConnectionError
-from web3.exceptions import BadResponseFormat, ContractLogicError, Web3RPCError
+from web3.exceptions import BadResponseFormat, Web3RPCError
 from web3.providers.base import BaseProvider
 
 import ethernity_cloud_runner_py.contract.operation.protocolContract as protocol_module
@@ -38,26 +39,24 @@ import ethernity_cloud_runner_py.rpc as rpc_module
 import ethernity_cloud_runner_py.runner as runner_module
 import runner_world
 from chain_standin import Clock, state_commit
+from ethernity_cloud_runner_py.chain_reads import ReadReverted
 from ethernity_cloud_runner_py.contract.operation.protocolContract import protocolContract
 from ethernity_cloud_runner_py.ipfs import cidv1_raw
 from ethernity_cloud_runner_py.errors import RunEndedError
-from ethernity_cloud_runner_py.key_sets import KeySet
-from ethernity_cloud_runner_py.runner import EthernityCloudRunner
 from ethernity_cloud_runner_py.sends import Send, Sender, SendRefused
-from ethernity_cloud_runner_py.session import EthernityCloudSession, SessionError
+from ethernity_cloud_runner_py.session import EthernityCloudSession
 
 from test_set_network import (  # noqa: F401 (chain is the fixture the cases ask for)
-    AMOY, DEPLOYMENTS, SEPOLIA, ORDER, REVERTS, WALLET, _called, _entry, _runner, _switch, chain,
+    AMOY, DEPLOYMENTS, SEPOLIA, ORDER, SESSION_CHALLENGE, SESSION_KEYS, Reverted, _called, _entry, _runner, _switch,
+    chain, in_session,
 )
-from test_runner_lifetime import _in_session
 
 SIGNER = Account.from_key("0x" + "11" * 32)
 NONCE = 7
 GWEI = 10 ** 9
 DO_REQUEST = 41
-NODE_ADDRESS = "0x" + "22" * 20
-# A session's input row: the send of protocolContract the hand-over cases make.
-ROW = (DO_REQUEST, "etny-si", "v1:0:7:c:d")
+# A metadata row of a DO request: the send of protocolContract the hand-over cases make.
+ROW =(DO_REQUEST, "etny-si", "v1:0:7:c:d")
 TESTNET = ("BLOXBERG", "TESTNET")
 GETH_HELD = {"code": -32000, "message": "already known"}
 PARITY_HELD = {"code": -32010, "message": "Transaction with the same hash was already imported."}
@@ -467,78 +466,6 @@ def test_a_contract_retired_between_two_hand_overs_of_a_runs_send_hands_nothing_
     assert ended.value.transaction_hash == _first_hash(node)
 
 
-# ---- a session's row whose receipt does not come is not sent again ----
-
-class _SessionReads:
-    """The reads of session order ORDER on DO request DO_REQUEST, PROCESSING within its hour."""
-
-    def _getOrder(self, order_id):
-        return [WALLET, NODE_ADDRESS, DO_REQUEST, 9, 1]
-
-    def _getDORequest(self, do_request):
-        return [WALLET, 1, 1, 10, 1, 1, 3, 1]
-
-    def _getMetadataCountForRequest(self, do_request):
-        return 0
-
-
-def _session_of(runner):
-    """A handle of session order ORDER over the protocol contract and the receipt poll of `runner`; an input is
-    sealed as "cid" and the storage has no intake."""
-    reads = _SessionReads()
-    storage = SimpleNamespace(intake_url="", flush_pending=lambda do_request, operation=None: None,
-                              release_held=lambda cids: None, drop_pending=lambda key, cids=None: None)
-    stand_in = SimpleNamespace(
-        protocol_contract=SimpleNamespace(caller=lambda: reads), retry_operation=lambda read: read(),
-        contract=runner.contract, enclave_public_key="certificate", private_key="0x" + "11" * 32,
-        trustedzone_key_set=KeySet(1, b"the trustedzone's key"), network_config=runner.network_config,
-        logger=runner.logger, storage=lambda: storage, _poll_receipt=runner._poll_receipt,
-        _seal_artefact=lambda plaintext, seal, operation: ("cid", "digest"))
-    return EthernityCloudSession(stand_in, ORDER)
-
-
-@pytest.fixture
-def rows(monkeypatch):
-    """A POLYGON AMOY runner of SIGNER whose protocol contract is a real one over a node of its own: call it with
-    the node. No wait takes time, and a receipt is polled for a tenth of a second (a hundred blocks of 1 ms)."""
-    monkeypatch.setattr(runner_module.time, "sleep", lambda seconds: None)
-
-    def build(node):
-        runner = EthernityCloudRunner(*AMOY, contracts=DEPLOYMENTS[AMOY])
-        runner.signer, runner.running, runner.block_time = SIGNER, True, 0.001
-        runner.contract = _contract(node)
-        return runner
-    return build
-
-
-# Each row whose receipt wait ends without a receipt, and the outcome it ends with.
-ROWS = {
-    "a session's input row": lambda runner: pytest.raises(SessionError, _session_of(runner).send_input, "hello"),
-    "a session's close row": lambda runner: _session_of(runner).close(wait=False) is None,
-}
-
-
-@pytest.mark.parametrize("receipts", ["null", "503"])
-@pytest.mark.parametrize("row", list(ROWS))
-def test_a_mined_row_whose_receipt_and_lookup_lag_is_not_sent_again(rows, row, receipts):
-    """The node mines the row; for the whole receipt wait its receipt is answered null or HTTP 503 and its
-    lookup by hash null, while the wallet's transaction count is current."""
-    node = _Node(80002, [], gettx="null", receipts=receipts)
-    assert ROWS[row](rows(node))
-    _taken(node)
-    assert len(node.handed) == 1 and node.count() == NONCE + 1
-
-
-@pytest.mark.parametrize("row", list(ROWS))
-def test_a_row_whose_nonce_another_sender_took_is_not_sent_again(rows, row):
-    """Another sender of the wallet mines a transaction at the nonce while the hand-over's answer is lost; the
-    next hand-over is answered that the nonce is used. The row can never be mined, and the step ends when its
-    receipt wait does."""
-    node = _Node(80002, ["stolen 504"])
-    assert ROWS[row](rows(node))
-    assert node.pool == {} and len(set(node.handed)) == 1 and node.stolen == 1
-
-
 def test_a_contract_retired_between_two_hand_overs_hands_nothing_more_over(monkeypatch):
     node = _Node(80002, ["503"])
     contract = _contract(node)
@@ -564,10 +491,11 @@ def _miss_once(chain, function):
     return reads
 
 
-@pytest.mark.parametrize("function", ["_getOrder", "_getDORequestMetadata"])
+@pytest.mark.parametrize("function", ["_getOrder", "getDORequestStamp", "getDORequestImages", "getOrderStatus"])
 def test_attach_session_reads_the_order_and_its_request_again_after_a_read_the_rpc_did_not_serve(chain, function):
-    _in_session(chain)
+    in_session(chain)
     runner = _runner(AMOY)
+    runner.key_ring.keep(SESSION_CHALLENGE, SESSION_KEYS)
     reads = _miss_once(chain, function)
     session = runner.attach_session(ORDER)
     assert isinstance(session, EthernityCloudSession) and session.order_id == ORDER
@@ -575,12 +503,13 @@ def test_attach_session_reads_the_order_and_its_request_again_after_a_read_the_r
 
 
 def test_attach_session_raises_a_revert_of_the_order_read_at_once(chain):
-    _in_session(chain)
-    chain.answers["_getOrder"] = REVERTS
+    in_session(chain)
+    chain.answers["_getOrder"] = Reverted("The order id does not exist")
     runner = _runner(AMOY)
     del chain.log[:]
-    with pytest.raises(ContractLogicError):
+    with pytest.raises(ReadReverted) as reverted:
         runner.attach_session(ORDER)
+    assert reverted.value.reason == "The order id does not exist"
     assert [entry[3] for entry in chain.log] == ["_getOrder"]
 
 

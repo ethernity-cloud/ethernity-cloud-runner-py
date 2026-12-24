@@ -103,7 +103,10 @@ class ECNetwork:
     blocks ("own") or its parent chain's ("parent", contract-blocks.json
     networks); RUN_ALLOWANCE the seconds and the blocks a program may start
     after its order's start was recorded (result-fields.json v6.run.networks,
-    else v6.run.unlisted); READING_DEPTH the blocks below the head at which a
+    else v6.run.unlisted); INPUT_LIMIT the seconds and the blocks past which
+    an own input is late at a termination where no parameter set is in force
+    (result-fields.json v6.limits.networks inputSeconds and inputBlocks, else
+    v6.limits.unlisted); READING_DEPTH the blocks below the head at which a
     lost send is judged, or "finalized" for the finalized block
     (contract-blocks.json readingDepth). An entry may name IPFS_GATEWAY, the
     gateway a result's object is read from after an IPFS API of the caller's
@@ -132,6 +135,7 @@ class ECNetwork:
             SPEC_NAME = 'bloxberg_testnet'
             CONTRACT_BLOCKS = 'own'
             RUN_ALLOWANCE = (600, 10)
+            INPUT_LIMIT = (120, 3)
             READING_DEPTH = 8
 
         class TESTNET_UNSAFE(TESTNET):
@@ -164,6 +168,7 @@ class ECNetwork:
             SPEC_NAME = 'amoy'
             CONTRACT_BLOCKS = 'own'
             RUN_ALLOWANCE = (360, 180)
+            INPUT_LIMIT = (120, 62)
             READING_DEPTH = 'finalized'
 
         class AMOY_UNSAFE(AMOY):
@@ -188,6 +193,7 @@ class ECNetwork:
             SPEC_NAME = None
             CONTRACT_BLOCKS = 'own'
             RUN_ALLOWANCE = (360, 0)
+            INPUT_LIMIT = (120, 0)
             READING_DEPTH = 'finalized'
 
     class ETHEREUM:
@@ -209,6 +215,7 @@ class ECNetwork:
             SPEC_NAME = 'sepolia'
             CONTRACT_BLOCKS = 'own'
             RUN_ALLOWANCE = (360, 20)
+            INPUT_LIMIT = (120, 7)
             READING_DEPTH = 'finalized'
 
         class SEPOLIA_UNSAFE(SEPOLIA):
@@ -236,6 +243,7 @@ class ECNetwork:
             SPEC_NAME = 'litvm_liteforge'
             CONTRACT_BLOCKS = 'parent'
             RUN_ALLOWANCE = (360, 0)
+            INPUT_LIMIT = (120, 242)
             READING_DEPTH = 8
 
         class LITEFORGE_UNSAFE(LITEFORGE):

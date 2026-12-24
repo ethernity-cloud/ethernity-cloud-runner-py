@@ -7,14 +7,12 @@ the digest of the challenge CID, and every file is added to the caller's
 API. A payload held above an intake's limit with the challenge it was sealed
 for is uploaded once an API of the caller's own is set, and the next request
 of the same code takes that challenge and names the held payload. A
-session's request names a session by its prefix, and list_sessions tells a
-session by the prefix rule.
+session's request names a session by its prefix.
 
 No chain: the runner and the API of request_standin.py, the runner sealing
 to test_set_network's trustedzone key set."""
 import base64
 import hashlib
-from types import SimpleNamespace
 
 import pytest
 
@@ -24,13 +22,18 @@ from ethernity_cloud_runner_py.enums import ZERO_CHECKSUM
 from ethernity_cloud_runner_py.ipfs import StorageLimitError, cidv1_raw
 from ethernity_cloud_runner_py.request_strings import raw_cid_digest, suite_of
 from ethernity_cloud_runner_py.result_keys import FileKeyStore
-from ethernity_cloud_runner_py.session import EthernityCloudSession, SessionError
 from ethernity_cloud_runner_py.suite2_kem import KEM
 
 from request_standin import API, Kubo, task_runner
 from suite2_reference import open_envelope
-from test_pending_blobs import sealed  # noqa: F401 (sealed is the fixture the cases ask for)
 from test_set_network import TRUSTEDZONE_PRIVATE_KEY
+
+
+@pytest.fixture
+def sealed(monkeypatch, tmp_path):
+    """The held cache and the key store of the request's keys are directories of the test's own."""
+    monkeypatch.setenv("ETHERNITY_CLOUD_HELD_DIR", str(tmp_path / "held"))
+    monkeypatch.setenv("ETHERNITY_CLOUD_KEY_DIR", str(tmp_path / "keys"))
 
 
 def _requested(monkeypatch):
@@ -111,26 +114,3 @@ def test_a_held_payload_whose_keys_the_store_does_not_hold_is_sealed_again_for_a
     assert runner.challenge_ipfs_hash != first and runner.script_hash != held.cid
 
 
-def test_list_sessions_tells_a_session_by_the_prefix_rule():
-    runner = task_runner(None)
-    strings = {1: "v4s::00", 2: "v4::00", 3: "v3s::00", 4: "V4s::00", 5: "v4ss:x"}
-    caller = SimpleNamespace(_getOrder=lambda oid: [None, None, oid, 9, 1],
-                             _getDORequestMetadata=lambda request: [None, "", "", strings[request], ""])
-    runner.signer = SimpleNamespace(address="0x" + "11" * 20)
-    runner.protocol_contract = SimpleNamespace(
-        caller=lambda: caller,
-        functions=SimpleNamespace(_getMyDOOrders=lambda: SimpleNamespace(call=lambda tx: [1, 2, 3, 4, 5])))
-    assert runner.list_sessions() == [1, 3]
-
-
-def test_a_handle_without_a_key_set_seals_no_input():
-    caller = SimpleNamespace(_getOrder=lambda oid: [None, None, 12, 9, 1],
-                             _getDORequest=lambda request: [None, 1, 1, 10, 1, 1, 3, 1],
-                             _getMetadataCountForRequest=lambda request: 0)
-    runner = SimpleNamespace(protocol_contract=SimpleNamespace(caller=lambda: caller), contract=None,
-                             retry_operation=lambda read: read(), enclave_public_key="", private_key="",
-                             trustedzone_key_set=None, network_config=SimpleNamespace(CHAIN_ID=80002),
-                             logger=None)
-    handle = EthernityCloudSession(runner, 7)
-    with pytest.raises(SessionError, match="no key set of the trustedzone"):
-        handle.send_input("hello")

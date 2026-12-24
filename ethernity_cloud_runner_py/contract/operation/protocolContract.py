@@ -141,7 +141,7 @@ class protocolContract:
         # that has not is refused.
         self._send_lock = threading.Lock()
         # The PoX through the fragments of the release (poxAbi.POX_ABI) and the
-        # calls session.py makes (olderCallsAbi).
+        # call of add_metadata_to_request (olderCallsAbi).
         self.protocol_contract = self.provider.eth.contract(address=self.protocol_address,
                                                             abi=POX_ABI + OLDER_CALLS_ABI)
         self.token_contract = self.provider.eth.contract(address=self.token_address, abi=TOKEN_ABI)

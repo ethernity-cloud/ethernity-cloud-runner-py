@@ -23,7 +23,6 @@ setup(
         # the Python trustedzone's image pins.
         "cryptography==50.0.2",
         "requests",
-        "pynacl",
         "ckzg==2.0.1"
     ],
 )

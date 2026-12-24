@@ -28,18 +28,22 @@ ADDRESSES = {name: Web3.to_checksum_address("0x" + byte * 20) for name, byte in 
     ("reader", "e6"), ("reservation_broker", "e7"), ("match_reader", "e8"))}
 
 
-def world(monkeypatch, matching=True, balance=10 ** 22, allowance=0, base_fee=None):
+def world(monkeypatch, matching=True, balance=10 ** 22, allowance=0, base_fee=None, chain_id=None, pox_address=None):
     """The chain, its contracts' models and the connected runner of WALLET; the chain's blocks carry
-    `base_fee` where one is given."""
+    `base_fee` where one is given. With `chain_id` the chain and the network's entry are of that chain id, and
+    with `pox_address` the PoX stands there and the runner is given it as its deployment's."""
     clock = Clock()
-    chain = Chain(clock, base_fee=base_fee)
+    if chain_id is not None:
+        monkeypatch.setattr(ECNetwork.BLOXBERG.TESTNET, "CHAIN_ID", chain_id)
+    chain = Chain(clock, chain_id=ECNetwork.BLOXBERG.TESTNET.CHAIN_ID, base_fee=base_fee)
+    pox_at = Web3.to_checksum_address(pox_address) if pox_address else POX
     token = chain.deploy(TOKEN, Token())
     token.balances[WALLET.lower()] = balance
-    token.allowances[(WALLET.lower(), POX.lower())] = allowance
+    token.allowances[(WALLET.lower(), pox_at.lower())] = allowance
     named = dict(ADDRESSES)
     if not matching:
         named["matching"] = "0x" + "00" * 20
-    pox = chain.deploy(POX, Pox(TOKEN, named))
+    pox = chain.deploy(pox_at, Pox(TOKEN, named))
     pox.escrow_wei = None
     pricing = chain.deploy(ADDRESSES["pricing"], Pricing())
     reader = chain.deploy(ADDRESSES["reader"], Reader(pricing, pox=POX))
@@ -66,11 +70,12 @@ def world(monkeypatch, matching=True, balance=10 ** 22, allowance=0, base_fee=No
 
     monkeypatch.setattr(runner_module, "protocolContract", Offline)
     monkeypatch.setattr(runner_module, "ImageRegistryContract", OfflineRegistry)
-    runner = EthernityCloudRunner("BLOXBERG", "TESTNET")
+    runner = EthernityCloudRunner("BLOXBERG", "TESTNET",
+                                  contracts=None if pox_address is None else {"pox": pox_at, "token": TOKEN})
     runner._clock = clock
     runner.set_private_key(KEY)
     runner.connect()
     chain.every = 5
-    return SimpleNamespace(chain=chain, clock=clock, runner=runner, token=token, pox=pox, pricing=pricing,
-                           reader=reader, matching=match, match_reader=match_reader, registry=registry,
-                           state_registry=state_registry)
+    return SimpleNamespace(chain=chain, clock=clock, runner=runner, token=token, pox=pox, pox_address=pox_at,
+                           pricing=pricing, reader=reader, matching=match, match_reader=match_reader,
+                           registry=registry, state_registry=state_registry)

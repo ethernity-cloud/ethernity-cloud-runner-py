@@ -1,9 +1,9 @@
 """What outlives a call of an EthernityCloudRunner, and what it may do then.
 
-A session handle works through the protocol contract, the certificate and
-the wallet key the runner held when the handle was made, and the runner's
-close() detaches it: it sends nothing after that, whatever network or wallet
-the runner is given next. set_network() and set_private_key() are refused for
+A session handle works through the protocol contract and the trustedzone
+build the runner held when the handle was made, holds no wallet key, and the
+runner's close() detaches it: it sends and reads nothing after that, whatever
+network or wallet the runner is given next. set_network() and set_private_key() are refused for
 what is alive (an open handle, a run whose thread is at work, a submission
 under way), not for the running flag alone, and attach_session() and
 connect() work under the runner's lock as run() and run_session() do; an
@@ -14,41 +14,42 @@ tries nothing again, and the runner takes no network, wallet, connection,
 run or session until that thread has ended: the next call waits for it
 RUN_END_WAIT_SECONDS and raises after that.
 
-No chain: the contracts, the provider that keeps every read and transaction
-and the steps of a run after its request are test_set_network.py's; the
-session handles are the real ones."""
+No chain: the contracts, the provider that keeps every read and transaction,
+the steps of a run after its request and the session it answers
+(in_session) are test_set_network.py's; the session handles are the real
+ones."""
 import threading
-import time
-from types import SimpleNamespace
 
 import pytest
 from eth_account import Account
-from web3 import Web3
 
 import ethernity_cloud_runner_py.ipfs as ipfs_module
 import ethernity_cloud_runner_py.runner as runner_module
-import ethernity_cloud_runner_py.session as session_module
 from chain_standin import Clock
-from ethernity_cloud_runner_py.enums import ECNetwork, ZERO_CHECKSUM
+from ethernity_cloud_runner_py.enums import ECNetwork
 from ethernity_cloud_runner_py.errors import RunEndedError
 from ethernity_cloud_runner_py.key_sets import KeySet
 from ethernity_cloud_runner_py.runner import EthernityCloudRunner
 from ethernity_cloud_runner_py.sends import Send, Sender
-from ethernity_cloud_runner_py.session import EthernityCloudSession, SessionError
+from ethernity_cloud_runner_py.session import CLOSED_PAID, EthernityCloudSession, SessionError
+from ethernity_cloud_runner_py.session_rows import close_row, read_input_row
+from ethernity_cloud_runner_py.proof_tags import OrderOf, proof_key
 from request_standin import Kubo
+from session_world import Logged
 from suite2_reference import hybrid_key_pair, open_envelope
 
 from test_set_network import (  # noqa: F401 (chain is the fixture the cases ask for)
-    AMOY, DEPLOYMENTS, IOTEX, KEY, ORDER, RESOURCES, REVERTS, SECURELOCK, TRUSTEDZONE_PRIVATE_KEY, WALLET,
-    _called, _deployment, _entry, _expected, _held, _run, _runner, _switch, chain,
+    AMOY, DEPLOYMENTS, DO_REQUEST, IOTEX, KEY, ORDER, RESOURCES, REVERTS, SECURELOCK, SESSION_CHALLENGE,
+    SESSION_KEYS, TASK_WALLET,
+    TRUSTEDZONE_PRIVATE_KEY, WALLET, _called, _deployment, _entry, _expected, _held, _run, _runner, _switch, chain,
+    in_session,
 )
 
 # A second wallet, of a key generated when the module is loaded and compared in no assert.
 OTHER_KEY = "0x" + bytes(Account.create().key).hex()
 OTHER = Account.from_key(OTHER_KEY).address
-NODE = Web3.to_checksum_address("0x" + "22" * 20)
-DO_REQUEST, DP_REQUEST = 41, 5
 UNREGISTERED = "a-securelock-the-registry-does-not-hold"
+# The older road's row the cases of a retired contract send (protocolContract.add_metadata_to_request).
 CLOSE = f"v1:close:{ORDER}"
 
 DETACHED = ("The runner was closed with close(): this handle of a session on POLYGON AMOY sends and reads nothing "
@@ -77,18 +78,6 @@ SWITCHES = {
 EVERY_SWITCH = pytest.mark.parametrize("switch", list(SWITCHES))
 
 
-def _in_session(chain, wallet=WALLET, network=AMOY):
-    """The chain answers for order ORDER as a session of `wallet` in progress: its request DO_REQUEST of one
-    hour, marked v3s, taken by NODE on DP_REQUEST, with the trustedzone of `network` in its image metadata."""
-    trustedzone = _entry(network).TRUSTEDZONE_IMAGE
-    chain.answers.update({
-        "_getOrder": [wallet, NODE, DO_REQUEST, DP_REQUEST, 1],
-        "_getDORequest": [wallet, 1, 1, 40, 1, 1, 3, 0],
-        "_getDORequestMetadata": [wallet, f"v3:QmImage:{trustedzone}:QmCompose:QmChallenge:0xkey",
-                                  f"v3:QmCode:{ZERO_CHECKSUM}", f"v3s::{ZERO_CHECKSUM}", ""],
-    })
-
-
 def _open(runner):
     """A session of the runner, submitted with run_session(): its handle."""
     session = runner.run_session(RESOURCES, SECURELOCK, "v3", "code")
@@ -100,11 +89,21 @@ def _sends(chain, start=0):
     return [entry for entry in chain.log[start:] if entry[0] == "send"]
 
 
-def _row(network, value):
-    """The transaction of a session row `value` on DO_REQUEST at the PoX of `network`."""
+def _row(network, row):
+    """The transaction of the input row `row` of order ORDER at the PoX of `network` (addInput)."""
     entry = _entry(network)
-    return ("send", entry.RPC_URL, entry.CHAIN_ID, _pox(network), "_addMetadataToRequest",
-            (DO_REQUEST, "etny-si", value))
+    return ("send", entry.RPC_URL, entry.CHAIN_ID, _pox(network), "addInput", (ORDER, row))
+
+
+# The close row of order ORDER.
+CLOSE_ROW = close_row(ORDER)
+# The refusal of an attach_session of an order whose request names no session.
+NO_SESSION = f"Order {ORDER} is not a session's: its request {DO_REQUEST} names no session."
+
+
+def _no_session(chain):
+    """The chain answers that request DO_REQUEST names no session (getDORequestImages)."""
+    chain.answers["getDORequestImages"] = [0, 0, b"\x00" * 32, False, "0x" + "00" * 20]
 
 
 def _pox(network):
@@ -161,7 +160,7 @@ def _held_run(chain, runner, picks=_off_the_main_thread):
 
 def test_the_runners_lock_is_made_with_the_runner_and_stays_the_same(chain):
     assert not EthernityCloudRunner(*AMOY)._run_lock.locked()
-    _in_session(chain)
+    in_session(chain)
     runner = _runner(AMOY)
     lock = runner._run_lock
     _run(runner)
@@ -176,15 +175,14 @@ def test_the_runners_lock_is_made_with_the_runner_and_stays_the_same(chain):
 def test_a_submission_leaves_nothing_of_itself_in_the_thread_that_made_it(chain):
     """The thread that called run_session() or attach_session() works for no run afterwards: what it sends
     goes through the contract the runner holds, and the runner keeps no mark of the call for that thread."""
-    _in_session(chain)
-    chain.answers["getLatestImageVersionPublicKey"] = lambda arguments: (
-        REVERTS if arguments[0] == UNREGISTERED else ["QmSecurelock", "securelock certificate", "QmCompose"])
+    in_session(chain)
     runner = _runner(AMOY)
     fresh = vars(runner._calling).copy()
     _open(runner)
     runner.attach_session(ORDER)
-    with pytest.raises(RuntimeError, match=f"did not give the newest certified images of {UNREGISTERED} "):
-        runner.attach_session(ORDER, UNREGISTERED)
+    _no_session(chain)
+    with pytest.raises(ValueError, match=f"^{NO_SESSION}$"):
+        runner.attach_session(ORDER)
     assert vars(runner._calling) == fresh == {}
     assert runner._run is None
     assert runner._sender() is runner.contract
@@ -192,22 +190,27 @@ def test_a_submission_leaves_nothing_of_itself_in_the_thread_that_made_it(chain)
 
 # ---- an open session keeps the runner in progress ----
 
+UNREGISTERED_REFUSAL = f"did not give the newest certified images of {UNREGISTERED} "
+# Each later submission that fails: (the call, the error it raises, what its message holds).
 FAILURES = {
-    "a second run_session": lambda runner, session: runner.run_session(RESOURCES, UNREGISTERED, "v3", "code"),
-    "an attach_session": lambda runner, session: runner.attach_session(session.order_id, UNREGISTERED),
+    "a second run_session": (lambda chain, runner, session: runner.run_session(RESOURCES, UNREGISTERED, "v3", "code"),
+                             RuntimeError, UNREGISTERED_REFUSAL),
+    "an attach_session": (lambda chain, runner, session: _no_session(chain) or runner.attach_session(session.order_id),
+                          ValueError, NO_SESSION),
 }
 
 
 @EVERY_SWITCH
 @pytest.mark.parametrize("failure", list(FAILURES))
 def test_a_session_stays_in_progress_after_a_later_submission_of_its_runner_failed(chain, failure, switch):
-    _in_session(chain)
+    in_session(chain)
     chain.answers["getLatestImageVersionPublicKey"] = lambda arguments: (
         REVERTS if arguments[0] == UNREGISTERED else ["QmSecurelock", "securelock certificate", "QmCompose"])
     runner = _runner(AMOY)
     session = _open(runner)
-    with pytest.raises(RuntimeError, match=f"did not give the newest certified images of {UNREGISTERED} "):
-        FAILURES[failure](runner, session)
+    call, error, refusal = FAILURES[failure]
+    with pytest.raises(error, match=refusal):
+        call(chain, runner, session)
     assert runner.is_running()
     change, refused = SWITCHES[switch]
     held = _held(runner)
@@ -219,13 +222,13 @@ def test_a_session_stays_in_progress_after_a_later_submission_of_its_runner_fail
     mark = len(chain.log)
     del chain.wallets[:]
     session.close(wait=False)
-    assert _sends(chain, mark) == [_row(AMOY, CLOSE)]
+    assert _sends(chain, mark) == [_row(AMOY, CLOSE_ROW)]
     assert {wallet for _, wallet in chain.wallets} == {WALLET}
 
 
 @EVERY_SWITCH
 def test_the_refusal_rests_on_the_open_handle_not_on_the_running_flag(chain, switch):
-    _in_session(chain)
+    in_session(chain)
     runner = _runner(AMOY)
     _open(runner)
     runner.running = False
@@ -237,14 +240,16 @@ def test_the_refusal_rests_on_the_open_handle_not_on_the_running_flag(chain, swi
 
 @pytest.mark.parametrize("failure", ["run_session", "attach_session"])
 def test_a_submission_that_fails_on_an_idle_runner_leaves_it_idle(chain, failure):
-    _in_session(chain)
+    in_session(chain)
     chain.answers["getLatestImageVersionPublicKey"] = REVERTS
     runner = _runner(AMOY)
-    with pytest.raises(RuntimeError, match=f"did not give the newest certified images of {UNREGISTERED} "):
-        if failure == "run_session":
+    if failure == "run_session":
+        with pytest.raises(RuntimeError, match=UNREGISTERED_REFUSAL):
             runner.run_session(RESOURCES, UNREGISTERED, "v3", "code")
-        else:
-            runner.attach_session(ORDER, UNREGISTERED)
+    else:
+        _no_session(chain)
+        with pytest.raises(ValueError, match=f"^{NO_SESSION}$"):
+            runner.attach_session(ORDER)
     assert not runner.is_running()
     assert not runner._run_lock.locked()
     _switch(runner, IOTEX)
@@ -253,7 +258,7 @@ def test_a_submission_that_fails_on_an_idle_runner_leaves_it_idle(chain, failure
 
 @EVERY_SWITCH
 def test_a_closed_runner_takes_the_change_its_open_session_refused(chain, switch):
-    _in_session(chain)
+    in_session(chain)
     runner = _runner(AMOY)
     session = _open(runner)
     change, _ = SWITCHES[switch]
@@ -340,7 +345,7 @@ def _attach_in_a_thread(runner, outcome):
 def test_an_attach_session_that_waited_for_a_set_network_is_refused_on_the_network_set(chain):
     """The network set holds an order of the same number, a session of the same wallet: the order id was
     given for the network the runner was on, and that other session is not attached."""
-    _in_session(chain, network=IOTEX)
+    in_session(chain, network=IOTEX)
     runner = _runner(AMOY)
     hold = _Hold(chain, lambda url, method, params: method == "is_connected")
     outcome = {}
@@ -371,7 +376,7 @@ def test_an_attach_session_that_waited_for_a_set_network_is_refused_on_the_netwo
 def test_an_attach_session_that_waited_for_a_set_private_key_is_refused_for_the_wallet_set(chain):
     """The order on chain is the other wallet's session: an attachment made for the wallet set would take
     it, and the order id was given for the wallet the runner had."""
-    _in_session(chain, wallet=OTHER)
+    in_session(chain, wallet=OTHER)
     runner = _runner(AMOY)
     build = runner._protocol_contract
     reached, go = threading.Event(), threading.Event()
@@ -407,8 +412,9 @@ def test_an_attach_session_that_waited_for_a_set_private_key_is_refused_for_the_
 def test_an_attach_session_that_waited_for_a_connect_attaches_once_it_is_done(chain):
     """A connect() changes neither the network nor the wallet: the attachment waits for it and is made
     through the contract it built."""
-    _in_session(chain)
+    in_session(chain)
     runner = _runner(AMOY)
+    runner.key_ring.keep(SESSION_CHALLENGE, SESSION_KEYS)
     build = runner._protocol_contract
     reached, go = threading.Event(), threading.Event()
     connecting = threading.Thread(target=runner.connect)
@@ -439,7 +445,7 @@ def test_an_attach_session_that_waited_for_a_connect_attaches_once_it_is_done(ch
     assert outcome["session"]._contract is runner.contract
     assert {_contract_of(entry) for entry in chain.log} == {_pox(AMOY)}
     outcome["session"].close(wait=False)
-    assert _sends(chain) == [_row(AMOY, CLOSE)]
+    assert _sends(chain) == [_row(AMOY, CLOSE_ROW)]
 
 
 def test_a_set_network_during_a_connect_is_refused_and_the_runner_stays_whole(chain):
@@ -475,22 +481,38 @@ def test_a_set_network_during_a_connect_is_refused_and_the_runner_stays_whole(ch
 def test_a_handle_sends_and_reads_through_the_contract_it_was_made_with(chain):
     """Whatever contract the runner holds later: here the one a change of the network and the wallet would
     leave it, were one taken with the session open."""
-    _in_session(chain)
+    in_session(chain)
     runner = _runner(AMOY)
     session = _open(runner)
     runner._hold_contract(runner._protocol_contract(*IOTEX, Account.from_key(OTHER_KEY), DEPLOYMENTS[IOTEX]))
     mark = len(chain.log)
     del chain.wallets[:]
     assert session.is_running()
-    assert session.get_status()["order_status"] == 1
+    assert session.get_status()["session_status"] == 1
     session.close(wait=False)
-    order_read = ("read", _entry(AMOY).RPC_URL, _pox(AMOY), "_getOrder", (ORDER,))
-    assert chain.log[mark:] == [order_read, order_read, _row(AMOY, CLOSE)]
+    assert {entry[1] for entry in chain.log[mark:]} == {_entry(AMOY).RPC_URL}
+    assert _sends(chain, mark) == [_row(AMOY, CLOSE_ROW)]
+    assert {_contract_of(entry) for entry in chain.log[mark:] if entry[3] != "getLatestTrustedZoneImageCertPublicKey"
+            } == {_pox(AMOY)}
     assert {wallet for _, wallet in chain.wallets} == {WALLET}
 
 
+def test_run_session_says_what_the_order_is_paid_for_once_its_handle_is_made(chain):
+    """The session's request is of one hour: after the line that the order is processing, CLOSED_PAID with
+    the hours written 1."""
+    in_session(chain)
+    runner = _runner(AMOY)
+    logged = Logged()
+    runner.logger.addHandler(logged)
+    runner.set_log_level("DEBUG")
+    _open(runner)
+    messages = [message for _, message in logged.records]
+    processing = messages.index(f"Session order {ORDER} is processing")
+    assert ("WARNING", CLOSED_PAID.format(hours=1, order=ORDER)) in logged.records[processing + 1:]
+
+
 def test_an_input_is_sealed_to_the_key_set_and_signed_with_the_key_the_handle_was_made_with(chain, monkeypatch):
-    _in_session(chain)
+    in_session(chain)
     kubo = Kubo()
     monkeypatch.setattr(ipfs_module.requests, "post", kubo.post)
     runner = _runner(AMOY)
@@ -498,16 +520,16 @@ def test_an_input_is_sealed_to_the_key_set_and_signed_with_the_key_the_handle_wa
     # What a later submission of the runner for another enclave and wallet would leave it holding.
     runner.trustedzone_key_set, runner.private_key = KeySet(1, hybrid_key_pair(b"\x03" * 32)[1]), OTHER_KEY
     mark, signed = len(chain.log), len(chain.wallets)
-    assert session.send_input("hello") == 0
+    assert session.send_input("hello")["order_id"] == ORDER
     [sealed] = kubo.added
     cid = ipfs_module.unixfs_cid(sealed)
     assert sealed[:4] == b"ECE2" and sealed[12] == 0x04 and int.from_bytes(sealed[17:25], "big") == ORDER
     assert open_envelope(sealed, TRUSTEDZONE_PRIVATE_KEY, _entry(AMOY).CHAIN_ID, _pox(AMOY)) == b"hello"
     row = _sends(chain, mark)
-    assert len(row) == 1
-    assert row[0][:5] == _row(AMOY, "")[:5]
-    assert row[0][5][:2] == (DO_REQUEST, "etny-si")
-    assert row[0][5][2].startswith(f"v1:0:{ORDER}:{cid}:")
+    assert len(row) == 1 and row[0][:5] == _row(AMOY, b"")[:5]
+    order = OrderOf(_entry(AMOY).CHAIN_ID, _pox(AMOY), ORDER, TASK_WALLET)
+    read = read_input_row(row[0][5][1], proof_key(SESSION_KEYS.client_challenge), order)
+    assert (read.kind, read.seq, ipfs_module.pointer_cid(read.pointer_kind, read.digest)) == ("input", 0, cid)
     assert [wallet for kind, wallet in chain.wallets[signed:] if kind == "signed"] == [WALLET]
 
 
@@ -533,55 +555,52 @@ def _given_another_wallet(runner):
 @pytest.mark.parametrize("afterwards", [_left_closed, _moved_to_another_network, _given_another_wallet],
                          ids=["left closed", "moved to another network", "given another wallet"])
 def test_the_handle_of_a_closed_runner_sends_and_reads_nothing(chain, afterwards):
-    _in_session(chain)
+    in_session(chain)
     runner = _runner(AMOY)
     session = _open(runner)
     runner.close()
     afterwards(runner)
     mark = len(chain.log)
     del chain.wallets[:]
+    handle = {"order_id": ORDER, "position": 0}
     for call in (lambda: session.close(wait=False), session.close, lambda: session.send_input("hello"),
-                 session.poll_outputs, lambda: session.wait_output(0, timeout=1),
-                 lambda: session.wait_outputs(1, timeout=1)):
+                 session.poll_outputs, lambda: session.wait_output(handle, timeout=1),
+                 lambda: session.wait_outputs(1, timeout=1), session.terminate, session.read, session.handles,
+                 session.get_status, session.remaining_seconds):
         with pytest.raises(SessionError) as refusal:
             call()
         assert str(refusal.value) == DETACHED
-    assert session.closed is False
     assert session.is_running() is False
-    assert (session.get_status()["order_status"], session.get_status()["running"]) == (-1, False)
     assert chain.log[mark:] == []
     assert chain.wallets == []
 
 
-def test_the_handle_of_a_closed_runner_keeps_no_key(chain):
-    """Whether the handle holds a key is read outside the asserts, so a failure prints none."""
-    _in_session(chain)
+def test_a_handle_holds_no_wallet_key(chain):
+    """Whether the handle holds the key is read outside the asserts, so a failure prints none."""
+    in_session(chain)
     runner = _runner(AMOY)
     session = _open(runner)
-    held_before = bool(session._private_key)
+    held = any(isinstance(value, str) and value == KEY for value in vars(session).values())
     runner.close()
-    held_after = bool(session._private_key)
-    assert held_before
-    assert not held_after
+    assert not held
 
 
-def test_a_runner_closed_during_the_wait_of_a_close_ends_that_wait(chain, monkeypatch):
-    _in_session(chain)
+def test_a_runner_closed_during_the_wait_of_a_close_ends_that_wait(chain):
+    in_session(chain)
     runner = _runner(AMOY)
     session = _open(runner)
-    clock = {"now": time.time()}
+    at = runner._clock.now + 30
 
-    def pause(seconds):
-        """The wait's pause between two reads of the order: the moment the runner is closed."""
-        clock["now"] += seconds
-        runner.close()
+    def close_once(now):
+        """The wait's pause between two reads of the order's end, 30 s on: the moment the runner is closed."""
+        if now >= at and runner.contract is not None:
+            runner.close()
 
-    monkeypatch.setattr(session_module, "time", SimpleNamespace(time=lambda: clock["now"], sleep=pause))
+    runner._clock.waits.append(close_once)
     with pytest.raises(SessionError) as refusal:
-        session.close(wait=True, timeout=900)
+        session.close(wait=True)
     assert str(refusal.value) == DETACHED
-    assert session.closed is True
-    assert _sends(chain)[-1] == _row(AMOY, CLOSE)
+    assert _sends(chain)[-1] == _row(AMOY, CLOSE_ROW)
 
 
 # ---- the protocol contract a runner no longer holds ----
@@ -626,7 +645,7 @@ CLOSED_CONTRACT = ("The runner was closed with close(), and the protocol contrac
 def test_close_retires_the_contract_a_handle_was_made_with_before_a_connect(chain):
     """A connect() made while a session is open gives the runner another contract object; the handle keeps
     the one it was made with, and close() ends that one's sends as well."""
-    _in_session(chain)
+    in_session(chain)
     runner = _runner(AMOY)
     session = _open(runner)
     made_with = runner.contract
@@ -719,7 +738,7 @@ def test_the_calls_after_close_are_refused_while_the_closed_runs_thread_is_at_wo
 
 @pytest.mark.parametrize("call", list(NEXT_CALLS))
 def test_a_call_after_close_waits_for_the_closed_runs_thread_within_the_bound(chain, monkeypatch, call):
-    _in_session(chain)
+    in_session(chain)
     monkeypatch.setattr(runner_module, "RUN_END_WAIT_SECONDS", 20)
     runner = _runner(AMOY)
     thread, hold = _held_run(chain, runner)
@@ -825,11 +844,12 @@ def test_a_session_submission_the_runner_was_closed_during_sends_nothing(chain, 
 
 
 def test_an_attachment_the_runner_was_closed_during_returns_no_handle(chain):
-    """The attachment is held in the read of its order's request, made as its handle is built; the runner is
-    closed meanwhile, and the handle is neither returned nor kept."""
-    _in_session(chain)
+    """The attachment is held in the read of its order's declared figures, made as its handle is built; the
+    runner is closed meanwhile, and the handle is neither returned nor kept."""
+    in_session(chain)
     runner = _runner(AMOY)
-    hold = _Hold(chain, _read_of("_getDORequest"))
+    runner.key_ring.keep(SESSION_CHALLENGE, SESSION_KEYS)
+    hold = _Hold(chain, _read_of("orderDeclared"))
     outcome = {}
 
     def attach():

@@ -7,7 +7,7 @@ import weakref
 from contextlib import contextmanager
 from queue import Empty, Queue
 from types import SimpleNamespace
-from typing import Callable, List, Optional, Dict, Any, Tuple
+from typing import Callable, Iterator, List, Optional, Dict, Any, Tuple
 import requests
 from eth_account import Account
 from eth_account.messages import encode_defunct
@@ -15,13 +15,14 @@ from web3 import Web3
 from web3.contract.contract import Contract
 from eth_abi import decode as abi_decode
 from eth_utils import keccak
-from web3.exceptions import ContractLogicError, TransactionNotFound, Web3RPCError
+from web3.exceptions import ContractLogicError, Web3RPCError
 from web3.logs import DISCARD
 from .errors import (FeeCeilingError, install_web3_rpc_error_filter, raw_rpc_error_message, provider_message,
                      RunEndedError)
 from .contract.operation.imageRegistryContract import ImageRegistryContract
 from .contract.operation.protocolContract import deployment, protocolContract
 from .contract.abi.keySetAbi import APPROVALS_ABI, POX_APPROVALS_ABI
+from .contract.abi.poxAbi import REGISTRY_ABI
 from .chain_reads import (ChainReads, Clock, Highest, NodeError, NotHeld, challenge_of, request_of,
                           request_strings as request_strings_of)
 from . import request_terms, result_report, stored_result
@@ -83,9 +84,9 @@ ENDED_UNRESULTED = {2: "the validators refunded the order while it ran", 3: "it 
                     4: "it was rejected"}
 STARTED_NO_PROGRAM = "No program was started."
 STARTED_LATE = "The program started {s} s after the order's start was recorded."
-PLAIN_COVER = ("Order {order}: the result counts {counted} output rows with the head {head}, and the order's session "
-               "holds {outputs} with the head {session_head}: its node posted a cover other than the result's. "
-               "Nothing else of the result changes.")
+OUTPUT_COVER = ("Order {order}: the result counts {counted} output rows with the head {head}, and the order's "
+                "session holds {outputs} with the head {session_head}: its node posted a cover other than the "
+                "result's. Nothing else of the result changes.")
 SAVES_STAND = ("The order's session holds rows on the chain: its saves stand, and the task is not sent again.")
 LARGE_FILES_KEPT = ("The order's files are above the bound the validators check, so a fault of their delivery is "
                     "the requester's: the task is not sent again.")
@@ -174,6 +175,9 @@ OPEN_REQUESTS_SECONDS = 7200
 LIST_REQUESTS_EXTRA_HOURS = 24
 # The requests the runners of this process hold, by ((chain id, PoX), id).
 _HELD_REQUESTS = set()
+# The least rows a session's request buys in each direction (relays_per_hour
+# x its hours): an input and the close row (session-rows.json bounds.admitted).
+SESSION_ROWS_LEAST = 2
 # What a run is refused with that names no IPFS API of the caller's own.
 NO_STORAGE = ("No IPFS API of the caller's own is set: a run's files are added to a Kubo RPC API the caller names "
               "with set_storage_ipfs(url, token) before the run, and no payload intake serves a network of this "
@@ -194,8 +198,8 @@ class NoNodeError(RequestError):
     """No node placed an order on the request in its wait: it is cancelled,
     and its escrow is in the wallet's balance inside the PoX."""
 # How often the chain is read while the order a node places on the request
-# (orderOfDORequest at one block), its approval, the order's end, a session
-# row's receipt and the result's object are waited for: each is then seen
+# (orderOfDORequest at one block), its approval, the order's end, a session's
+# rows and the result's object are waited for: each is then seen
 # within seconds of its block, and a wait costs the block time and nothing
 # more.
 CHAIN_POLL_SECONDS = 5
@@ -361,8 +365,11 @@ class EthernityCloudRunner:
         self.enclave_image_ipfs_hash: str = ""
         self.enclave_public_key: str = ""
         self.enclave_docker_compose_ipfs_hash: str = ""
-        # The trustedzone's suite-2 key set the run's objects are sealed to,
-        # read through the gate of get_enclave_details; None before.
+        # The hash of the trustedzone image and its suite-2 key set the run's
+        # objects are sealed to, read through the gate of
+        # get_enclave_details; "" and None before. A session handle of
+        # run_session() keeps them as the build its request was sealed to.
+        self.trustedzone_image_hash: str = ""
         self.trustedzone_key_set: Optional[KeySet] = None
         self.securelock_enclave: Optional[str] = None
         self.event_queue: Queue = Queue()  # Queue to store events
@@ -491,6 +498,7 @@ class EthernityCloudRunner:
             self.enclave_image_ipfs_hash = ""
             self.enclave_public_key = ""
             self.enclave_docker_compose_ipfs_hash = ""
+            self.trustedzone_image_hash = ""
             self.trustedzone_key_set = None
             self._esr_wallet_memo = {}
     def set_private_key(self, private_key: str) -> None:
@@ -632,9 +640,11 @@ class EthernityCloudRunner:
         return self.network_name, self.network_type, signer.address if signer is not None else None
     def _ended_run(self) -> bool:
         """Whether the calling thread works for a run that is not the
-        runner's run in progress: one close() ended."""
+        runner's run in progress (one close() ended), or for a session
+        handle close() detached (EthernityCloudSession._working)."""
         run = getattr(self._calling, "run", None)
-        return run is not None and run is not self._run
+        session = getattr(self._calling, "session", None)
+        return (run is not None and run is not self._run) or (session is not None and session._detached is not None)
     def _sender(self) -> protocolContract:
         """The protocol contract a transaction of the calling thread goes
         through. The thread of a run, and the thread inside run_session() or
@@ -809,11 +819,11 @@ class EthernityCloudRunner:
             self.logger.warning("Runner stopped during enclave details fetch.")
             return False
         (self.enclave_image_ipfs_hash, self.enclave_public_key, self.enclave_docker_compose_ipfs_hash,
-         trustedzone_hash) = details
+         self.trustedzone_image_hash) = details
         self.logger.info(f"ENCLAVE_IMAGE_IPFS_HASH: {self.enclave_image_ipfs_hash}")
         self.logger.debug(f"ENCLAVE_PUBLIC_KEY:\n{self.enclave_public_key}")
         self.logger.info(f"ENCLAVE_DOCKER_COMPOSE_IPFS_HASH: {self.enclave_docker_compose_ipfs_hash}")
-        self.trustedzone_key_set = self._read_key_set(self.enclave_image_ipfs_hash, trustedzone_hash)
+        self.trustedzone_key_set = self._read_key_set(self.enclave_image_ipfs_hash, self.trustedzone_image_hash)
         return True
     def _read_key_set(self, securelock_hash: str, trustedzone_hash: str) -> KeySet:
         """The trustedzone's suite-2 key set the run's objects are sealed to,
@@ -826,49 +836,38 @@ class EthernityCloudRunner:
         key_sets.KeySetRefused when either image's key set is absent or fails
         a check, and the read's own error when a read fails."""
         registry = self.image_registry_contract
-        w3 = registry.get_provider()
+        return self._gate(registry.get_provider(), registry.get_contract(), self.contract.get_protocol_address(),
+                          securelock_hash, trustedzone_hash, (self.securelock_enclave, self.trustedZoneImage),
+                          self._ended_run)
 
+    def _key_set_of(self, contract: protocolContract, securelock_hash: str, trustedzone_hash: str, names: tuple,
+                    ended: Callable[[], bool]) -> KeySet:
+        """The trustedzone's suite-2 key set a session's input is sealed to,
+        through the gate of key_sets.runner_key_set as _read_key_set reads it,
+        on `contract`'s provider and the image registry its PoX names
+        (imageRegistryAddress(), as verify_protocol keeps it, read where it
+        was not): the key sets of the securelock image `securelock_hash` and
+        the trustedzone image `trustedzone_hash`, named in a refusal by
+        `names` (the securelock's, the trustedzone's); each read made again
+        while the RPC does not serve it, and not once `ended()` holds."""
+        w3 = contract.get_provider()
+        named = self.release_contracts or self.verify_protocol()
+        registry = w3.eth.contract(address=Web3.to_checksum_address(named["image_registry"]), abi=REGISTRY_ABI)
+        return self._gate(w3, registry, contract.get_protocol_address(), securelock_hash, trustedzone_hash, names,
+                          ended)
+
+    def _gate(self, w3: Web3, registry: Contract, pox: str, securelock_hash: str, trustedzone_hash: str,
+              names: tuple, ended: Callable[[], bool]) -> KeySet:
+        """key_sets.runner_key_set over ChainKeySetReads of the image registry
+        `registry` and the key store the PoX `pox` names, on `w3`."""
         def contract_at(address, abi):
             return w3.eth.contract(address=Web3.to_checksum_address(address), abi=abi)
 
-        reads = ChainKeySetReads(
-            registry.get_contract(), contract_at(self.contract.get_protocol_address(), POX_APPROVALS_ABI),
-            contract_at, lambda read: read_again(read, self._ended_run))
-        key_set = runner_key_set(reads, securelock_hash, trustedzone_hash, self.is_unsafe(),
-                                 (self.securelock_enclave, self.trustedZoneImage), registry.get_contract().address)
+        reads = ChainKeySetReads(registry, contract_at(pox, POX_APPROVALS_ABI), contract_at,
+                                 lambda read: read_again(read, ended))
+        key_set = runner_key_set(reads, securelock_hash, trustedzone_hash, self.is_unsafe(), names, registry.address)
         self.logger.info(f"The trustedzone's suite-2 key set: key version {key_set.key_version}")
         return key_set
-    def _poll_receipt(self, provider: Any, tx_hash: str, max_attempts: int, in_progress: callable) -> Optional[Dict]:
-        """The receipt of a session row's transaction `tx_hash` (session.py),
-        read every CHAIN_POLL_SECONDS through the eth module `provider` for up
-        to `max_attempts` blocks (max_attempts * block_time seconds) and for
-        as long as `in_progress()` holds, the handle's own state; None when
-        it is not mined by then. A read the RPC does not answer
-        (requests.RequestException: no connection, no answer within
-        rpc.RPC_TIMEOUT) is made again at the next poll, as a receipt not
-        found yet is."""
-        self.logger.info(f"Submitting transaction {tx_hash}")
-        deadline = time.monotonic() + max_attempts * self.block_time
-        attempt = 0
-        while True:
-            if not in_progress():
-                self.logger.info("Transaction processing was cancelled")
-                return None
-            attempt += 1
-            try:
-                receipt = provider.get_transaction_receipt(tx_hash)
-                if receipt:
-                    return receipt
-            except TransactionNotFound:
-                pass
-            except requests.exceptions.RequestException as e:
-                self.logger.debug(f"The receipt of {tx_hash} was not read ({type(e).__name__}: {e})")
-            left = deadline - time.monotonic()
-            if left <= 0:
-                self.logger.error(f"Transaction {tx_hash} was not mined within {max_attempts} blocks.")
-                return None
-            self.logger.debug(f"Transaction {tx_hash} still processing, check {attempt}")
-            time.sleep(min(CHAIN_POLL_SECONDS, left))
     def check_web3_connection(self) -> bool:
         """Whether the RPC answers (rpc.rpc_answers, asked again while it does
         not, and not again in the thread of a run close() ended) and the
@@ -1419,11 +1418,22 @@ class EthernityCloudRunner:
         and a text of code 0 is read as an envelope bound to the order and
         the run's enclave challenge (_apply_envelope), the states its esr
         names held to the chain at the head the order's end was read at
-        ("result_states", _hold_states; [] for every other text). "success" where every
-        test stands and the code is 0. The run's block and the start's time
-        (_run_fields), a plain task's output rows (_plain_rows), and the row
-        of the end (result_report.row_of: its "report" and "result_told",
-        _report) stand beside them."""
+        ("result_states", _hold_states). "success" where every test stands
+        and the code is 0. The run's block and the start's time
+        (_run_fields), the order's output rows (_output_rows), and the row of
+        the end (result_report.row_of: its "report" and "result_told",
+        _report) stand beside them. "result_states", "outputs_counted",
+        "output_head" and "landed_at" are members of every answer: [] and
+        None where the order holds no stored result, or its reading does not
+        give them."""
+        read = self._order_result(order_id, keys, request)
+        return None if read is None else read[0]
+
+    def _order_result(self, order_id: int, keys: Optional[RequestKeys] = None,
+                      request: Optional[Dict[str, Any]] = None) -> Optional[Tuple[Dict[str, Any], List[str]]]:
+        """(get_result_from_order's answer, the fields of the stored result's
+        result string, [] where it holds none), None where it answers None:
+        the one read of an order's result."""
         if keys is None:
             if request is None:
                 keys, request = self.request_keys, self._request_fields()
@@ -1454,12 +1464,16 @@ class EthernityCloudRunner:
             "result_value": None,
             "result_timestamp": 0,
             "value": None,
+            "result_states": [],
+            "outputs_counted": None,
+            "output_head": None,
+            "landed_at": None,
         }
         if end.result_block == 0:
             ended = ENDED_UNRESULTED.get(end.outcome, f"its settlement outcome is {end.outcome}")
             self.logger.warning(f"Order {order_id} was canceled without a result: {ended}.")
             row = result_report.ROWS_BY_NAME["ended"] if end.outcome in (2, 3) else None
-            return dict(fields, ended=ended, outcome=end.outcome, **self._report(row, order_id, None))
+            return dict(fields, ended=ended, outcome=end.outcome, **self._report(row, order_id, None)), []
         stored, output_hash = self._polled(lambda: self._stored_of(reads, order_id, end.result_block, end.head))
         reading = stored_result.read_result(stored, order_id, self.network_config.CHAIN_ID,
                                             self.contract.get_protocol_address(), keys.client_challenge)
@@ -1489,14 +1503,15 @@ class EthernityCloudRunner:
             "result_reading": reading.why,
             "result_note": note,
             **self._run_fields(reads, order_id, end.head, run, reading.why is None),
-            **self._plain_rows(reads, order_id, end.head, result_fields, reading.why is None),
+            **self._output_rows(reads, order_id, end.head, result_fields, reading.why is None),
             **self._report(row, order_id, code),
         })
         binding = (order_id, result_fields[3]) if reading.why is None and code == 0 else None
         if binding is None:
             return dict(fields, result_type="text", result_data=text, result=text, result_esr=None,
-                        result_raw=text, result_states=[])
-        return self._hold_states(reads, order_id, end.head, end.result_block, self._apply_envelope(fields, binding))
+                        result_raw=text), result_fields
+        return (self._hold_states(reads, order_id, end.head, end.result_block, self._apply_envelope(fields, binding)),
+                result_fields)
 
     def _report(self, row: Optional[result_report.Row], order_id: int, code: Optional[int]) -> Dict[str, Any]:
         """The result's fields of its end's row (result_report): "report", the
@@ -1537,26 +1552,26 @@ class EthernityCloudRunner:
             self.logger.warning(f"Order {order_id}: " + STARTED_LATE.format(s=run_at - started_at))
         return fields
 
-    def _plain_rows(self, reads: ChainReads, order_id: int, head: int, fields: List[str],
-                    read: bool) -> Dict[str, Any]:
-        """The result's fields of a plain task's output rows, of a result
-        whose reading stands (`read`) and whose field 11 is 0f
-        (stored_result.plain_rows): "outputs_counted" field 10,
+    def _output_rows(self, reads: ChainReads, order_id: int, head: int, fields: List[str],
+                     read: bool) -> Dict[str, Any]:
+        """The result's fields of its order's output rows, of a result whose
+        reading stands (`read`) and that holds field 11, a plain task's or a
+        session's (stored_result.output_rows): "outputs_counted" field 10,
         "output_head" field 9 and "landed_at" field 15, each None where its
         field is outside its form; None for each on every other result.
         Fields 10 and 9 are held to sessionOf's outputs and outputHead at
-        `head`: a difference is told (PLAIN_COVER) and changes nothing
+        `head`: a difference is told (OUTPUT_COVER) and changes nothing
         else."""
-        rows = stored_result.plain_rows(fields) if read else None
+        rows = stored_result.output_rows(fields) if read else None
         if rows is None:
             return {"outputs_counted": None, "output_head": None, "landed_at": None}
         counted, output_head, landed_at = rows
         session = self._polled(lambda: reads.call_at(head, self.contract.pox_contract.functions.sessionOf(order_id)))
         outputs, session_head = int(session[4]), bytes(session[10]).hex()
         if counted != outputs or output_head != session_head:
-            self.logger.warning(PLAIN_COVER.format(order=order_id, counted=fields[stored_result.OUTPUTS_FIELD],
-                                                   head=fields[stored_result.OUTPUT_HEAD_FIELD], outputs=outputs,
-                                                   session_head=session_head))
+            self.logger.warning(OUTPUT_COVER.format(order=order_id, counted=fields[stored_result.OUTPUTS_FIELD],
+                                                    head=fields[stored_result.OUTPUT_HEAD_FIELD], outputs=outputs,
+                                                    session_head=session_head))
         return {"outputs_counted": counted, "output_head": output_head, "landed_at": landed_at}
 
     def _run_allowance(self, reads: ChainReads, head: int, order_id: int) -> Tuple[int, int]:
@@ -1567,12 +1582,22 @@ class EthernityCloudRunner:
         RUN_ALLOWANCE."""
         approved = int(self._polled(lambda: reads.call_at(
             head, self.contract.pox_contract.functions.orderApprovedAt(order_id))))
-        sets = self._polled(lambda: self._terms_reads().parameter_sets(head))
+        newest = self._set_in_force(self._terms_reads(), head, approved)
+        if newest is None:
+            return tuple(self.network_config.RUN_ALLOWANCE)
+        return int(newest[request_terms.SET_ALLOWANCE_SECONDS]), int(newest[request_terms.SET_ALLOWANCE_BLOCKS])
+
+    def _set_in_force(self, terms: request_terms.TermsReads, block: int, approved: int) -> Optional[tuple]:
+        """The parameter set an order approved at `approved` is held to: of
+        the PoxMatching the PoX names, read at `block` through `terms` (made
+        again while the read fails, _polled), the newest set whose effectAt
+        is at or before `approved`; None where it names none or no set is in
+        force then."""
+        sets = self._polled(lambda: terms.parameter_sets(block))
         in_force = [s for s in sets if int(s[request_terms.SET_EFFECT_AT]) <= approved]
         if not in_force:
-            return tuple(self.network_config.RUN_ALLOWANCE)
-        newest = max(in_force, key=lambda s: int(s[request_terms.SET_EFFECT_AT]))
-        return int(newest[request_terms.SET_ALLOWANCE_SECONDS]), int(newest[request_terms.SET_ALLOWANCE_BLOCKS])
+            return None
+        return max(in_force, key=lambda s: int(s[request_terms.SET_EFFECT_AT]))
 
     def _order_end(self, reads: ChainReads, order_id: int) -> Optional[SimpleNamespace]:
         """The wait for the end of order `order_id`: getOrderStatus,
@@ -1753,8 +1778,7 @@ class EthernityCloudRunner:
         and the read is made again."""
         pox = self.contract.pox_contract
         topics = ["0x" + ORDER_RESULT_TOPIC.hex(), "0x" + int(order_id).to_bytes(32, "big").hex()]
-        logs = reads.at(block, lambda number: reads.w3.eth.get_logs(
-            {"address": pox.address, "fromBlock": number, "toBlock": number, "topics": topics}))
+        logs = reads.logs_at(block, pox.address, topics)
         if len(logs) != 1:
             raise NotHeld(f"{len(logs)} OrderResult logs of order {order_id} in block {block}")
         stored = abi_decode(["bytes"], bytes(logs[0]["data"]))[0]
@@ -2560,17 +2584,19 @@ class EthernityCloudRunner:
         return ImageRegistryContract(self.network_name, self.network_type, self.release_contracts["image_registry"],
                                      self.signer)
 
-    def _terms_reads(self) -> request_terms.TermsReads:
-        """The reads of a request's terms on the runner's PoX and the
-        contracts it names (verify_protocol, read where it was not)."""
+    def _terms_reads(self, contract: Optional[protocolContract] = None) -> request_terms.TermsReads:
+        """The reads of a request's terms through `contract` (the runner's
+        where None is given): on its PoX and the contracts the runner's PoX
+        names (verify_protocol, read where it was not)."""
         named = self.release_contracts or self.verify_protocol()
-        w3 = self.contract.get_provider()
+        contract = contract or self.contract
+        w3 = contract.get_provider()
 
         def contract_at(address, abi):
             return w3.eth.contract(address=Web3.to_checksum_address(address), abi=abi)
 
-        return request_terms.TermsReads(ChainReads(w3, self._clock, self._ended_run), self.contract.pox_contract,
-                                        self.contract.token_contract, contract_at, named)
+        return request_terms.TermsReads(ChainReads(w3, self._clock, self._ended_run), contract.pox_contract,
+                                        contract.token_contract, contract_at, named)
 
     def quote_task(self, resources: Optional[Dict[str, Any]], securelock: str,
                    trustedzone: Optional[str] = None) -> Dict[str, Any]:
@@ -2583,10 +2609,15 @@ class EthernityCloudRunner:
         lowest bid at which a listed node matches (None where the PoX names
         no PoxMatching or no node is listed); escrow_wei and its parts
         (request_terms.escrow_of); serving_gas, the gas units of the chain
-        fee (chainFeeOf's third value). request_terms.TermsRefused for
-        settings the release does not take; a read that fails raises its
+        fee (chainFeeOf's third value). Resources whose execution object is
+        of mode session are quoted as run_session() takes them, a session's
+        request: its relays_per_hour and the session's chain fee, so
+        escrow_wei is what a session's add pulls. request_terms.TermsRefused
+        for settings the release does not take; a read that fails raises its
         error."""
         terms = request_terms.settings(resources, session=False)
+        if terms.mode == "session":
+            terms = request_terms.settings(resources, session=True)
         trustedzone = self._resolve_trustedzone(trustedzone)
         reads = self._terms_reads()
         registry = self._image_registry()
@@ -2708,8 +2739,14 @@ class EthernityCloudRunner:
         runner gives each file before anything names it. A runner with no such
         API is refused before anything is sent (NO_STORAGE): no payload intake
         serves a network of this release."""
-        if self.ipfs_client is None or self.ipfs_client.intake_url:
+        if self._own_storage() is None:
             raise RuntimeError(NO_STORAGE)
+
+    def _own_storage(self) -> Optional[IPFSClient]:
+        """The IPFS API of the caller's own the runner holds (set_storage_ipfs),
+        None where it holds none or the intake's client."""
+        client = self.ipfs_client
+        return None if client is None or client.intake_url else client
     def retry_operation(self, func: callable, max_retries: int = 10, delay: Optional[int] = None, backoff_factor: float = 1.5, final: tuple = ()) -> Any:
         """Retry a function with exponential backoff. An exception of a type
         in `final`, and errors.RunEndedError, is raised as it is, with no
@@ -3104,11 +3141,16 @@ class EthernityCloudRunner:
 
         Same submission flow and trustedzone selection as run() up to order
         approval, but the request's input string names a session by its
-        prefix (v4s, request_strings.input_string), so the
-        enclaves stay alive for the order duration and stream inputs/outputs
-        through the on-chain metadata channels. Returns once the order is
-        PROCESSING; use the returned EthernityCloudSession to send_input /
-        poll_outputs / close.
+        prefix (v4s, request_strings.input_string), so the enclaves stay
+        alive for the order duration and take inputs and give outputs as rows
+        of the order's session. Returns once the order is PROCESSING; use the
+        returned EthernityCloudSession to send_input / wait_output / close.
+        The handle holds the request's keys and fields and the trustedzone
+        build the request was sealed to; CLOSED_PAID is told once it is made.
+        Before anything is read or sent the call is refused
+        (request_terms.TermsRefused) where relays_per_hour x the hours of the
+        settings, the rows the request buys in each direction, is below
+        SESSION_ROWS_LEAST.
         Synchronous by design -- the session handle is the async surface.
 
         The whole call holds the runner's lock and is the runner's run in
@@ -3128,7 +3170,7 @@ class EthernityCloudRunner:
         close(); a call that fails leaves the runner in progress only for
         the handles it already holds.
         """
-        from .session import EthernityCloudSession
+        from .session import CLOSED_PAID, Build, EthernityCloudSession
         closes = self._closes
         with self._run_lock:
             self._refuse_closed_since(closes, "run_session()")
@@ -3137,6 +3179,13 @@ class EthernityCloudRunner:
                 raise RuntimeError("A task is already running.")
             trustedzone = self._resolve_trustedzone(trustedzone_enclave)
             self._refuse_request(resources, code, None, session=True)
+            terms = request_terms.settings(resources, session=True)
+            rows = terms.relays_per_hour * terms.hours
+            if rows < SESSION_ROWS_LEAST:
+                raise request_terms.TermsRefused(
+                    f"a session's request buys relays_per_hour x its hours rows in each direction, "
+                    f"{terms.relays_per_hour} x {terms.hours} = {rows} here, and a session takes "
+                    f"{SESSION_ROWS_LEAST} at least: an input and the close row")
             if self.contract is None:
                 raise RuntimeError(NOT_CONNECTED.format(call="run_session()"))
             self._resolve_storage()
@@ -3167,8 +3216,12 @@ class EthernityCloudRunner:
                     if not self.approve_task():
                         raise ValueError("Task approval failed.")
                     self.logger.info(f"Session order {self.order_id} is processing")
-                    session = EthernityCloudSession(self, self.order_id, keys=self.request_keys,
-                                                    request=self._request_fields())
+                    session = EthernityCloudSession(
+                        self, self.order_id, keys=self.request_keys, request=self._request_fields(),
+                        securelock_hash=self.enclave_image_ipfs_hash, trustedzone=self.trustedZoneImage,
+                        build=Build(self.trustedzone_image_hash, self.enclave_public_key, self.trustedzone_key_set),
+                        securelock=self.securelock_enclave)
+                    self.logger.warning(CLOSED_PAID.format(hours=session.duration_hours, order=self.order_id))
                     self._hold_session(run, session)
                 except BaseException:
                     # The flag stays set for the handles the runner holds,
@@ -3178,17 +3231,24 @@ class EthernityCloudRunner:
                     raise
             return session
 
-    def attach_session(
-        self,
-        order_id: int,
-        securelock_enclave: Optional[str] = None,
-        securelock_version: str = "v3",
-    ) -> "EthernityCloudSession":
-        """Reattach to a running session order -- STATELESS: everything is
-        rebuilt from chain state (seq resumes from the on-chain rows, output
-        decryption uses the wallet key). Pass securelock_enclave to also
-        re-resolve the enclave certificate so send_input works from this
-        fresh process; without it the handle is receive/close-only.
+    def attach_session(self, order_id: int) -> "EthernityCloudSession":
+        """The handle of a session order of this wallet, made in this process
+        or another, from the chain alone. Read at one block, the head read
+        first, each read of the id ended by the PoX's revert
+        (chain_reads.ReadReverted, the PoX's reason, for an id it does not
+        hold): the order (ValueError for an order of another wallet); its
+        request's strings in its createdBlock and getDORequestImages of it
+        (ValueError for a request that names no session). Field 1 of the
+        image string is the securelock image's hash, field 2 the
+        trustedzone's name, field 4 the challenge's CID; the keys are the key
+        ring's under that CID, else RequestError (KEYS_NOT_HELD). An OPEN
+        order is approved as attach_task approves one, or, where its end lies
+        too near to run, rejected and its request cancelled (NoNodeError).
+        The handle holds no certificate and no key set: its start is verified
+        under the builds of the trustedzone's name (_trustedzone_builds), and
+        the key set of the build it verifies under is read before its first
+        input. It reads through the runner's storage, and without an IPFS API
+        of the caller's own it sends no input (session.NO_INPUT_STORAGE).
 
         The whole call holds the runner's lock, as run_session() does, and a
         call made while another holds it waits. An order id names an order
@@ -3203,8 +3263,7 @@ class EthernityCloudRunner:
         without a protocol contract, RuntimeError from _await_closed_run while
         the thread of a run close() ended is still at work,
         errors.RunEndedError when close() ends the call, as run_session()
-        raises it. The reads of the order and of its request are asked again
-        while the RPC does not serve them (rpc.read_again). The handle
+        raises it. A read that fails is made again (_polled). The handle
         returned stays among the runner's handles, and the runner in
         progress, until its close(wait=True) has returned the session's
         summary or the runner's close(); a call that fails leaves the runner
@@ -3227,38 +3286,14 @@ class EthernityCloudRunner:
                     "Call attach_session() again for the order meant.")
             if self.contract is None:
                 raise RuntimeError(NOT_CONNECTED.format(call="attach_session()"))
-            order = read_again(lambda: self.protocol_contract.caller()._getOrder(int(order_id)))
-            if str(order[0]).lower() != str(self.signer.address).lower():
-                raise ValueError("Order does not belong to this wallet")
-            meta = read_again(lambda: self.protocol_contract.caller()._getDORequestMetadata(int(order[2])))
-            if not suite_of(str(meta[3] or ""))[1]:
-                raise ValueError("Order is not an interactive session")
-            # The trustedzone the order was placed with is field 2 of its
-            # image string (v3:image:trustedzone:compose:challenge:), the
-            # CID of its challenge field 4.
-            image_fields = str(meta[1] or "").split(":")
             with self._submission() as run:
-                # The order is PROCESSING on chain, so the runner is running
-                # from this process's point of view; get_enclave_details()
-                # below needs the flag set or it returns False and reports a
-                # missing enclave.
+                # The order is PROCESSING on chain once approved, so the
+                # runner is running from this process's point of view; the
+                # waits of the approval and of the handle's reads need the
+                # flag set.
                 self.running = True
                 try:
-                    if securelock_enclave:
-                        self.securelock_enclave = securelock_enclave
-                        self.securelock_version = securelock_version
-                        if self.release_contracts is None:
-                            self.verify_protocol()
-                        self.image_registry_contract = self._image_registry()
-                        # send_input delivers through the storage.
-                        self._resolve_storage()
-                        self.trustedZoneImage = self._resolve_trustedzone(
-                            image_fields[2] if len(image_fields) > 2 else None)
-                        if not self.get_enclave_details():
-                            raise ValueError("Unable to find enclave in registry")
-                    session = EthernityCloudSession(
-                        self, int(order_id),
-                        request={"challenge_cid": image_fields[4] if len(image_fields) > 4 else None})
+                    session = self._attached_session(int(order_id))
                     self._hold_session(run, session)
                 except BaseException:
                     # The flag stays set for the handles the runner holds,
@@ -3268,27 +3303,96 @@ class EthernityCloudRunner:
                     raise
             return session
 
-    def list_sessions(self) -> List[int]:
-        """Order ids of THIS wallet's session requests still PROCESSING --
-        running enclaves this wallet can reattach to."""
-        sessions = []
-        try:
-            my_orders = self.protocol_contract.functions._getMyDOOrders().call(
-                {"from": self.signer.address})
-        except Exception as e:
-            self.logger.warning(f"Could not enumerate orders: {e}")
-            return sessions
-        for oid in my_orders:
+    def _attached_session(self, order_id: int) -> "EthernityCloudSession":
+        """attach_session's work in the run it holds."""
+        from .session import EthernityCloudSession
+        pox, reads = self.contract.pox_contract, self._chain()
+        wallet = self.signer.address
+
+        def first() -> tuple:
+            """(the head, the order), the head read first."""
+            head = reads.head()
+            return head, reads.call_at(head.number, pox.functions._getOrder(order_id))
+
+        head, order = self._polled(first, reads)
+        request_id = int(order[2])
+        if str(order[0]).lower() != wallet.lower():
+            raise ValueError(f"Order {order_id} is not of this wallet ({wallet}).")
+        strings, images = self._polled(lambda: (
+            request_strings_of(reads, pox, request_id, head.number),
+            reads.call_at(head.number, pox.functions.getDORequestImages(request_id))), reads)
+        if not images[3]:
+            raise ValueError(f"Order {order_id} is not a session's: its request {request_id} names no session.")
+        fields = str(strings[0]).split(":")
+        challenge = challenge_of(strings[0])
+        keys = self._found_keys(challenge)
+        if keys is None:
+            raise RequestError(KEYS_NOT_HELD.format(id=request_id, location=self.key_store.location()), request_id,
+                               order_id)
+        self.verify_protocol()
+        self.do_request, self.order_id, self.request_keys, self.challenge_ipfs_hash = (request_id, order_id, keys,
+                                                                                       challenge)
+        status = int(self._polled(lambda: reads.call_at(head.number, pox.functions.getOrderStatus(order_id)), reads))
+        if status == request_terms.ORDER_OPEN:
+            if self._too_late(reads, order_id):
+                self._reject(order_id)
+                self._cancel_available(request_id)
+                raise NoNodeError(f"Order {order_id} ends too near to run: it is rejected, and request {request_id} "
+                                  "was cancelled; its escrow is in your balance inside the PoX.", request_id, order_id)
+            if not self.approve_task():
+                raise RuntimeError(f"Order {order_id} was not approved: the runner stopped meanwhile.")
+        return EthernityCloudSession(self, order_id, keys=keys, request={"challenge_cid": challenge},
+                                     securelock_hash=fields[1] if len(fields) > 1 else None,
+                                     trustedzone=fields[2] if len(fields) > 2 else None)
+
+    def _trustedzone_builds(self, contract: protocolContract, name: str, block: int,
+                            seen: set) -> Iterator[Tuple[str, str]]:
+        """The builds of the trustedzone `name`, read at `block` through the
+        image registry the PoX names (imageRegistryAddress(), as
+        verify_protocol keeps it, read where it was not) on `contract`'s
+        provider, each (hash, certificate) once, those of `seen` passed over
+        (and added to it): the newest certified build first
+        (getLatestTrustedZoneImageCertPublicKey: its hash and its
+        certificate; none where that read reverts), then the name's list from
+        index 0 (trustedZoneVersionsHash and getTrustedZoneImageCertPublicKey)
+        until the list's getter reverts past its end. A read that fails
+        otherwise is made again (_polled)."""
+        named = self.release_contracts or self.verify_protocol()
+        w3 = contract.get_provider()
+        registry = w3.eth.contract(address=Web3.to_checksum_address(named["image_registry"]), abi=REGISTRY_ABI)
+        reads = ChainReads(w3, self._clock, self._ended_run)
+
+        def reverted(read):
+            """read(), or None where the call reverts."""
             try:
-                order = self.protocol_contract.caller()._getOrder(int(oid))
-                if int(order[4]) != 1:
-                    continue
-                meta = self.protocol_contract.caller()._getDORequestMetadata(int(order[2]))
-                if suite_of(str(meta[3] or ""))[1]:
-                    sessions.append(int(oid))
-            except Exception:
+                return read()
+            except ContractLogicError:
+                return None
+
+        newest = self._polled(lambda: reverted(lambda: reads.call_at(
+            block, registry.functions.getLatestTrustedZoneImageCertPublicKey(name, TRUSTEDZONE_VERSION))))
+        if newest is not None and newest[0] not in seen:
+            seen.add(newest[0])
+            yield newest[0], newest[1]
+        index = 0
+        while True:
+            held = self._polled(lambda: reverted(lambda: reads.call_at(
+                block, registry.functions.trustedZoneVersionsHash(name, TRUSTEDZONE_VERSION, index))))
+            if held is None:
+                return
+            index += 1
+            if held in seen:
                 continue
-        return sessions
+            seen.add(held)
+            yield held, self._polled(lambda: reads.call_at(
+                block, registry.functions.getTrustedZoneImageCertPublicKey(held)))
+
+    def list_sessions(self, hours: Optional[int] = None) -> List[Dict[str, Any]]:
+        """The entries of list_requests(hours) that are session requests
+        whose order is PROCESSING: the sessions attach_session(order_id)
+        takes up."""
+        return [entry for entry in self.list_requests(hours)
+                if entry["session"] and entry["order_status"] == request_terms.ORDER_PROCESSING]
 
     def get_state(self) -> Dict[str, Any]:
         """Retrieve the current task status."""

@@ -13,7 +13,6 @@ wallet each names or is signed by, and the steps of a run after its request
 are test_set_network.py's."""
 import logging
 import threading
-from types import SimpleNamespace
 
 import pytest
 from eth_account import Account
@@ -23,6 +22,7 @@ from ethernity_cloud_runner_py.enums import ECStatus
 from ethernity_cloud_runner_py.result_keys import new_request_keys
 
 from test_set_network import (  # noqa: F401 (chain is the fixture the cases ask for)
+    stub_handle,
     AMOY, IOTEX, ORDER, RESOURCES, SECURELOCK, SEPOLIA, TESTNET, TESTNET_UNSAFE, TX,
     _deployment, _entry, _expected, _run, _runner, _switch, chain,
 )
@@ -93,8 +93,7 @@ def test_a_first_run_after_set_private_key_names_the_wallet_left_nowhere(chain, 
 
 
 def test_a_session_submitted_after_set_private_key_is_the_new_wallets(chain, monkeypatch):
-    monkeypatch.setattr(session_module, "EthernityCloudSession",
-                        lambda runner, order_id, keys=None, request=None: SimpleNamespace(order_id=order_id))
+    monkeypatch.setattr(session_module, "EthernityCloudSession", stub_handle)
     runner = _runner(AMOY, key=KEY_A)
     runner.set_private_key(KEY_B)
     assert runner.run_session(RESOURCES, SECURELOCK, "v3", "code").order_id == ORDER
@@ -103,10 +102,16 @@ def test_a_session_submitted_after_set_private_key_is_the_new_wallets(chain, mon
 
 
 def test_a_read_outside_a_run_is_made_from_the_new_wallet(chain):
+    """list_sessions reads the wallet's requests through list_requests: the new wallet's _addDORequestEV logs and
+    the owners of the requests above the reading depth, held to the new wallet."""
     runner = _runner(AMOY, key=KEY_A)
     runner.set_private_key(KEY_B)
-    assert runner.list_sessions() == []
-    assert chain.wallets == [("call", B)]
+    owners, counts = [], [0]
+    chain.answers["_getDORequestsCount"] = lambda arguments: [counts.pop(0) if counts else 1]
+    chain.answers["_getDORequest"] = lambda arguments: owners.append(arguments) or [A, 1, 1, 1, 1, 1, 0, 0]
+    assert runner.list_sessions(hours=1) == []
+    assert owners and chain.wallets == []
+    assert runner.signer.address == B
 
 
 # ---- what the runner holds after a change of the wallet ----
@@ -223,8 +228,7 @@ def test_set_private_key_is_refused_while_a_run_is_in_progress(chain):
 
 
 def test_set_private_key_is_refused_while_a_session_is_open(chain, monkeypatch):
-    monkeypatch.setattr(session_module, "EthernityCloudSession",
-                        lambda runner, order_id, keys=None, request=None: SimpleNamespace(order_id=order_id))
+    monkeypatch.setattr(session_module, "EthernityCloudSession", stub_handle)
     runner = _runner(AMOY, key=KEY_A)
     runner.run_session(RESOURCES, SECURELOCK, "v3", "code")
     held = _held(runner)

@@ -1,130 +1,107 @@
-"""EthernityCloudSession: output rows are verified against the task wallet
-the trustedzone attests in the session's 'etny-sw' row, which the runner
-checks with the trustedzone's certificate. An output row before any
-attestation, an attestation that does not verify, and an output not signed
-by the attested wallet are refused. No chain: the contract is a stand-in; the
-certificate and the wallets are made here."""
-import datetime
-import logging
-
-from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.x509.oid import NameOID
+"""The start of a suite-2 session and its output rows on EthernityCloudSession:
+the start of spec/session-rows.json suite2Session, verified under
+capability-record.json's trustedzone key and the order's proof key, and the
+rows of output-seal.json, each used once its tag verifies at its position; no
+reader tests a row's signature. A start that fails a test leaves every row
+unused and refuses inputs; a row that fails is not used. The chain is the
+stand-in (session_world.py)."""
+import pytest
+from eth_abi import encode
 from eth_account import Account
 from eth_account.messages import encode_defunct
+from eth_utils import keccak, to_checksum_address
 
-from ethernity_cloud_runner_py.crypto import verify_certificate_signature
-from ethernity_cloud_runner_py.session import EthernityCloudSession
-
-ORDER = 2022
-
-
-def certificate():
-    """A P-384 key and its self-signed certificate PEM, as the Image Registry
-    holds a trustedzone's."""
-    key = ec.generate_private_key(ec.SECP384R1())
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "trustedzone")])
-    now = datetime.datetime.now(datetime.timezone.utc)
-    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
-            .serial_number(1).not_valid_before(now).not_valid_after(now + datetime.timedelta(days=1))
-            .sign(key, hashes.SHA256()))
-    return key, cert.public_bytes(serialization.Encoding.PEM).decode()
+from ethernity_cloud_runner_py.session import SessionError
+from runner_world import TRUSTEDZONE, TRUSTEDZONE_TREE
+from session_world import session_world, texts
+from suite2_reference import hexbytes, spec
 
 
-def attestation(key, wallet, order=ORDER):
-    sig = key.sign(f"etny-sw|{order}|{wallet}".encode(), ec.ECDSA(hashes.SHA256()))
-    return f"v1:{order}:{wallet}:{sig.hex()}"
+def _fixtures():
+    """(session-rows.json, output-seal.json, the trustedzone key of the starts, the result key's seed)."""
+    return (spec("session-rows.json"), spec("output-seal.json"),
+            spec("capability-record.json")["trustedzoneKey"]["publicKeyPem"],
+            hexbytes(spec("challenge-blob.json")["vectors"]["resultKey"]["seed"]))
 
 
-def notice_row(signer, seq, order=ORDER):
-    """A signed 'late' notice: an output row with no payload to fetch."""
-    sig = signer.sign_message(encode_defunct(text=f"etny-so|{order}|{seq}|{seq}|late|0||")).signature.hex()
-    return f"v1:{seq}:{order}:{seq}:late:0:::{sig}"
+def test_the_start_of_suite2_session_is_verified_and_the_rows_are_given_with_their_ack_status_code_and_text(
+        monkeypatch):
+    sr, os_, key_pem, seed = _fixtures()
+    w = session_world(monkeypatch, sr, key_pem, seed=seed)
+    w.start()
+    rows = [vector for vector in os_["vectors"]["rows"] if vector["position"] <= 4]
+    for vector in rows:
+        w.output(hexbytes(vector["row"]["row"]), hexbytes(vector["row"]["signature"]))
+        if vector.get("storedObject"):
+            w.kubo.serve(vector["pointer"]["cid"], vector["storedObject"].encode("ascii"))
+    w.mine()
+    given = w.session.poll_outputs()
+    assert w.session.start.task_wallet.lower() == sr["session"]["taskWallet"]
+    assert [(o["position"], o["ack"], o["row_ack"], o["status"], o["code"], o["data"], o["cid"], o["block"])
+            for o in given] == [
+        (v["position"], -1 if v["ack"] == "18446744073709551615" else int(v["ack"]), v["ack"], v["status"],
+         v["code"], v.get("plaintext"), v["pointer"]["cid"] if v.get("storedObject") else None, v["block"])
+        for v in rows]
+    assert next(o for o in given if o["position"] == 4)["name"] == "handler-not-defined"
+    assert w.session.poll_outputs() == [], "a row is given once"
+    assert (f"Session: task wallet attested by the trustedzone {TRUSTEDZONE} build {TRUSTEDZONE_TREE}: "
+            f"{to_checksum_address(sr['session']['taskWallet'])}") in texts(w)
 
 
-class Caller:
-    def __init__(self, rows):
-        self.rows = rows
-
-    def _getOrder(self, order_id):
-        return ["0xdowner", "0xnode", 7, 9, 1]
-
-    def _getDORequest(self, do_req):
-        return ["0xdowner", 1, 1, 10, 1, 1, 3, 1]
-
-    def _getMetadataCountForRequest(self, do_req):
-        return 0
-
-    def _getMetadataCountForDPRequest(self, dp_req):
-        return len(self.rows)
-
-    def _getMetadataValueForDPRequest(self, dp_req, i):
-        return self.rows[i]
+@pytest.mark.parametrize("case", range(5))
+def test_a_start_of_suite2_starts_refused_leaves_every_row_unused_and_refuses_inputs(monkeypatch, case):
+    sr, _, key_pem, _ = _fixtures()
+    refused = sr["suite2Starts"]["refused"][case]
+    w = session_world(monkeypatch, sr, key_pem)
+    w.start(refused["attestation"])
+    for vector in sr["suite2Session"]["outputs"]:
+        w.output(hexbytes(vector["row"]), hexbytes(vector["signature"]))
+    w.mine()
+    assert w.session.poll_outputs() == []
+    assert w.session.start_refusal == refused["expected"]["why"]
+    assert (f"Session {sr['orderId']}: the start fails its {refused['expected']['why']} test; no row and no result "
+            "of this session is used") in texts(w)
+    with pytest.raises(SessionError) as raised:
+        w.session.send_input("x")
+    assert str(raised.value) == f"The session's start fails its {refused['expected']['why']} test: no input is sent."
 
 
-class Runner:
-    def __init__(self, caller, certificate_pem):
-        self.protocol_contract = type("Contract", (), {"caller": lambda _self: caller})()
-        self.contract = None
-        self.logger = logging.getLogger("test")
-        self.enclave_public_key = certificate_pem
-        self.trustedzone_key_set = None
-        self.network_config = type("Entry", (), {"CHAIN_ID": 80002})
-        self.private_key = ""
-
-    def retry_operation(self, fn, *args, **kwargs):
-        return fn()
-
-
-def session_with(rows, certificate_pem):
-    return EthernityCloudSession(Runner(Caller(rows), certificate_pem), ORDER)
-
-
-def test_the_certificate_key_signature_verifies_and_a_tampered_one_does_not():
-    key, pem = certificate()
-    sig = key.sign(b"etny-sw|2022|0xabc", ec.ECDSA(hashes.SHA256()))
-    assert verify_certificate_signature(pem, b"etny-sw|2022|0xabc", sig)
-    assert not verify_certificate_signature(pem, b"etny-sw|2022|0xabd", sig)
-    assert not verify_certificate_signature(pem, b"etny-sw|2022|0xabc", b"\x30\x03\x02\x01\x00")
-
-
-def test_outputs_signed_by_the_attested_wallet_are_delivered():
-    key, pem = certificate()
-    task = Account.create()
-    session = session_with([("etny-sw", attestation(key, task.address)), ("etny-so", notice_row(task, 0)),
-                            ("etny-so", notice_row(task, 1))], pem)
-    assert [m["seq"] for m in session.poll_outputs()] == [0, 1]
-    assert session._task_wallet() == task.address
+def test_a_row_that_fails_its_tag_is_not_used_and_a_row_that_carries_commits_is_used(monkeypatch):
+    """output-seal.json's rows of positions 0 to 2, then its late row at its position 3, signed by the task wallet
+    over the fold of the commits it carries (session-rows.json signature.digestRule), which the OutputRow log does
+    not hold; then the same row at position 4, where its tag fails."""
+    sr, os_, key_pem, seed = _fixtures()
+    commits_hash = hexbytes(spec("session-commits.json")["saves"]["cases"][0]["rows"][0]["commitsHash"])
+    w = session_world(monkeypatch, sr, key_pem, seed=seed)
+    w.start()
+    late = next(vector for vector in os_["vectors"]["rows"] if vector["name"] == "late")
+    row = hexbytes(late["row"]["row"])
+    digest = keccak(encode(["string", "uint256", "address", "uint256", "uint256", "bytes32", "bytes32"],
+                           ["PoxSessions.output", sr["chainId"], to_checksum_address(sr["pox"]), sr["orderId"],
+                            late["position"], keccak(row), commits_hash]))
+    for filler in [vector for vector in os_["vectors"]["rows"] if vector["position"] < late["position"]]:
+        w.output(hexbytes(filler["row"]["row"]), hexbytes(filler["row"]["signature"]))
+        if filler.get("storedObject"):
+            w.kubo.serve(filler["pointer"]["cid"], filler["storedObject"].encode("ascii"))
+    signature = Account.sign_message(encode_defunct(digest), sr["session"]["taskWalletPrivateKey"]).signature
+    w.output(row, signature)
+    w.output(row, hexbytes(late["row"]["signature"]))
+    w.mine()
+    given = w.session.poll_outputs()
+    assert [(o["position"], o["ack"], o["status"], o["code"]) for o in given] == [
+        (0, 0, "ok", 0), (1, 0, "ok", 0), (2, 1, "error", 50), (3, 2, "late", 0)]
+    assert "Session output 4: the row fails its tag test -- not used" in texts(w)
 
 
-def test_an_output_before_any_attestation_is_discarded():
-    key, pem = certificate()
-    task = Account.create()
-    session = session_with([("etny-so", notice_row(task, 0)), ("etny-sw", attestation(key, task.address)),
-                            ("etny-so", notice_row(task, 1))], pem)
-    assert [m["seq"] for m in session.poll_outputs()] == [1]
-
-
-def test_an_attestation_not_made_with_the_certificate_key_is_ignored():
-    _, pem = certificate()
-    other_key, _ = certificate()
-    task = Account.create()
-    session = session_with([("etny-sw", attestation(other_key, task.address)), ("etny-so", notice_row(task, 0))], pem)
-    assert session.poll_outputs() == []
-    assert session._task_wallet() is None
-
-
-def test_an_attestation_for_another_order_is_ignored():
-    key, pem = certificate()
-    task = Account.create()
-    session = session_with([("etny-sw", attestation(key, task.address, order=2021)), ("etny-so", notice_row(task, 0))], pem)
-    assert session.poll_outputs() == []
-
-
-def test_an_output_not_signed_by_the_attested_wallet_is_discarded():
-    key, pem = certificate()
-    task, other = Account.create(), Account.create()
-    session = session_with([("etny-sw", attestation(key, task.address)), ("etny-so", notice_row(other, 0)),
-                            ("etny-so", notice_row(task, 1))], pem)
-    assert [m["seq"] for m in session.poll_outputs()] == [1]
+def test_rows_before_the_start_are_not_read_and_the_start_is_read_once_it_lands(monkeypatch):
+    sr, os_, key_pem, seed = _fixtures()
+    w = session_world(monkeypatch, sr, key_pem, seed=seed)
+    assert w.session.poll_outputs() == []
+    assert w.session.start is None
+    w.start()
+    first = os_["vectors"]["rows"][0]
+    w.output(hexbytes(first["row"]["row"]), hexbytes(first["row"]["signature"]))
+    w.kubo.serve(first["pointer"]["cid"], first["storedObject"].encode("ascii"))
+    w.mine()
+    assert [(o["position"], o["ack"], o["status"], o["code"], o["cid"], o["data"])
+            for o in w.session.poll_outputs()] == [(0, 0, "ok", 0, first["pointer"]["cid"], first["plaintext"])]

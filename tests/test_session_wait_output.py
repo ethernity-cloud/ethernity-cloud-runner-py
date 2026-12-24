@@ -1,116 +1,94 @@
-"""EthernityCloudSession.wait_output: the output answering one input, by the
-row's ack, however many outputs for other inputs arrive around it (bloxberg
-testnet order 2583: the answers to inputs 7 and 8 reached the chain ten
-minutes late, after the client had given up on them, and wait_outputs handed
-the first of them over as the answer to input 9). No chain, no IPFS, no NaCl:
-the contract, the storage and the decryption are stand-ins."""
-import hashlib
-import logging
+"""EthernityCloudSession.wait_output: the output answering one input's handle,
+by the row's ack, however many outputs for other inputs arrive around it; a
+row that answers no input (ack 0xffffffffffffffff) is given with ack -1 and
+answers no handle; a time-out of the caller's, counted on the chain's time,
+answers None; a handle is the order and the position of an input row; the
+runner's close() ends a wait with the handle's SessionError. The rows are
+output rows of version 2 tagged under the proof key of
+spec/session-rows.json suite2Session; the chain is the stand-in
+(session_world.py)."""
+import pytest
 
-from eth_account import Account
-from eth_account.messages import encode_defunct
-
-from ethernity_cloud_runner_py import session as session_module
-from ethernity_cloud_runner_py.session import EthernityCloudSession
-
-from test_session_wallet import Caller, attestation, certificate
-
-# The order test_session_wallet's attestation is signed for.
-ORDER = 2022
+from ethernity_cloud_runner_py.session import SessionError
+from ethernity_cloud_runner_py.session_rows import NO_INPUT_ACK
+from session_world import session_world
+from suite2_reference import spec
 
 
-def cid_of(ack):
-    """The CID of the payload answering input `ack`: content-derived in the
-    protocol, so one per answer here too."""
-    return f"bafkreib{str(ack).rjust(51, 'a')}"
+def _started(monkeypatch, **settings):
+    """A started session of suite2Session's start whose chain gains, through w.answer(ack), an ok row with no
+    object answering input `ack` at the next position."""
+    w = session_world(monkeypatch, spec("session-rows.json"),
+                      spec("capability-record.json")["trustedzoneKey"]["publicKeyPem"], **settings)
+    w.start()
+    w.mine()
+    positions = iter(range(1000))
+    w.answer = lambda ack: w.output(w.row(next(positions), ack))
+    return w
 
 
-def output_row(signer, seq, ack):
-    """The 'ok' output row `seq` answering input `ack`, its payload "reply to <ack>"."""
-    sha_hex = hashlib.sha256(f"reply to {ack}".encode()).hexdigest()
-    sig = signer.sign_message(encode_defunct(text=f"etny-so|{ORDER}|{seq}|{ack}|ok|0|{cid_of(ack)}|{sha_hex}")).signature.hex()
-    return f"v1:{seq}:{ORDER}:{ack}:ok:0:{cid_of(ack)}:{sha_hex}:{sig}"
+def test_the_answer_to_the_input_is_given_and_not_an_earlier_inputs_late_answer(monkeypatch):
+    w = _started(monkeypatch)
+    for ack in (7, 8, 9):
+        w.answer(ack)
+    answer = w.session.wait_output(w.handle(9), 60)
+    assert (answer["ack"], answer["position"]) == (9, 2)
+    assert [output["ack"] for output in w.session.outputs] == [7, 8, 9]
 
 
-class Chain(Caller):
-    """The session's chain, its DP request's metadata rows added to over
-    time, counting the reads of their number."""
-    def __init__(self, rows):
-        super().__init__(rows)
-        self.reads = 0
-
-    def _getMetadataCountForDPRequest(self, dp_req):
-        self.reads += 1
-        return super()._getMetadataCountForDPRequest(dp_req)
+def test_an_answer_that_arrived_during_an_earlier_wait_is_found_without_a_read(monkeypatch):
+    w = _started(monkeypatch)
+    w.answer(1)
+    w.answer(2)
+    w.session.wait_output(w.handle(1), 60)
+    served = len(w.chain.served)
+    assert w.session.wait_output(w.handle(2), 60)["ack"] == 2
+    assert len(w.chain.served) == served
 
 
-class Storage:
-    """Serves each answer's bytes under its CID."""
-    def __init__(self):
-        self.served = {}
-
-    def get_file_content(self, cid):
-        return self.served.get(cid)
-
-
-class Runner:
-    def __init__(self, chain, certificate_pem, storage):
-        self.protocol_contract = type("Contract", (), {"caller": lambda _self: chain})()
-        self.contract = None
-        self.logger = logging.getLogger("test")
-        self.enclave_public_key = certificate_pem
-        self.trustedzone_key_set = None
-        self.network_config = type("Entry", (), {"CHAIN_ID": 80002})
-        self.private_key = "0x" + "11" * 32
-        self._storage = storage
-
-    def storage(self):
-        return self._storage
-
-    def retry_operation(self, fn, *args, **kwargs):
-        return fn()
+def test_no_answer_within_the_time_out_of_chain_time_is_none_and_a_row_answering_no_input_has_ack_minus_1(
+        monkeypatch):
+    w = _started(monkeypatch)
+    w.answer(NO_INPUT_ACK)
+    first = w.chain.blocks[-1]["timestamp"]
+    assert w.session.wait_output(w.handle(0), 50) is None
+    assert w.chain.blocks[-1]["timestamp"] - first >= 50, "the time-out is the chain's"
+    assert [(output["ack"], output["row_ack"]) for output in w.session.outputs] == [(-1, str(NO_INPUT_ACK))]
 
 
-def session_with(monkeypatch):
-    monkeypatch.setattr(session_module, "decrypt_nacl", lambda key, data: {"success": True, "data": data})
-    monkeypatch.setattr(session_module.time, "sleep", lambda s: None)
-    key, pem = certificate()
-    task = Account.create()
-    chain = Chain([("etny-sw", attestation(key, task.address))])
-    storage = Storage()
-
-    def answer(seq, ack):
-        storage.served[cid_of(ack)] = f"reply to {ack}".encode()
-        chain.rows.append(("etny-so", output_row(task, seq, ack)))
-
-    return EthernityCloudSession(Runner(chain, pem, storage), ORDER), chain, answer
+@pytest.mark.parametrize("handle", [0, None, {"order_id": 8, "position": 0}, {"order_id": 7, "position": -1},
+                                    {"order_id": 7, "position": 1.5}, {"order_id": 7, "position": True},
+                                    {"order_id": 7}])
+def test_a_handle_is_the_order_and_the_position_of_an_input_row(monkeypatch, handle):
+    w = _started(monkeypatch)
+    with pytest.raises(TypeError) as refused:
+        w.session.wait_output(handle, 10)
+    assert str(refused.value) == ('wait_output takes the handle of an input of order 7, {"order_id", "position"}, '
+                                  f"not {handle!r}")
 
 
-def test_the_answer_to_the_input_is_returned_not_an_earlier_inputs_late_answer(monkeypatch):
-    session, _chain, answer = session_with(monkeypatch)
-    answer(0, 7)
-    answer(1, 8)
-    answer(2, 9)
-    msg = session.wait_output(9, timeout=5, poll_seconds=0)
-    assert (msg["ack"], msg["data"]) == (9, "reply to 9")
-    assert [m["ack"] for m in session.outputs] == [7, 8, 9]
+def test_the_runners_close_ends_a_wait_with_the_handles_session_error(monkeypatch):
+    w = _started(monkeypatch)
+    at = w.clock.now + 30
+
+    def close_once(now):
+        if now >= at and w.runner.contract is not None:
+            w.runner.close()
+
+    w.clock.waits.append(close_once)
+    with pytest.raises(SessionError) as ended:
+        w.session.wait_output(w.handle(0), 600)
+    assert str(ended.value).startswith("The runner was closed with close(): this handle of a session on BLOXBERG "
+                                       "TESTNET sends and reads nothing more.")
+    assert w.clock.now >= at
+    assert w.session.is_running() is False
 
 
-def test_an_answer_that_arrived_during_an_earlier_wait_is_found_without_a_chain_read(monkeypatch):
-    session, chain, answer = session_with(monkeypatch)
-    answer(0, 7)
-    answer(1, 8)
-    assert session.wait_output(7, timeout=5, poll_seconds=0)["data"] == "reply to 7"
-    reads = chain.reads
-    assert session.wait_output(8, timeout=5, poll_seconds=0)["data"] == "reply to 8"
-    assert chain.reads == reads
-
-
-def test_no_answer_within_the_timeout_is_none(monkeypatch):
-    session, _chain, answer = session_with(monkeypatch)
-    clock = {"now": 1_000_000.0}
-    monkeypatch.setattr(session_module.time, "time", lambda: clock["now"])
-    monkeypatch.setattr(session_module.time, "sleep", lambda s: clock.__setitem__("now", clock["now"] + 5))
-    answer(0, 0)
-    assert session.wait_output(1, timeout=12, poll_seconds=5) is None
-    assert [m["ack"] for m in session.outputs] == [0]
+def test_wait_outputs_gives_the_outputs_until_count_or_the_time_out_of_chain_time(monkeypatch):
+    w = _started(monkeypatch)
+    w.answer(0)
+    w.answer(1)
+    assert [output["ack"] for output in w.session.wait_outputs(2, 60)] == [0, 1]
+    first = w.chain.blocks[-1]["timestamp"]
+    assert w.session.wait_outputs(1, 30) == []
+    assert w.chain.blocks[-1]["timestamp"] - first >= 30

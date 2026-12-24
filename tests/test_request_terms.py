@@ -357,6 +357,21 @@ def test_quote_task_gives_no_lowest_bid_where_no_node_is_listed_or_the_pox_names
     assert quote["lowest_bid_wei"] is None and quote["bid_wei"] == 9
 
 
+def test_quote_task_quotes_a_sessions_terms_for_resources_of_mode_session(monkeypatch):
+    """The chain fee of a session's request is asked with its relays_per_hour and the session's flag, as
+    run_session() asks it at its add; the escrow is escrow_of over that fee."""
+    w = world(monkeypatch)
+    session = {"execution": {"mode": "session", "maxGflops": 100, "session": {"expectedInputs": 3}}}
+    quote = w.runner.quote_task(session, SECURELOCK)
+    terms = request_terms.settings(session, session=True)
+    assert terms.relays_per_hour == 4
+    assert w.pox.fees_asked[-1] == (4, 1, request_terms.MIN_GAS_LEVEL, True, 0, 0)
+    assert quote["escrow_wei"] == request_terms.escrow_of(quote["bid_wei"], 100, 400, 1, w.pox.network_fee,
+                                                          w.pox.validator_fee, (10, 0), w.pox.chain_fee)[0]
+    w.runner.quote_task({"execution": {"maxGflops": 100}}, SECURELOCK)
+    assert w.pox.fees_asked[-1] == (0, 1, request_terms.MIN_GAS_LEVEL, False, 0, 0)
+
+
 def test_quote_task_refuses_a_setting_before_any_read(monkeypatch):
     w = world(monkeypatch)
     served = len(w.chain.served)

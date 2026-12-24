@@ -1,0 +1,151 @@
+"""attach_session and list_sessions: a session order of this wallet taken up by
+a runner that made none of it, from the chain alone and with no securelock
+named; its request read from its strings in their block, a session's by
+getDORequestImages; the trustedzone build its start verifies under, the
+newest first and then the name's list from its first, whose key set its
+inputs are sealed to; its handles the order's input rows; an OPEN order
+approved, one too near its end rejected and its request cancelled; the
+sessions the wallet's listed requests name. The chain is the stand-in
+(session_world.py), its registry and key store key-set.json's."""
+import json
+
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+
+from ethernity_cloud_runner_py.chain_reads import ReadReverted
+from ethernity_cloud_runner_py.result_keys import FileKeyStore
+from ethernity_cloud_runner_py.runner import NoNodeError, RequestError
+from runner_world import COMPOSE, SECURELOCK_TREE, TRUSTEDZONE, TRUSTEDZONE_TREE, WALLET
+from session_world import CHALLENGE_CID, gate, input_rows, session_world
+from suite2_reference import hexbytes, spec
+
+BUILD_A = "QmTrustedzoneBuildA"
+
+
+def _other_pem():
+    return ec.generate_private_key(ec.SECP384R1()).public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode("ascii")
+
+
+def _attaching(monkeypatch, tmp_path, status=1, keys=True, newest=None, builds=None):
+    """The world of order 7's session, its start of the vectors landed where the order is PROCESSING, whose runner
+    made none of it and whose key ring holds the request's keys where `keys`; the registry's newest build of the
+    trustedzone is `newest` ((tree, certificate); the vectors' key under TRUSTEDZONE_TREE by default) and its
+    list `builds`."""
+    sr = spec("session-rows.json")
+    key_pem = spec("capability-record.json")["trustedzoneKey"]["publicKeyPem"]
+    w = session_world(monkeypatch, sr, key_pem, status=status, create=False)
+    tree, certificate = newest or (TRUSTEDZONE_TREE, key_pem)
+    w.registry.trustedzones[TRUSTEDZONE] = (tree, certificate, COMPOSE)
+    w.registry.builds[TRUSTEDZONE] = list(builds or [])
+    gate(w, spec("key-set.json"), [TRUSTEDZONE_TREE, BUILD_A])
+    w.runner.set_key_store(FileKeyStore(str(tmp_path / "keys"), seal="none"))
+    if keys:
+        w.runner.key_ring.keep(CHALLENGE_CID, w.keys)
+    if status == 1:
+        w.start()
+    w.mine()
+    w.key_pem = key_pem
+    return w
+
+
+def test_a_runner_that_made_none_of_a_session_takes_it_up_reads_its_rows_and_sends_an_input(monkeypatch, tmp_path):
+    w = _attaching(monkeypatch, tmp_path)
+    session = w.runner.attach_session(w.order_id)
+    assert session in w.runner._sessions and w.runner.is_running()
+    assert session._contract is w.runner.contract and session._securelock_hash == SECURELOCK_TREE
+    w.output(w.row(0, 0))
+    w.mine()
+    handle = session.send_input("taken up")
+    assert handle == {"order_id": w.order_id, "position": 0}
+    assert session.wait_output(handle, 60)["position"] == 0
+    assert session.handles() == [handle]
+    assert session._build.hash == TRUSTEDZONE_TREE
+    assert input_rows(w)[0][0] == 0x03 and w.kubo.added[0][12] == 0x04
+
+
+def test_the_handles_of_a_session_taken_up_are_the_input_rows_the_order_holds_its_close_rows_but(monkeypatch,
+                                                                                                tmp_path):
+    w = _attaching(monkeypatch, tmp_path)
+    v = w.sr["suite2Outputs"]["answers"]["vectors"]
+    for row in v["rows"]:
+        w.input(hexbytes(row["row"]))
+    w.input(hexbytes(next(c for c in w.sr["suite2Inputs"]["accepted"] if c["name"] == "close")["row"]))
+    w.mine()
+    session = w.runner.attach_session(w.order_id)
+    assert session.handles() == [{"order_id": row["handle"]["orderId"], "position": row["handle"]["position"]}
+                                 for row in v["rows"]]
+
+
+def test_a_build_registered_under_the_name_while_the_session_runs_is_taken_where_the_start_verifies_under_it(
+        monkeypatch, tmp_path):
+    other = _other_pem()
+    w = _attaching(monkeypatch, tmp_path, newest=(TRUSTEDZONE_TREE, other),
+                   builds=[(BUILD_A, spec("capability-record.json")["trustedzoneKey"]["publicKeyPem"]),
+                           (TRUSTEDZONE_TREE, other)])
+    session = w.runner.attach_session(w.order_id)
+    handle = session.send_input("sealed for the build of the start")
+    assert session.start.task_wallet.lower() == w.sr["session"]["taskWallet"]
+    assert (session._build.hash, session._build.certificate) == (BUILD_A, w.key_pem)
+    assert handle == {"order_id": w.order_id, "position": 0}
+    assert len(w.kubo.added) == 1 and w.kubo.added[0][12] == 0x04
+    assert (f"Session: task wallet attested by the trustedzone {TRUSTEDZONE} build {BUILD_A}: "
+            in w.logged.texts())
+
+
+def test_a_start_that_verifies_under_no_build_of_the_name_is_refused(monkeypatch, tmp_path):
+    other = _other_pem()
+    w = _attaching(monkeypatch, tmp_path, newest=(TRUSTEDZONE_TREE, other), builds=[(TRUSTEDZONE_TREE, other)])
+    session = w.runner.attach_session(w.order_id)
+    assert session.poll_outputs() == []
+    assert session.start_refusal == "der"
+
+
+def test_an_order_of_another_wallet_a_request_of_no_session_and_keys_not_held_are_refused(monkeypatch, tmp_path):
+    w = _attaching(monkeypatch, tmp_path, keys=False)
+    with pytest.raises(RequestError) as refused:
+        w.runner.attach_session(w.order_id)
+    assert str(refused.value).startswith("The keys of request 0 are not in ")
+    with pytest.raises(ValueError) as refused:
+        w.runner.attach_session(0)
+    assert str(refused.value) == f"Order 0 is not of this wallet ({WALLET})."
+    w.pox.requests[0]["session"] = False
+    w.mine()
+    with pytest.raises(ValueError) as refused:
+        w.runner.attach_session(w.order_id)
+    assert str(refused.value) == f"Order {w.order_id} is not a session's: its request 0 names no session."
+    with pytest.raises(ReadReverted) as reverted:
+        w.runner.attach_session(99)
+    assert reverted.value.reason == "The order id does not exist"
+    assert w.runner._sessions == [] and not w.runner.is_running()
+    assert w.pox.orders[w.order_id]["status"] == 1
+
+
+def test_an_open_order_is_approved_and_one_too_near_its_end_is_rejected_and_its_request_cancelled(monkeypatch,
+                                                                                                  tmp_path):
+    w = _attaching(monkeypatch, tmp_path, status=0)
+    session = w.runner.attach_session(w.order_id)
+    assert w.pox.orders[w.order_id]["status"] == 1 and w.pox.orders[w.order_id]["approved_at"]
+    assert session.order_id == w.order_id
+
+    near = _attaching(monkeypatch, tmp_path, status=0)
+    near.mine(2600)
+    with pytest.raises(NoNodeError) as refused:
+        near.runner.attach_session(near.order_id)
+    assert str(refused.value) == (f"Order {near.order_id} ends too near to run: it is rejected, and request 0 was "
+                                  "cancelled; its escrow is in your balance inside the PoX.")
+    assert near.pox.orders[near.order_id]["outcome"] == 4 and near.pox.requests[0]["status"] == 2
+
+
+def test_list_sessions_names_the_wallets_session_requests_whose_order_is_processing(monkeypatch, tmp_path):
+    w = _attaching(monkeypatch, tmp_path)
+    listed = w.runner.list_sessions()
+    assert [(e["do_request_id"], e["order_id"], e["session"], e["order_status"], e["keys_held"]) for e in listed] == [
+        (0, w.order_id, True, 1, True)]
+    assert json.loads(json.dumps(listed)) == listed
+    w.terminate()
+    w.result(b"v3:the stored result")
+    w.mine()
+    assert w.runner.list_sessions() == []
+    assert w.runner.list_sessions(hours=1) == []

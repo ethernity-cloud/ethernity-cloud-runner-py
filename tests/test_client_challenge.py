@@ -30,10 +30,13 @@ from ethernity_cloud_runner_py.utils import CLIENT_CHALLENGE_BYTES, generate_cli
 from ethernity_cloud_runner_py import ipfs
 from request_standin import Kubo, task_runner
 from suite2_reference import open_envelope
-from test_pending_blobs import _refused
 from test_set_network import TRUSTEDZONE_PRIVATE_KEY
 
 CHALLENGE = re.compile(r"[0-9a-f]{64}")
+
+
+def _refused(*arguments):
+    raise FeeCeilingError("the fee is above the ceiling")
 
 
 # ---- the challenge ----

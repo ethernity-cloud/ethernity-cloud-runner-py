@@ -22,9 +22,11 @@ from types import SimpleNamespace
 
 import pytest
 import rlp
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from eth_abi import decode, encode
 from eth_account import Account
-from eth_utils import function_abi_to_4byte_selector
+from eth_utils import function_abi_to_4byte_selector, keccak
 from eth_utils.abi import get_abi_input_types, get_abi_output_types
 from web3 import Web3
 from web3.providers.base import BaseProvider
@@ -38,9 +40,13 @@ from ethernity_cloud_runner_py.contract.abi.olderCallsAbi import OLDER_CALLS_ABI
 from ethernity_cloud_runner_py.contract.abi.poxAbi import POX_ABI, REGISTRY_ABI, TOKEN_ABI
 from ethernity_cloud_runner_py.contract.operation.imageRegistryContract import ImageRegistryContract
 from ethernity_cloud_runner_py.contract.operation.protocolContract import protocolContract
-from ethernity_cloud_runner_py.enums import ECNetwork, ECStatus
-from ethernity_cloud_runner_py.result_keys import new_request_keys
+from ethernity_cloud_runner_py.enums import ZERO_CHECKSUM, ECNetwork, ECStatus
+from ethernity_cloud_runner_py.ipfs import cidv1_raw
+from ethernity_cloud_runner_py.proof_tags import OrderOf, proof_key, start_tag_message, tag
+from ethernity_cloud_runner_py.request_strings import image_string, input_string
+from ethernity_cloud_runner_py.result_keys import RequestKeys, new_request_keys
 from ethernity_cloud_runner_py.sends import Send
+from ethernity_cloud_runner_py.session_rows import start_head, start_statement_bytes
 from suite2_reference import hybrid_key_pair, key_set_value
 from ethernity_cloud_runner_py.runner import EthernityCloudRunner
 
@@ -117,6 +123,13 @@ ANSWERS = {
 REVERTS = object()
 
 
+class Reverted:
+    """The answer of a call that reverts with the contract's reason `reason` (_Rpc)."""
+
+    def __init__(self, reason):
+        self.reason = reason
+
+
 def _entry(network):
     return getattr(getattr(ECNetwork, network[0]), network[1])
 
@@ -173,7 +186,9 @@ class _Rpc(BaseProvider):
     """The RPC endpoint of a table entry. A read is answered with the test's `answers` for the function called,
     else ANSWERS' values, else the zero value of each of its outputs, and kept in `log` as ("read", RPC URL,
     contract, function, arguments); an answer that is a function is called with the read's arguments, and the
-    answer REVERTS is the node's error for a call that reverts. A raw transaction is answered with TX and
+    answer REVERTS is the node's error for a call that reverts, Reverted(reason) its error for a call that
+    reverts with the contract's reason. A log query is answered by the function
+    answers["logs"] of the query, none where it holds none. A raw transaction is answered with TX and
     kept as ("send", RPC URL, the chain id it is signed for, contract, function, arguments); its receipt is a
     mined one without logs. An endpoint whose URL is in `down` does not answer is_connected. `wallets` keeps,
     in order, the wallet each request names or is signed by: ("nonce", address) for a transaction count,
@@ -215,7 +230,13 @@ class _Rpc(BaseProvider):
                 values = values(arguments)
             if values is REVERTS:
                 return {"jsonrpc": "2.0", "id": 1, "error": {"code": 3, "message": "execution reverted"}}
+            if isinstance(values, Reverted):
+                return {"jsonrpc": "2.0", "id": 1, "error": {
+                    "code": 3, "message": f"execution reverted: {values.reason}",
+                    "data": "0x08c379a0" + encode(["string"], [values.reason]).hex()}}
             return self._answer("0x" + encode(kinds, values or [_zero(kind) for kind in kinds]).hex())
+        if method == "eth_getLogs":
+            return self._answer(self.answers.get("logs", lambda query: [])(params[0]))
         if method == "eth_getTransactionReceipt":
             return self._answer({"transactionHash": params[0], "status": "0x1", "blockNumber": "0x1", "logs": []})
         if method == "eth_getTransactionCount":
@@ -264,13 +285,66 @@ def chain(monkeypatch, tmp_path):
     monkeypatch.setattr(runner_module, "protocolContract", Protocol)
     monkeypatch.setattr(runner_module, "ImageRegistryContract", Registry)
     monkeypatch.setenv("ETHERNITY_CLOUD_HELD_DIR", str(tmp_path / "held"))
+    monkeypatch.setenv("ETHERNITY_CLOUD_KEY_DIR", str(tmp_path / "keys"))
     monkeypatch.delenv("ECLD_MAX_FEE_PER_GAS", raising=False)
     return SimpleNamespace(log=log, down=down, wallets=wallets, answers=answers, hooks=hooks)
 
 
+# A session order of the tests' own: its request DO_REQUEST, its keys and the CID of its challenge, the task
+# wallet of its start, the trustedzone key that signs the start's statement and its public key in PEM.
+DO_REQUEST, DP_REQUEST = 41, 5
+NODE = Web3.to_checksum_address("0x" + "22" * 20)
+SESSION_KEYS = RequestKeys("5e" * 32, bytes(32))
+SESSION_CHALLENGE = cidv1_raw(b"the session's challenge line")
+TASK_WALLET = Web3.to_checksum_address("0x" + "56" * 20)
+START_KEY = ec.generate_private_key(ec.SECP384R1())
+START_PEM = START_KEY.public_key().public_bytes(serialization.Encoding.PEM,
+                                                serialization.PublicFormat.SubjectPublicKeyInfo).decode("ascii")
+SESSION_STARTED = "0x" + keccak(text="SessionStarted(uint256,address,bytes)").hex()
+DOREQUEST_DATA = "0x" + keccak(text="DORequestData(uint256,string,string,string,string)").hex()
+
+
+def _log(address, topics, data):
+    return {"address": address, "topics": topics, "data": "0x" + data.hex(), "blockNumber": "0x1",
+            "transactionHash": "0x" + "00" * 32, "transactionIndex": "0x0", "blockHash": "0x" + "01" * 32,
+            "logIndex": "0x0", "removed": False}
+
+
+def in_session(chain, wallet=WALLET, network=AMOY):
+    """The chain answers for order ORDER as a session of `wallet` running on `network`: its request DO_REQUEST
+    of one hour, a session's (getDORequestImages), its strings logged in its block 1 naming SESSION_CHALLENGE
+    and the trustedzone of `network`; the session started in block 1 by TASK_WALLET with an attestation that
+    verifies under START_PEM, the trustedzone's newest certified build, and the tag of SESSION_KEYS's proof
+    key; no row of either direction, 16 rows bought."""
+    entry, pox = _entry(network), _deployment(network)[0]
+    order = OrderOf(entry.CHAIN_ID, pox, ORDER, TASK_WALLET)
+    attestation = (START_KEY.sign(start_statement_bytes(ORDER, TASK_WALLET), ec.ECDSA(hashes.SHA256()))
+                   + tag(proof_key(SESSION_KEYS.client_challenge), start_tag_message(order)))
+    order_topic = "0x" + ORDER.to_bytes(32, "big").hex()
+    strings = (image_string("QmImage", entry.TRUSTEDZONE_IMAGE, "QmCompose", SESSION_CHALLENGE),
+               f"v4:QmCode:{ZERO_CHECKSUM}", input_string("", ZERO_CHECKSUM, True), "")
+    logs = {SESSION_STARTED: _log(pox, [SESSION_STARTED, order_topic], encode(["address", "bytes"],
+                                                                              [TASK_WALLET, attestation])),
+            DOREQUEST_DATA: _log(pox, [DOREQUEST_DATA, "0x" + DO_REQUEST.to_bytes(32, "big").hex()],
+                                 encode(["string"] * 4, list(strings)))}
+    chain.answers.update({
+        "_getOrder": [wallet, NODE, DO_REQUEST, DP_REQUEST, 1],
+        "getOrderStatus": [1],
+        "getDORequestStamp": [1, 1, 1, 1, 3600, 1, 0, 1, b"\x00" * 22, 1],
+        "orderDeclared": [0, 0, 900],
+        "getDORequestImages": [0, 0, b"\x00" * 32, True, "0x" + "00" * 20],
+        "sessionOf": [TASK_WALLET, 1, 1, 1, 0, 0, 1, 1, 0, 16, start_head(order, attestation), b"\x00" * 32, NODE,
+                      wallet],
+        "getLatestTrustedZoneImageCertPublicKey": ["QmTrustedzone", START_PEM, "QmTrustedzoneCompose"],
+        "trustedZoneVersionsHash": REVERTS,
+        "logs": lambda query: [logs[query["topics"][0]]] if query["topics"][0] in logs else [],
+    })
+
+
 def _runner(network, connect=True, key=KEY):
     """A `network` runner with `key`, a Kubo API of its own as storage and the test's clock, connected
-    unless `connect` is false. The reads of the terms pass; its request is the add of ADD and its approval
+    unless `connect` is false. The reads of the terms pass; its request is the add of ADD, made with
+    SESSION_KEYS and SESSION_CHALLENGE as its keys and its challenge, which its key ring keeps, and its approval
     the approval of ORDER, each sent through the runner's sends to the contract it holds when it is made;
     a node places ORDER on the request; the task's result is RESULT."""
     runner = EthernityCloudRunner(*network, contracts=DEPLOYMENTS.get(network))
@@ -289,12 +363,22 @@ def _runner(network, connect=True, key=KEY):
         runner.order_id = ORDER
         return True
 
+    def create_task(code):
+        runner.request_keys, runner.challenge_ipfs_hash = SESSION_KEYS, SESSION_CHALLENGE
+        runner.key_ring.keep(SESSION_CHALLENGE, SESSION_KEYS)
+        return sent("The request", lambda functions: functions.addDORequestV2(*ADD))
+
     runner._check_terms = lambda session: None
-    runner.create_task = lambda code: sent("The request", lambda functions: functions.addDORequestV2(*ADD))
+    runner.create_task = create_task
     runner.check_order_for_task = check_order_for_task
     runner.approve_task = lambda: sent("The approval", lambda functions: functions._approveOrder(ORDER))
     runner.process_task = lambda: dict(RESULT)
     return runner
+
+
+def stub_handle(runner, order_id, **made_with):
+    """A handle that reads nothing: its order and its hours, in the place of EthernityCloudSession."""
+    return SimpleNamespace(order_id=order_id, duration_hours=1)
 
 
 def _switch(runner, network):
@@ -387,8 +471,7 @@ def test_a_first_run_after_set_network_reads_and_sends_on_the_network_set(chain,
 
 @EVERY_SWITCH
 def test_a_session_submitted_after_set_network_reads_and_sends_on_the_network_set(chain, monkeypatch, first, second):
-    monkeypatch.setattr(session_module, "EthernityCloudSession",
-                        lambda runner, order_id, keys=None, request=None: SimpleNamespace(order_id=order_id))
+    monkeypatch.setattr(session_module, "EthernityCloudSession", stub_handle)
     runner = _runner(first)
     _switch(runner, second)
     assert runner.run_session(RESOURCES, SECURELOCK, "v3", "code").order_id == ORDER
@@ -443,11 +526,13 @@ def test_a_connected_runner_holds_the_contracts_of_the_network_set(chain, first,
 
 
 def test_a_read_outside_a_run_goes_to_the_pox_of_the_network_set(chain):
+    """list_sessions reads through list_requests: the PoX's check and the counts of requests, every read at the
+    PoX of the network set and its RPC."""
     runner = _runner(AMOY)
     _switch(runner, SEPOLIA)
-    assert runner.list_sessions() == []
-    assert chain.log == [("read", ECNetwork.ETHEREUM.SEPOLIA.RPC_URL, DEPLOYMENTS[SEPOLIA]["pox"],
-                          "_getMyDOOrders", ())]
+    assert runner.list_sessions(hours=1) == []
+    url, pox = ECNetwork.ETHEREUM.SEPOLIA.RPC_URL, DEPLOYMENTS[SEPOLIA]["pox"]
+    assert chain.log == [("read", url, pox, name, ()) for name in VERIFY_READS + ["_getDORequestsCount"] * 2]
 
 
 def test_the_network_left_keeps_nothing_of_its_last_run(chain):
@@ -548,8 +633,7 @@ def test_set_network_is_refused_while_a_run_is_in_progress(chain):
 
 
 def test_set_network_is_refused_while_a_session_is_open(chain, monkeypatch):
-    monkeypatch.setattr(session_module, "EthernityCloudSession",
-                        lambda runner, order_id, keys=None, request=None: SimpleNamespace(order_id=order_id))
+    monkeypatch.setattr(session_module, "EthernityCloudSession", stub_handle)
     runner = _runner(AMOY)
     runner.run_session(RESOURCES, SECURELOCK, "v3", "code")
     held = _held(runner)

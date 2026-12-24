@@ -19,8 +19,8 @@ the pointer of the CID after the transaction, its twenty-two fields, then the
 task code. The fields
 of the result string are read by position: closing_position its fields 18
 and 19 and run_block its field 20, on a suite-2 result of twenty-two fields
-or more with its tag, and plain_rows its fields 10, 9 and 15 on a plain
-task's.
+or more with its tag, and output_rows its fields 10, 9 and 15 on a result
+that holds field 11, a plain task's and a session's.
 """
 import base64
 import re
@@ -63,10 +63,11 @@ CLOSE_FIELDS = (18, 19)
 CLOSING_READ_FIELDS = 20
 SESSION_STATUS_FIELD = 11
 PLAIN_STATUS = "0f"
-# A plain task's rows (result-fields.json v6.plainTaskRows, fields): field
-# 10 the count of its output rows, a plain decimal of at most 2^32 - 1;
-# field 9 their head, 64 lower-case hex digits; field 15 the time the last
-# landed, a plain decimal of at most 2^64 - 1.
+# An order's output rows, a plain task's (result-fields.json
+# v6.plainTaskRows, fields) and a session's alike: field 10 the count of its
+# output rows, a plain decimal of at most 2^32 - 1; field 9 their head, 64
+# lower-case hex digits; field 15 the time the last landed, a plain decimal
+# of at most 2^64 - 1.
 OUTPUTS_FIELD, OUTPUT_HEAD_FIELD, LANDED_AT_FIELD = 10, 9, 15
 UINT32_MAX = 2 ** 32 - 1
 HEAD_TEXT = re.compile(r"[0-9a-f]{64}")
@@ -342,12 +343,12 @@ def closing_position(fields: List[str], session_request: bool) -> Union[None, tu
     return close_block, close_rows
 
 
-def plain_rows(fields: List[str]) -> Optional[Tuple[Optional[int], Optional[str], Optional[int]]]:
+def output_rows(fields: List[str]) -> Optional[Tuple[Optional[int], Optional[str], Optional[int]]]:
     """(outputs counted, output head, landed at) of the result whose fields
-    are `fields`, a plain task's (field 11 0f): fields 10, 9 and 15, each
-    None where it is absent or outside its form; None for a result whose
-    field 11 is not 0f."""
-    if len(fields) <= SESSION_STATUS_FIELD or fields[SESSION_STATUS_FIELD] != PLAIN_STATUS:
+    are `fields`, of every result that holds field 11, a plain task's (0f)
+    and a session's status alike: fields 10, 9 and 15, each None where it is
+    absent or outside its form; None for a result without field 11."""
+    if len(fields) <= SESSION_STATUS_FIELD:
         return None
 
     def plain(index: int, maximum: int) -> Optional[int]:

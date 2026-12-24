@@ -64,7 +64,8 @@ QUOTE_PAGE_DEFAULT = 650
 # minBidWei while no node is counted.
 NO_NODE = 2 ** 256 - 1
 # The fields of IPoxMatching.ParameterSet the runner reads, by position.
-SET_EFFECT_AT, SET_CLAIMS, SET_FILE_MAX_BYTES = 0, 1, 31
+SET_EFFECT_AT, SET_CLAIMS, SET_MESSAGE_MAX_BYTES, SET_FILE_MAX_BYTES = 0, 1, 30, 31
+SET_INPUT_SECONDS, SET_INPUT_BLOCKS = 34, 35
 SET_ALLOWANCE_SECONDS, SET_ALLOWANCE_BLOCKS = 36, 37
 # A request's and an order's states.
 REQUEST_AVAILABLE, REQUEST_BOOKED, REQUEST_CANCELED = 0, 1, 2
@@ -186,6 +187,8 @@ class Settings(NamedTuple):
     allow_marked_image: bool
     allow_large_files: bool
     passed_over: Tuple[str, ...]
+    # The execution object's mode, "task" or "session".
+    mode: str = "task"
 
 
 def _setting(resources: dict, key: str, default: Optional[int]) -> Optional[int]:
@@ -232,7 +235,8 @@ def settings(resources: Optional[dict], session: bool) -> Settings:
         gas_level=_setting(resources, "gas_level", MIN_GAS_LEVEL), commits=commits, new_keys=new_keys,
         epc_mib=_setting(resources, "epc_mib", 0), escrow_wei=_setting(resources, "escrow_wei", None),
         allow_marked_image=resources.get("allow_marked_image", False),
-        allow_large_files=resources.get("allow_large_files", False), passed_over=passed_over)
+        allow_large_files=resources.get("allow_large_files", False), passed_over=passed_over,
+        mode=execution["mode"])
 
 
 def epc_units(image_units: int, client_mib: int) -> int:

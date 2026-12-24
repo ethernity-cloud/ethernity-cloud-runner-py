@@ -136,6 +136,8 @@ class Chain:
         self._turn = itertools.cycle([0, 1])
         self.route = lambda method: next(self._turn)
         self.served = []
+        # The blocks (from, to) of each log query, in order.
+        self.log_queries = []
         # The contract each eth_call was made of, its address in lower case, in order.
         self.called = []
         # Each is called with the method and the transaction of an eth_call or an eth_estimateGas before it is
@@ -433,6 +435,7 @@ class StandInProvider(BaseProvider):
             query = params[0]
             low = self._number(query.get("fromBlock", "latest"), replica)
             high = min(self._number(query.get("toBlock", "latest"), replica), head)
+            chain.log_queries.append((low, high))
             if replica.empty_logs or (replica.empty_ranges and high > low):
                 return self._answer([])
             addresses = query.get("address")
@@ -501,8 +504,9 @@ class Pox:
         # (template fee, securelock fee) by (field 2, field 1) of metadata1.
         self.publisher = {}
         self.gflops_default = 400
-        # The chain fee of chainFeeOf: a fixed fee and its serving gas.
+        # The chain fee of chainFeeOf: a fixed fee and its serving gas; the arguments each call was asked.
         self.chain_fee, self.serving_gas = 3 * 10 ** 15, 1_500_000
+        self.fees_asked = Kept()
         # Per node: (recordInForce, bonded, paused, offers).
         self.nodes = {}
         # endTerms(): bondPerOffer, noticeSeconds, judgingSeconds, unbondSeconds, graceSeconds.
@@ -538,6 +542,7 @@ class Pox:
         return list(self._publisher(metadata1))
 
     def chainFeeOf(self, context, relays, hours, gas_level, session, commits, new_keys):
+        self.fees_asked.append((relays, hours, gas_level, session, commits, new_keys))
         return [self.chain_fee, 2_000_000, self.serving_gas]
 
     def nodeTermsOf(self, context, node):
@@ -673,14 +678,93 @@ class Pox:
     def orderResultDigest(self, context, order_id):
         return [self._of(order_id, "digest", b"\x00" * 32)]
 
+    @staticmethod
+    def _session_status(o):
+        """The status of an order's session: 0 before its start; 3 once the order is CLOSED, CANCELED or
+        terminated; 2 once a close row closed its inputs; 1 while it runs."""
+        if not o.get("started_at"):
+            return 0
+        if o.get("status") in (2, 3) or o.get("terminated_at"):
+            return 3
+        return 2 if o.get("inputs_closed") else 1
+
     def sessionOf(self, context, order_id):
-        """The order's session: its task wallet, start, status (1 running, 3 closed), its count of output rows,
-        lastOutputAt and its output head."""
+        """The order's session: its task wallet, start, status, the count, the last block and the head of each
+        direction's rows (the rows of a session the node started with start_session, else the order's
+        `outputs` and `output_head`), lastOutputAt and the rows its purchase admits."""
         o = self.orders[order_id] if order_id < len(self.orders) else {}
-        status = 0 if not o.get("started_at") else (3 if o.get("status") in (2, 3) else 1)
-        return [o.get("task_wallet", "0x" + "00" * 20), o.get("started_at", 0), o.get("start_block", 0), status,
-                o.get("outputs", 0), 0, 0, 0, o.get("last_output_at", 0), 0, o.get("output_head", b"\x00" * 32),
-                b"\x00" * 32, o.get("node", "0x" + "00" * 20), o.get("owner", "0x" + "00" * 20)]
+        rows = o.get("session") or {}
+        return [o.get("task_wallet", "0x" + "00" * 20), o.get("started_at", 0), o.get("start_block", 0),
+                self._session_status(o), rows.get("outputs", o.get("outputs", 0)), rows.get("inputs", 0),
+                rows.get("last_output_block", 0), rows.get("last_input_block", 0), o.get("last_output_at", 0),
+                rows.get("admitted", 0), rows.get("output_head", o.get("output_head", b"\x00" * 32)),
+                rows.get("input_head", b"\x00" * 32), o.get("node", "0x" + "00" * 20),
+                o.get("owner", "0x" + "00" * 20)]
+
+    def getDORequestImages(self, context, request_id):
+        """The request's images: no indexes or key in this model, whether it is a session's (its metadata3's
+        prefix v4s, or `session`), its pinned node."""
+        r = self._request(request_id)
+        session = r.get("session", str(r["strings"][2]).startswith("v4s:"))
+        return [0, 0, b"\x00" * 32, session, r["strings"][3] or "0x" + "00" * 20]
+
+    def start_session(self, context, order_id, task_wallet, attestation, admitted):
+        """The node's start of the order's session with `task_wallet` and `attestation`, its purchase admitting
+        `admitted` rows in each direction, as the PoX's start leaves it: the output head the start head
+        (keccak256(abi.encode("PoxSessions.start", chainId, pox, orderId, taskWallet,
+        keccak256(attestation)))), the input head 32 zero bytes, the last blocks of both directions the start's,
+        SessionStarted."""
+        self.start(context, order_id, task_wallet)
+        head = keccak(encode(["string", "uint256", "address", "uint256", "address", "bytes32"],
+                             ["PoxSessions.start", context.chain.chain_id, to_checksum_address(context.address),
+                              order_id, to_checksum_address(task_wallet), keccak(bytes(attestation))]))
+        self.orders[order_id]["session"] = {"outputs": 0, "inputs": 0, "last_output_block": context.number,
+                                            "last_input_block": context.number, "admitted": admitted,
+                                            "output_head": head, "input_head": b"\x00" * 32}
+        context.emit("SessionStarted", [order_id, task_wallet, bytes(attestation)])
+        return []
+
+    def output_row(self, context, order_id, row, signature):
+        """The node's output row `row` with `signature`, as the PoX's addOutput leaves it: the row at the next
+        position below the purchase, the output head folded over it, the block and the time of the last output
+        row, OutputRow."""
+        o = self._order(order_id)
+        rows = o["session"]
+        if rows["outputs"] >= rows["admitted"]:
+            raise Revert("rows above the purchase")
+        context.emit("OutputRow", [order_id, rows["outputs"], rows["last_output_block"], rows["output_head"],
+                                   bytes(row), bytes(signature)])
+        rows["output_head"] = keccak(rows["output_head"] + keccak(bytes(row)))
+        rows["outputs"] += 1
+        rows["last_output_block"] = context.number
+        o["last_output_at"] = context.timestamp
+        return []
+
+    def addInput(self, context, order_id, row):
+        """The PoX's addInput: its refusals in their order (Ethernity20.sol); the row at the next position, the
+        input head folded over it, InputRow; a row whose first byte is 0x02 closes the session's inputs."""
+        o = self.orders[order_id] if order_id < len(self.orders) else {}
+        status = self._session_status(o)
+        if status == 2:
+            raise Revert("session inputs closed")
+        if status != 1:
+            raise Revert("session not running")
+        if o["owner"].lower() != context.sender:
+            raise Revert("allowed only for the order's requester")
+        rows = o["session"]
+        if rows["inputs"] >= rows["admitted"]:
+            raise Revert("rows above the purchase")
+        row = bytes(row)
+        if not 1 <= len(row) <= 512:
+            raise Revert("row invalid")
+        position = rows["inputs"]
+        context.emit("InputRow", [order_id, position, rows["last_input_block"], rows["input_head"], row])
+        rows["input_head"] = keccak(rows["input_head"] + keccak(row))
+        rows["inputs"] += 1
+        rows["last_input_block"] = context.number
+        if row[0] == 0x02:
+            o["inputs_closed"] = True
+        return [position]
 
     def orderTerminatedAt(self, context, order_id):
         return [self._of(order_id, "terminated_at")]
@@ -819,6 +903,17 @@ class Pox:
                                                int(order_id).to_bytes(32, "big")], encode(["bytes"], [stored])))
         return []
 
+    def add_request(self, context, owner, hours, strings, order_id):
+        """A request of `owner` for `hours` whose strings are `strings`, BOOKED by order `order_id`, logged as an
+        add logs it (_addDORequestEV, DORequestData)."""
+        request_id = len(self.requests)
+        self.requests.append({"owner": to_checksum_address(owner), "hours": hours, "status": 1,
+                              "created_at": context.timestamp, "created_block": context.number, "escrow": 10 ** 18,
+                              "strings": tuple(strings), "bid": 0, "taken": 0, "arguments": (), "order": order_id})
+        context.emit("_addDORequestEV", [owner, request_id])
+        context.emit("DORequestData", [request_id, *strings])
+        return [request_id]
+
     def place(self, context, node, request_id):
         r = self.requests[request_id]
         if r["status"] != 0:
@@ -924,16 +1019,39 @@ class Reader:
 
 
 class Approvals:
-    """The approvals contract: the orders whose sealed verdict it holds (verdictHeld)."""
+    """The approvals contract: the orders whose sealed verdict it holds (verdictHeld) and the validator registry
+    it names (registry())."""
 
     def __init__(self):
         self.held = set()
+        self.registry_address = "0x" + "00" * 20
 
     def registry(self, context):
-        return ["0x" + "00" * 20]
+        return [self.registry_address]
 
     def verdictHeld(self, context, order_id):
         return [order_id in self.held]
+
+
+class Validators:
+    """The validator registry: the key store it names (keyStore())."""
+
+    def __init__(self, store):
+        self.store = store
+
+    def keyStore(self, context):
+        return [self.store]
+
+
+class KeyStore:
+    """The validators' key store: `records` (name -> (version, key, recordedAt)), version 0 and an empty key for
+    a name it holds none of (identityKey)."""
+
+    def __init__(self, records=None):
+        self.records = dict(records or {})
+
+    def identityKey(self, context, name):
+        return list(self.records.get(name, (0, b"", 0)))
 
 
 class Matching:
@@ -999,7 +1117,8 @@ class MatchReader:
 
 class Registry:
     """ECImageRegistryV4: `images` (name -> (tree, certificate, compose)) and `trustedzones` the same, each
-    tree's records, EPC units, key sets and sessions."""
+    tree's records, EPC units, key sets and sessions; `builds`, each trustedzone name's list of certified builds
+    (tree, certificate) from the oldest, whose getter reverts past its end."""
 
     def __init__(self):
         self.images = {}
@@ -1008,6 +1127,20 @@ class Registry:
         self.epc = {}
         self.key_sets = {}
         self.sessions = {}
+        self.builds = {}
+
+    def trustedZoneVersionsHash(self, context, name, version, index):
+        builds = self.builds.get(name, [])
+        if index >= len(builds):
+            raise Revert("")
+        return [builds[index][0]]
+
+    def getTrustedZoneImageCertPublicKey(self, context, tree):
+        for builds in self.builds.values():
+            for held, certificate in builds:
+                if held == tree:
+                    return [certificate]
+        raise Revert("Image not found")
 
     def getLatestImageVersionPublicKey(self, context, name, version):
         if name not in self.images:

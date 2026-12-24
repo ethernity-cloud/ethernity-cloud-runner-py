@@ -38,12 +38,6 @@ def post_answering(monkeypatch, *responses):
     return calls
 
 
-def record_sleeps(monkeypatch):
-    slept = []
-    monkeypatch.setattr(ipfs.time, "sleep", slept.append)
-    return slept
-
-
 def _client(*args, **kwargs):
     client = IPFSClient(*args, **kwargs)
     client.clock = Clock()
@@ -295,75 +289,3 @@ def test_the_intake_queues_an_artefact_of_any_size_under_its_cid(monkeypatch):
     assert client.upload_to_ipfs(content) == "bafybeicnawjqvxvtindqftaj5acjkqb6lh5sove2uqkdrzjkwooypl56zu"
     assert client.pending == {None: {"bafybeicnawjqvxvtindqftaj5acjkqb6lh5sove2uqkdrzjkwooypl56zu": content}}
     assert calls == []
-
-
-def test_flush_pending_posts_to_the_intake_without_a_token(monkeypatch):
-    calls = post_answering(monkeypatch, Response(200))
-    client = IPFSClient("https://ipfs.ethernity.cloud/api/v0",
-                        intake_url="https://ipfs.ethernity.cloud/", network="bloxberg_testnet")
-    cid = client.upload_to_ipfs(b"payload")
-    client.flush_pending(42)
-    url, kwargs = calls[0]
-    assert url == f"https://ipfs.ethernity.cloud/payload/bloxberg_testnet/42/{cid}"
-    assert kwargs["data"] == b"payload"
-    assert "authorization" not in {name.lower() for name in kwargs["headers"]}
-    assert client.pending == {}
-
-
-def test_flush_pending_names_the_storage_an_unserved_network_needs(monkeypatch):
-    calls = post_answering(
-        monkeypatch, Response(404, text='{"error": "unknown network polygon_mainnet"}'))
-    slept = record_sleeps(monkeypatch)
-    client = IPFSClient("https://ipfs.ethernity.cloud/api/v0",
-                        intake_url="https://ipfs.ethernity.cloud", network="polygon_mainnet")
-    cid = client.upload_to_ipfs(b"payload")
-    with pytest.raises(RuntimeError) as failure:
-        client.flush_pending(7)
-    message = str(failure.value)
-    assert "https://ipfs.ethernity.cloud does not serve network polygon_mainnet" in message
-    assert f"{cid} for request 7" in message
-    assert "set_storage_ipfs(url, token)" in message
-    assert "writer token" in message
-    assert len(calls) == 1
-    assert slept == []
-
-
-def test_flush_pending_reports_any_other_refusal_as_the_intake_answered(monkeypatch):
-    post_answering(
-        monkeypatch, Response(400, text='{"error": "the bytes do not hash to the cid"}'))
-    slept = record_sleeps(monkeypatch)
-    client = IPFSClient("https://ipfs.ethernity.cloud/api/v0",
-                        intake_url="https://ipfs.ethernity.cloud", network="bloxberg_testnet")
-    cid = client.upload_to_ipfs(b"payload")
-    with pytest.raises(RuntimeError) as failure:
-        client.flush_pending(7)
-    assert str(failure.value).startswith(f"intake refused {cid} for request 7: 400 ")
-    assert slept == []
-
-
-NOT_NAMED = Response(403, text='{"error": "the DO request does not name this cid"}')
-
-
-def test_flush_pending_waits_through_the_403_the_intake_answers_before_its_replica_sees_the_row(monkeypatch):
-    calls = post_answering(monkeypatch, NOT_NAMED, NOT_NAMED, Response(200))
-    slept = record_sleeps(monkeypatch)
-    client = IPFSClient("https://ipfs.ethernity.cloud/api/v0",
-                        intake_url="https://ipfs.ethernity.cloud", network="bloxberg_testnet")
-    client.upload_to_ipfs(b"payload")
-    client.flush_pending(7)
-    assert len(calls) == 3
-    assert slept == [5.0, 5.0]
-    assert client.pending == {}
-
-
-def test_a_403_that_persists_past_the_attempts_allowed_for_it_is_reported_with_the_attempts_made(monkeypatch):
-    calls = post_answering(monkeypatch, *([NOT_NAMED] * ipfs.INTAKE_NOT_NAMED_ATTEMPTS))
-    record_sleeps(monkeypatch)
-    client = IPFSClient("https://ipfs.ethernity.cloud/api/v0",
-                        intake_url="https://ipfs.ethernity.cloud", network="bloxberg_testnet")
-    cid = client.upload_to_ipfs(b"payload")
-    with pytest.raises(RuntimeError) as failure:
-        client.flush_pending(7)
-    assert str(failure.value).startswith(
-        f"intake did not accept {cid} for request 7 after {ipfs.INTAKE_NOT_NAMED_ATTEMPTS} attempts: 403 ")
-    assert len(calls) == ipfs.INTAKE_NOT_NAMED_ATTEMPTS

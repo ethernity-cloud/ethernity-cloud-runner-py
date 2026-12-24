@@ -9,23 +9,22 @@ A fee above the ceiling raises errors.FeeCeilingError before the transaction
 is built, with the base fee, the fee computed, the ceiling and what set it; so
 does a variable that is the ceiling in force and holds no positive whole
 number of gwei, or one of more than 30 digits.
-protocolContract._build_sign_send, which sends a session's rows, and
-sends.Sender, which sends a run's transactions, raise a refusal as it is, so
-a run refused at its faucet draw, its token approval, its request, the
-rejection of an order or the cancel of a request ends at once with the
-refusal as its last_error, naming its request where one holds its escrow.
+protocolContract._build_sign_send and sends.Sender, which sends a run's
+transactions and a session's rows, raise a refusal as it is, so a run refused
+at its faucet draw, its token approval, its request, the rejection of an
+order or the cancel of a request ends at once with the refusal as its
+last_error, naming its request where one holds its escrow, and a session's
+input and close row are raised with nothing sent.
 The approval of an order is tried again after a refusal, under the ceiling in
 force at each try. A network without EIP1559 sends at its fixed gas price and
 reads none of the three. No chain: the contracts are real protocolContract
 objects whose Web3 sends its requests to a provider that answers the
 requests of a send and keeps the transactions it is sent, and a run's cases
 stand on the stand-in chain of runner_world.py, whose bloxberg testnet entry
-is given Polygon Amoy's fees; the key is a throwaway one, and a session's
-contract reads are stand-ins."""
+is given Polygon Amoy's fees, and a session's on session_world.py's; the key
+is a throwaway one."""
 import copy
-import logging
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import rlp
@@ -45,9 +44,8 @@ from ethernity_cloud_runner_py.errors import FeeCeilingError
 from ethernity_cloud_runner_py.key_sets import KeySet
 from ethernity_cloud_runner_py.runner import EthernityCloudRunner
 from ethernity_cloud_runner_py.sends import Send, Sender
-from ethernity_cloud_runner_py.session import EthernityCloudSession
-
-from test_session_wallet import Caller
+from session_world import input_rows, session_world
+from suite2_reference import hexbytes, spec
 
 VARIABLE = "ECLD_MAX_FEE_PER_GAS"
 GWEI = 10 ** 9
@@ -63,7 +61,6 @@ GIVEN = {"pox": Web3.to_checksum_address("0x" + "b1" * 20), "token": Web3.to_che
 NONCE = 7
 ESTIMATE = 50_000
 TX = "0x" + "ab" * 32
-ORDER = 2022
 # A session's input row: the send of protocolContract most cases make.
 ROW = (7, "etny-si", "v1:0:9:cid:digest")
 # (EIP1559, MAX_FEE_PER_GAS, MAX_PRIORITY_FEE_PER_GAS) of every entry of ECNetwork.
@@ -716,34 +713,22 @@ def test_a_session_whose_request_is_refused_raises_the_refusal(monkeypatch, keys
     assert w.chain.sent == []
 
 
-def _session(chain):
-    """A session of order ORDER, PROCESSING within its hour, whose runner holds a real protocol contract
-    sending to `chain`, seals an input as the CID "cid" and has a storage without an intake."""
-    caller = Caller([])
-    runner = SimpleNamespace(
-        protocol_contract=SimpleNamespace(caller=lambda: caller),
-        retry_operation=lambda read: read(),
-        contract=_contract(chain),
-        enclave_public_key="certificate",
-        trustedzone_key_set=KeySet(1, b"the trustedzone's key"),
-        network_config=SimpleNamespace(CHAIN_ID=80002),
-        _seal_artefact=lambda plaintext, seal, operation: ("cid", "digest"),
-        storage=lambda: SimpleNamespace(intake_url="", drop_pending=lambda operation, cids: None),
-        private_key=KEY,
-        logger=logging.getLogger("test"))
-    return EthernityCloudSession(runner, ORDER)
-
-
-def test_a_session_input_and_a_close_that_are_refused_are_raised_and_leave_the_session_as_it_was():
-    chain = _Chain(80002,426 * GWEI)
-    session = _session(chain)
-    with pytest.raises(FeeCeilingError) as refused:
-        session.send_input("hello")
-    assert str(refused.value) == REFUSED_AT_426
-    assert session.get_status()["inputs_sent"] == 0
-    with pytest.raises(FeeCeilingError) as refused:
-        session.close(wait=False)
-    assert str(refused.value) == REFUSED_AT_426
-    assert session.closed is False
-    assert chain.requests == REFUSED_SEND * 2
-    assert chain.sent == []
+def test_a_session_input_and_a_close_that_are_refused_are_raised_and_leave_the_session_as_it_was(monkeypatch):
+    """A started session over the stand-in chain (session_world.py), its network's fees EIP-1559's, the base
+    fee 426 gwei and the ceiling set at 1 gwei: neither the input's row nor the close row is signed or sent."""
+    w = session_world(monkeypatch, spec("session-rows.json"),
+                      spec("capability-record.json")["trustedzoneKey"]["publicKeyPem"],
+                      key_set=KeySet(1, hexbytes(spec("key-set.json")["vectors"]["images"]["trustedzone"]["publicKey"])))
+    w.start()
+    w.mine()
+    monkeypatch.setattr(ECNetwork.BLOXBERG.TESTNET, "EIP1559", True)
+    w.chain.base_fee = 426 * GWEI
+    w.mine()
+    w.runner.set_max_fee_per_gas(1)
+    for send in (lambda: w.session.send_input("hello"), lambda: w.session.close(wait=False)):
+        with pytest.raises(FeeCeilingError) as refused:
+            send()
+        assert str(refused.value).startswith("The network's base fee is 426 gwei;")
+    assert input_rows(w) == [] and w.chain.sent == []
+    status = w.session.get_status()
+    assert (status["session_status"], status["inputs"]) == (1, 0)

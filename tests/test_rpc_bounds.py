@@ -3,13 +3,14 @@ providers of the protocol contract (whose provider the state registry's
 reads go through) and the image registry carry rpc.RPC_TIMEOUT and web3
 sends each request once, so a call to an RPC that accepts the connection and
 never answers ends after the read timeout, well inside RUN_END_WAIT_SECONDS.
-What is tried again is tried by the runner: the receipt poll, the image
-registry read, a send's reads, a session handle's reads and the wait for a
-state's version read again after a read the RPC did not answer. The hanging
-RPC is a socket on 127.0.0.1 that accepts and never answers; every other
-provider is a stand-in."""
+What is tried again is tried by the runner: the image registry read, a
+send's reads, a session handle's reads and the wait for a state's version
+read again after a read the RPC did not answer; a session handle's wait
+whose reads the RPC never answers reads again until the runner's close()
+ends it. The hanging RPC is a socket on 127.0.0.1 that accepts and never
+answers; every other provider is a stand-in (a session handle's chain is
+session_world.py's)."""
 import json
-import logging
 import socket
 import threading
 import time
@@ -20,10 +21,10 @@ import pytest
 import requests
 from eth_abi import encode
 from eth_account import Account
+from eth_utils import keccak
 from web3.providers.base import BaseProvider
 
 import ethernity_cloud_runner_py.contract.operation.protocolContract as protocol_module
-import ethernity_cloud_runner_py.runner as runner_module
 import ethernity_cloud_runner_py.rpc as rpc_module
 from ethernity_cloud_runner_py.chain_reads import ChainReads
 from ethernity_cloud_runner_py.contract.operation.imageRegistryContract import ImageRegistryContract
@@ -31,8 +32,10 @@ from ethernity_cloud_runner_py.contract.operation.protocolContract import protoc
 from ethernity_cloud_runner_py.enums import ECNetwork
 from ethernity_cloud_runner_py.rpc import RPC_CONNECT_RETRIES, RPC_REQUEST_MAX_SECONDS, RPC_TIMEOUT
 from ethernity_cloud_runner_py.runner import CHAIN_POLL_SECONDS, RUN_END_WAIT_SECONDS, EthernityCloudRunner
-from ethernity_cloud_runner_py.session import EthernityCloudSession
+from ethernity_cloud_runner_py.session import SessionError
 from ethernity_cloud_runner_py.state_registry import StateRegistry
+from session_world import session_world
+from suite2_reference import spec
 
 from test_set_network import (  # noqa: F401 (chain is the fixture a case asks for)
     AMOY, DEPLOYMENTS, ORDER, REGISTRY, _runner, _switch, chain)
@@ -237,22 +240,6 @@ def test_a_connect_to_an_rpc_that_refuses_asks_again(refusing_rpc, short_questio
 
 # ---- what the runner reads again ----
 
-def test_the_receipt_poll_reads_again_after_a_read_the_rpc_did_not_answer(monkeypatch):
-    monkeypatch.setattr(runner_module, "CHAIN_POLL_SECONDS", 0.01)
-    answers = [NOT_ANSWERED, {"status": 1, "transactionHash": TX}]
-
-    def get_transaction_receipt(tx_hash):
-        answer = answers.pop(0)
-        if isinstance(answer, Exception):
-            raise answer
-        return answer
-
-    runner = EthernityCloudRunner(*AMOY)
-    eth = SimpleNamespace(get_transaction_receipt=get_transaction_receipt)
-    assert runner._poll_receipt(eth, TX, 10, lambda: True) == {"status": 1, "transactionHash": TX}
-    assert answers == []
-
-
 class _Flaky(BaseProvider):
     """An RPC whose first eth_call is not answered (requests.ConnectionError) and whose later ones answer
     `result`."""
@@ -307,74 +294,72 @@ def test_a_send_reads_again_after_a_read_the_rpc_did_not_serve(chain, monkeypatc
     assert [entry[4] for entry in chain.log if entry[0] == "send"] == ["_addMetadataToRequest"]
 
 
-class _SessionCaller:
-    """The reads of a session of ORDER on request 12, PROCESSING within its hour, whose request holds the input
-    row of seq 2. Each read named in `unanswered` is not answered once."""
+def _session_world(monkeypatch, **settings):
+    """The world of session_world.py at spec/session-rows.json's order, its trustedzone build's certificate the
+    capability record's."""
+    return session_world(monkeypatch, spec("session-rows.json"),
+                         spec("capability-record.json")["trustedzoneKey"]["publicKeyPem"], **settings)
 
-    def __init__(self, unanswered=()):
-        self.unanswered = list(unanswered)
 
-    def _miss(self, name):
-        if name in self.unanswered:
-            self.unanswered.remove(name)
+def _not_answered(w, times):
+    """The first `count` eth_calls to the world's PoX of each function of `times` ({signature: count}) are not
+    answered (a read timeout); the list given names each call not answered, by its signature."""
+    left = {keccak(text=signature)[:4]: [signature, count] for signature, count in times.items()}
+    missed = []
+
+    def hook(method, tx):
+        data = bytes.fromhex((tx.get("data") or tx.get("input"))[2:])
+        entry = left.get(data[:4]) if tx["to"].lower() == w.pox_address.lower() else None
+        if method == "eth_call" and entry is not None and entry[1] > 0:
+            entry[1] -= 1
+            missed.append(entry[0])
             raise NOT_ANSWERED
-
-    def _getOrder(self, order_id):
-        self._miss("_getOrder")
-        return [None, None, 12, 9, 1]
-
-    def _getDORequest(self, do_req):
-        self._miss("_getDORequest")
-        return [None, 1, 1, 10, 1, 1, 3, 1]
-
-    def _getMetadataCountForRequest(self, do_req):
-        self._miss("_getMetadataCountForRequest")
-        return 1
-
-    def _getMetadataValueForRequest(self, do_req, index):
-        self._miss("_getMetadataValueForRequest")
-        return ["etny-si", f"v1:2:{ORDER}:bafkreiinput:digest"]
+    w.chain.call_hooks.append(hook)
+    return missed
 
 
-def _session(caller):
-    runner = SimpleNamespace(
-        protocol_contract=SimpleNamespace(caller=lambda: caller),
-        retry_operation=lambda read: read(),
-        contract=SimpleNamespace(),
-        enclave_public_key="certificate",
-        trustedzone_key_set=None,
-        network_config=SimpleNamespace(CHAIN_ID=80002),
-        private_key="0x" + "11" * 32,
-        logger=logging.getLogger("test"))
-    return EthernityCloudSession(runner, ORDER)
+def test_a_session_handle_reads_its_orders_figures_again_after_reads_the_rpc_did_not_answer(monkeypatch):
+    """The first reads of the order and of its request's stamp are not answered: the handle reads its figures
+    again and holds the session's hours and end."""
+    w = _session_world(monkeypatch, hours=2, create=False)
+    missed = _not_answered(w, {"_getOrder(uint256)": 1, "getDORequestStamp(uint256)": 1})
+    session = w.make()
+    assert (session.duration_hours, session.end) == (2, w.placed_at + 2 * 3600)
+    assert missed == ["_getOrder(uint256)", "getDORequestStamp(uint256)"]
 
 
-def test_a_session_handle_reads_its_request_and_its_inputs_again_after_reads_the_rpc_did_not_answer(monkeypatch):
-    """The handle resumes at the seq after the input row on chain, as a reattached session must."""
-    monkeypatch.setattr(rpc_module, "RPC_READ_RETRY_SECONDS", 0)
-    caller = _SessionCaller(["_getDORequest", "_getMetadataCountForRequest", "_getMetadataValueForRequest"])
-    session = _session(caller)
-    assert session.do_req == 12 and session.duration_hours == 1
-    assert session.get_status()["inputs_sent"] == 3
-    assert caller.unanswered == []
+def test_a_session_handle_keeps_its_state_through_a_read_the_rpc_did_not_answer_and_reads_it_again(monkeypatch):
+    w = _session_world(monkeypatch)
+    w.start()
+    w.mine()
+    assert w.session.is_running() is True
+    held = w.session.state
+    w.mine(10)
+    missed = _not_answered(w, {"sessionOf(uint256)": 1})
+    assert w.session.is_running() is True and w.session.state is held
+    w.session.read()
+    assert missed == ["sessionOf(uint256)"] and w.session.state.block > held.block
 
 
-def test_a_session_handle_is_running_through_an_order_read_the_rpc_did_not_answer(monkeypatch):
-    monkeypatch.setattr(rpc_module, "RPC_READ_RETRY_SECONDS", 0)
-    caller = _SessionCaller()
-    session = _session(caller)
-    caller.unanswered.append("_getOrder")
-    assert session.is_running() is True
-    assert caller.unanswered == []
+def test_a_session_wait_whose_reads_the_rpc_never_answers_reads_again_until_the_runners_close(monkeypatch):
+    """No sessionOf is answered: no read stands, so the wait's time-out of 60 s does not run, and the wait reads
+    again every CHAIN_POLL_SECONDS of the runner's clock until the runner's close() ends it with the handle's
+    SessionError."""
+    w = _session_world(monkeypatch)
+    w.start()
+    w.mine()
+    missed = _not_answered(w, {"sessionOf(uint256)": float("inf")})
+    at = w.clock.now + 120
 
+    def close_once(now):
+        if now >= at and w.runner.contract is not None:
+            w.runner.close()
 
-def test_a_session_handle_tries_a_read_the_rpc_does_not_answer_a_bounded_number_of_times(monkeypatch):
-    monkeypatch.setattr(rpc_module, "RPC_READ_RETRY_SECONDS", 0)
-    caller = _SessionCaller()
-    session = _session(caller)
-    caller.unanswered.extend(["_getOrder"] * rpc_module.RPC_READ_ATTEMPTS)
-    assert session.is_running() is False
-    assert caller.unanswered == []
+    w.clock.waits.append(close_once)
+    with pytest.raises(SessionError, match="^The runner was closed with close()"):
+        w.session.wait_output(w.handle(0), 60)
+    assert w.clock.now >= at and len(missed) >= 120 // CHAIN_POLL_SECONDS
+    assert w.session.state is None
 
 
 def test_the_wait_for_a_states_version_reads_again_after_a_read_the_rpc_did_not_answer():

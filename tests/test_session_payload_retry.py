@@ -1,105 +1,86 @@
-"""EthernityCloudSession: a verified output row whose payload is not readable
-yet, or is served under its CID with other bytes, is read again on later polls
-and delivered once the payload is, for PAYLOAD_RETRY_SECONDS; a row whose
-payload never comes is given up after that, and the rows behind it go on
-(bloxberg testnet order 2023: output 3's payload reached the gateway after the
-row and was discarded as a digest mismatch). No chain, no IPFS, no NaCl: the
-contract, the storage and the decryption are stand-ins."""
-import hashlib
-import logging
-
-from eth_account import Account
-from eth_account.messages import encode_defunct
-
-from ethernity_cloud_runner_py import session as session_module
-from ethernity_cloud_runner_py.session import PAYLOAD_RETRY_SECONDS, EthernityCloudSession
-
-from test_session_wallet import Caller, attestation, certificate
-
-ORDER = 2022
-PAYLOAD = b"sealed reply bytes"
-CID = "bafkreibobnv5ikag6zekcsihz2nsckfjg32uacwd3o6shtu3u7rxi3ot2m"
+"""The objects of a suite-2 session's output rows on EthernityCloudSession: a
+row whose object is not served yet waits with the rows after it, and is given
+as not served (why pointer) OBJECT_WAIT_SECONDS of chain time after the read
+that first found it so; an object of no plaintext bytes gives the empty text;
+bytes above OUTPUT_OBJECT_MAX_BYTES are not taken as a row's object; an object
+that does not open is given with the reader's test it fails. The rows and
+objects are spec/output-seal.json's, opened with challenge-blob.json's result
+key; the chain is the stand-in (session_world.py), the storage the caller's
+Kubo API stand-in."""
+from ethernity_cloud_runner_py.ipfs import unixfs_cid
+from ethernity_cloud_runner_py.output_seal import OUTPUT_OBJECT_MAX_BYTES
+from ethernity_cloud_runner_py.session import OBJECT_WAIT_SECONDS
+from session_world import session_world, texts
+from suite2_reference import hexbytes, spec
 
 
-def output_row(signer, seq, cid=CID, payload=PAYLOAD, order=ORDER):
-    sha_hex = hashlib.sha256(payload).hexdigest()
-    sig = signer.sign_message(encode_defunct(text=f"etny-so|{order}|{seq}|{seq}|ok|0|{cid}|{sha_hex}")).signature.hex()
-    return f"v1:{seq}:{order}:{seq}:ok:0:{cid}:{sha_hex}:{sig}"
+def _world(monkeypatch, positions=range(3), served=range(1, 3)):
+    """A started session whose output rows are output-seal.json's at `positions` and whose API serves the
+    objects of the rows at `served`."""
+    os_ = spec("output-seal.json")
+    w = session_world(monkeypatch, spec("session-rows.json"),
+                      spec("capability-record.json")["trustedzoneKey"]["publicKeyPem"],
+                      seed=hexbytes(spec("challenge-blob.json")["vectors"]["resultKey"]["seed"]))
+    w.start()
+    w.rows = [vector for vector in os_["vectors"]["rows"] if vector["position"] in positions]
+    for vector in w.rows:
+        w.output(hexbytes(vector["row"]["row"]), hexbytes(vector["row"]["signature"]))
+    for vector in w.rows:
+        if vector["position"] in served:
+            w.kubo.serve(vector["pointer"]["cid"], vector["storedObject"].encode("ascii"))
+    w.mine()
+    return w
 
 
-class Storage:
-    """Serves `served` for a CID from its `serve_from`-th request on; None,
-    the no-endpoint answer, before that."""
-    def __init__(self, served, serve_from=1):
-        self.served = served
-        self.serve_from = serve_from
-        self.requests = 0
-
-    def get_file_content(self, cid):
-        self.requests += 1
-        return self.served.get(cid) if self.requests >= self.serve_from else None
+def test_a_row_whose_object_is_not_served_waits_with_the_rows_after_it_and_is_given_once_served(monkeypatch):
+    w = _world(monkeypatch)
+    assert w.session.poll_outputs() == [], "row 0 waits, and rows 1 and 2 behind it"
+    w.kubo.serve(w.rows[0]["pointer"]["cid"], w.rows[0]["storedObject"].encode("ascii"))
+    assert [(o["position"], o["data"], o["why"]) for o in w.session.poll_outputs()] == [
+        (vector["position"], vector["plaintext"], None) for vector in w.rows]
 
 
-class Runner:
-    def __init__(self, caller, certificate_pem, storage):
-        self.protocol_contract = type("Contract", (), {"caller": lambda _self: caller})()
-        self.contract = None
-        self.logger = logging.getLogger("test")
-        self.enclave_public_key = certificate_pem
-        self.trustedzone_key_set = None
-        self.network_config = type("Entry", (), {"CHAIN_ID": 80002})
-        self.private_key = "0x" + "11" * 32
-        self._storage = storage
-
-    def storage(self):
-        return self._storage
-
-    def retry_operation(self, fn, *args, **kwargs):
-        return fn()
+def test_an_object_never_served_is_given_as_not_served_object_wait_seconds_of_chain_time_after(monkeypatch):
+    assert OBJECT_WAIT_SECONDS == 600
+    w = _world(monkeypatch)
+    assert w.session.poll_outputs() == []
+    found = w.chain.blocks[-1]["timestamp"]
+    w.mine(found + OBJECT_WAIT_SECONDS - 1 - w.clock.now)
+    assert w.session.poll_outputs() == [], "the wait is counted on the chain's time"
+    w.mine(1)
+    given = w.session.poll_outputs()
+    assert [(o["position"], o["data"], o["why"], o["cid"]) for o in given] == [
+        (0, None, "pointer", w.rows[0]["pointer"]["cid"]), (1, w.rows[1]["plaintext"], None, w.rows[1]["pointer"]["cid"]),
+        (2, w.rows[2]["plaintext"], None, w.rows[2]["pointer"]["cid"])]
+    assert "Session output 0: its object was not served" in texts(w)
 
 
-def session_with(rows, storage, monkeypatch):
-    monkeypatch.setattr(session_module, "decrypt_nacl", lambda key, data: {"success": True, "data": f"reply:{data}"})
-    key, pem = certificate()
-    task = Account.create()
-    rows = [("etny-sw", attestation(key, task.address))] + [(k, v(task)) for k, v in rows]
-    return EthernityCloudSession(Runner(Caller(rows), pem, storage), ORDER)
+def test_an_object_of_no_plaintext_bytes_gives_the_empty_text(monkeypatch):
+    w = _world(monkeypatch, positions=range(2), served=range(2))
+    given = w.session.poll_outputs()
+    assert given[1]["data"] == "" and given[1]["why"] is None
+    assert w.rows[1]["name"] == "empty"
 
 
-def test_a_payload_served_later_is_delivered_on_a_later_poll(monkeypatch):
-    storage = Storage({CID: PAYLOAD}, serve_from=3)
-    session = session_with([("etny-so", lambda t: output_row(t, 0))], storage, monkeypatch)
-    assert session.poll_outputs() == []
-    assert session.poll_outputs() == []
-    assert [m["data"] for m in session.poll_outputs()] == [f"reply:{PAYLOAD.decode()}"]
-    assert session._payload_waits == {}
+def test_bytes_above_the_bound_of_an_object_are_not_taken_as_a_rows_object(monkeypatch):
+    """The API serves bytes above OUTPUT_OBJECT_MAX_BYTES under row 0's CID: the read stops at the bound and
+    the row waits as not served."""
+    w = _world(monkeypatch, positions=range(1), served=())
+    w.kubo.serve(w.rows[0]["pointer"]["cid"], b"0" * (OUTPUT_OBJECT_MAX_BYTES + 1))
+    assert w.session.poll_outputs() == []
+    assert unixfs_cid(w.rows[0]["storedObject"].encode("ascii")) == w.rows[0]["pointer"]["cid"]
 
 
-def test_bytes_that_do_not_hash_to_the_digest_are_read_again(monkeypatch):
-    storage = Storage({CID: b"other bytes"})
-    session = session_with([("etny-so", lambda t: output_row(t, 0))], storage, monkeypatch)
-    assert session.poll_outputs() == []
-    storage.served[CID] = PAYLOAD
-    assert [m["seq"] for m in session.poll_outputs()] == [0]
-
-
-def test_the_rows_behind_a_pending_payload_wait_for_it_in_order(monkeypatch):
-    storage = Storage({CID: PAYLOAD}, serve_from=2)
-    session = session_with([("etny-so", lambda t: output_row(t, 0)), ("etny-so", lambda t: output_row(t, 1))],
-                           storage, monkeypatch)
-    assert session.poll_outputs() == []
-    assert [m["seq"] for m in session.poll_outputs()] == [0, 1]
-
-
-def test_a_payload_that_never_comes_is_given_up_after_the_retry_window(monkeypatch):
-    clock = {"now": 1_000_000.0}
-    monkeypatch.setattr(session_module.time, "time", lambda: clock["now"])
-    other = "bafkreifgxs3pym3dkwr3uuio75l56jooxni3joe7vqcgb7jtjdguhirhle"
-    storage = Storage({CID: PAYLOAD})
-    session = session_with([("etny-so", lambda t: output_row(t, 0, cid=other, payload=b"never")),
-                            ("etny-so", lambda t: output_row(t, 1))], storage, monkeypatch)
-    assert session.poll_outputs() == []
-    clock["now"] += PAYLOAD_RETRY_SECONDS - 1
-    assert session.poll_outputs() == []
-    clock["now"] += 2
-    assert [m["seq"] for m in session.poll_outputs()] == [1]
+def test_an_object_that_does_not_open_is_given_with_the_readers_test_it_fails(monkeypatch):
+    """The result key of another seed: row 0's object fails aead."""
+    os_ = spec("output-seal.json")
+    w = session_world(monkeypatch, spec("session-rows.json"),
+                      spec("capability-record.json")["trustedzoneKey"]["publicKeyPem"], seed=b"\x01" * 32)
+    first = os_["vectors"]["rows"][0]
+    w.start()
+    w.output(hexbytes(first["row"]["row"]), hexbytes(first["row"]["signature"]))
+    w.kubo.serve(first["pointer"]["cid"], first["storedObject"].encode("ascii"))
+    w.mine()
+    [given] = w.session.poll_outputs()
+    assert (given["why"], given["data"], given["ack"]) == ("aead", None, 0)
+    assert "Session output 0: its object does not open (aead)" in texts(w)
