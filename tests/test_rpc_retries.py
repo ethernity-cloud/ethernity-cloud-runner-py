@@ -566,8 +566,8 @@ def test_esr_version_and_esr_nonce_read_again_after_a_read_the_rpc_did_not_serve
         w.chain.mine()
     missed = []
 
-    def unserved(tx):
-        if tx["to"].lower() == runner_world.ADDRESSES["state_registry"].lower():
+    def unserved(method, tx):
+        if method == "eth_call" and tx["to"].lower() == runner_world.ADDRESSES["state_registry"].lower():
             missed.append(tx)
             if len(missed) % 2:
                 raise requests.exceptions.HTTPError("429 Client Error: Too Many Requests for url: RPC")

@@ -19,7 +19,9 @@
 - The reads of the terms at one block (TermsReads): the price, the
   pricing's bounds, the fees, the chain fee and its serving gas, the lowest
   bid of a listed node, the images' records, a pinned node's standing, the
-  parameter set's bound of a file, and the wallet's open requests.
+  parameter set's bound of a file, the wallet's open requests, and the
+  cheapest AVAILABLE offer that covers a request (offer_ask, the reader's
+  cheapestOffer).
 """
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
@@ -46,6 +48,9 @@ MAX_DECLARED = 256
 MAX_EPC_UNITS = 65535
 EPC_UNIT_MIB = 64
 MAX_NEED_WITHOUT_CEILING = 65535
+# The GFLOPS a request that states none needs where its ceiling is none or
+# DEFAULT_NEED_GFLOPS or more (spec matching.md section 4, need).
+DEFAULT_NEED_GFLOPS = 100
 METADATA_MAX_BYTES = 2048
 # A file's bound where the PoX names no PoxMatching or no parameter set
 # stands (verdict-word.json memberRecords.sizeLimit).
@@ -284,6 +289,26 @@ def add_terms(terms: Settings, epc: int, memory: int, bid: int, metadata: List[s
             "newKeys": terms.new_keys}
 
 
+def need_gflops(required: int, ceiling: int) -> int:
+    """The GFLOPS an offer holds at the least to cover a request (spec
+    matching.md section 4, need; the node agent and PoxMatching hold an
+    offer to it): the figure the request states, `required`; where it states
+    none, its `ceiling` where that is 1 to DEFAULT_NEED_GFLOPS - 1, else
+    DEFAULT_NEED_GFLOPS."""
+    if required:
+        return int(required)
+    return int(ceiling) if 0 < int(ceiling) < DEFAULT_NEED_GFLOPS else DEFAULT_NEED_GFLOPS
+
+
+def offer_ask(terms: dict) -> Tuple[tuple, int]:
+    """(ask, ceiling) of add_terms' dict, what the reader's cheapestOffer is
+    asked of offers: the add's resources with the GFLOPS of need_gflops, and
+    the add's ceiling alone (0 for none)."""
+    r = terms["resources"]
+    return ((r["cpu"], r["memGB"], r["storageGB"], r["bandwidthMbps"], r["enclaveGiB"], r["epcUnits"],
+             need_gflops(r["gflops"], terms["maxGflops"])), terms["maxGflops"])
+
+
 def add_arguments(terms: dict, metadata: List[str]) -> tuple:
     """addDORequestV2's arguments in their order, from add_terms' dict and the four strings."""
     r = terms["resources"]
@@ -426,6 +451,26 @@ class TermsReads:
             carry = int(least)
             if done:
                 return None if carry == NO_NODE else carry
+
+    def dp_requests(self, block: int) -> int:
+        """The PoX's count of DP requests (_getDPRequestsCount), every offer
+        ever added."""
+        return int(self.at(block, self.pox.functions._getDPRequestsCount()))
+
+    def cheapest_offer(self, block: int, ask: tuple, max_gflops: int, first: int, last: int,
+                       window: int) -> Optional[Tuple[int, int, int]]:
+        """(id, tip per CU-hour, GFLOPS) of the cheapest AVAILABLE offer among
+        DP requests `first` to `last` - 1 that covers `ask` and whose GFLOPS
+        are at most `max_gflops` (0: any), the reader's cheapestOffer of each
+        window of `window` ids: the lowest tip, between equal tips the lowest
+        id; None where none does."""
+        best = None
+        for start in range(first, last, window):
+            found_id, tip, gflops = self.at(block, self.reader.functions.cheapestOffer(
+                start, min(window, last - start), ask, max_gflops))
+            if int(gflops) and (best is None or (int(tip), int(found_id)) < (best[1], best[0])):
+                best = (int(found_id), int(tip), int(gflops))
+        return best
 
     def ledger_balance(self, block: int, wallet: str) -> int:
         return int(self.at(block, self.pox.functions.balanceOfLedger(wallet)))

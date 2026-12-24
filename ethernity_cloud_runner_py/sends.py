@@ -10,7 +10,8 @@ to its end:
 1. The gas is estimated at the head B. An estimate that reverts is refused
    only where the call reverts at B too (SendRefused with the revert's
    reason); an estimate a replica behind answered says nothing, and it is
-   made again at the next poll.
+   made again at the next poll. Another error the node answers to the
+   estimate is told (ESTIMATE_ANSWERED) and raised: nothing is sent.
 2. The nonce is chosen under a lock of the process for each chain and
    account: the larger of the wallet's pending count and one past the
    highest nonce of a send open there, so the runners of one program on one
@@ -19,7 +20,8 @@ to its end:
 3. A hand-over is not taken where no node received it (every try refused
    untaken: protocolContract.refused_untaken), where the fee ceiling refuses
    the fee (FeeCeilingError), or where a node's answer to the first
-   hand-over names its own refusal (SendRefused). Answers that the nonce is
+   hand-over names its own refusal (SendRefused, told as HANDOVER_REFUSED).
+   Answers that the nonce is
    used or the transaction known (NOT_REFUSED) are no refusal: the node may
    have mined these very bytes. A nonce held in the pool by another program
    of the wallet (NONCE_HELD) is passed over: the call is signed at the next
@@ -78,6 +80,9 @@ UNANSWERED = (requests.exceptions.RequestException, ValueError, BadResponseForma
 T1 = ("The chain has made no block for {s} s (the newest is {n}). Nothing is sent again; the run goes on with "
       "the next block.")
 T2 = "{what}: transaction {hash} has no receipt after {s} s; it is waited for and not sent a second time."
+# What is told of a node's error answer to a send's estimate and to its first hand-over.
+ESTIMATE_ANSWERED = "{what}: the node answered its gas estimate with an error ({message}); nothing was sent."
+HANDOVER_REFUSED = "{what}: the node refused the transaction ({message}); nothing was sent."
 
 
 class Send(NamedTuple):
@@ -192,7 +197,8 @@ class Sender:
         """The gas of `function`: its estimate and GAS_MARGIN on top. An
         estimate that reverts where the call reverts at the head too is
         SendRefused; one whose call does not is made again at the next
-        poll."""
+        poll. Another error the node answers to the estimate is told
+        (ESTIMATE_ANSWERED) and raised as it is: nothing is sent."""
         while True:
             self._ensure_running()
             try:
@@ -206,6 +212,9 @@ class Sender:
                     raise SendRefused(send.what, provider_message(reverted)) from estimated
                 except Exception:
                     pass
+            except Web3RPCError as answered:
+                self.told(ESTIMATE_ANSWERED.format(what=send.what, message=raw_rpc_error_message(answered)))
+                raise
             except (NotHeld,) + UNANSWERED:
                 pass
             self.clock.sleep(POLL_SECONDS)
@@ -305,6 +314,7 @@ class Sender:
                         return False
                     if not first:
                         return True
+                    self.told(HANDOVER_REFUSED.format(what=send.what, message=raw_rpc_error_message(error)))
                     raise SendRefused(send.what, raw_rpc_error_message(error)) from error
             if not first:
                 return True

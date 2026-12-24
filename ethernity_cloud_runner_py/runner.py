@@ -16,12 +16,12 @@ from eth_abi import decode as abi_decode
 from eth_utils import keccak
 from web3.exceptions import ContractLogicError, TransactionNotFound, Web3RPCError
 from web3.logs import DISCARD
-from .errors import (FeeCeilingError, install_web3_friendly_prefix_filter, raw_rpc_error_message, provider_message,
+from .errors import (FeeCeilingError, install_web3_rpc_error_filter, raw_rpc_error_message, provider_message,
                      RunEndedError)
 from .contract.operation.imageRegistryContract import ImageRegistryContract
 from .contract.operation.protocolContract import deployment, protocolContract
 from .contract.abi.keySetAbi import APPROVALS_ABI, POX_APPROVALS_ABI
-from .chain_reads import (ChainReads, Clock, Highest, NotHeld, challenge_of, request_of,
+from .chain_reads import (ChainReads, Clock, Highest, NodeError, NotHeld, challenge_of, request_of,
                           request_strings as request_strings_of)
 from . import request_terms, result_report, stored_result
 from .sends import Send, SendRefused, SendReverted, Sender
@@ -94,6 +94,11 @@ FILE_NOT_SERVED = ("The file {cid} of request {id} is served by no endpoint (the
                    "gateway, the public one): nothing is approved. cancel_request({id}) returns its escrow.")
 TERMINATED = ("Order {order} is terminated: its result counts the hours served, at least one once it started, "
               "and the rest of its escrow returns to your balance inside the PoX with the validators' verdict.")
+# The end of a run whose result's row is terminated (task code 43), and the
+# hours the reader's settlementOf answers where that read answers.
+TERMINATED_END = ("Order {order} was terminated by its data owner: the hours it served are billed, at least one once "
+                  "it started{hours}. settlement({order}) reads what the validators' verdict decides.")
+TERMINATED_HOURS = "; at block {block} the reader's settlementOf answers hoursBilled {hours}"
 MONEY_BACK = ("The unused escrow returns to your balance inside the PoX when the validators judged the order; the "
               "next request draws on it, withdraw() takes it out.")
 # The settlement outcomes of an order (settlementOutcome, settlementOf).
@@ -137,6 +142,19 @@ DEFAULT_ORDER_WAIT_SECONDS = 1800
 CANCEL_AFTER_SECONDS = 60
 # How often the wait for a node is told.
 ORDER_WAIT_TOLD_SECONDS = 60
+# The AVAILABLE offers the wait for a node reads with the PoX's reader
+# (cheapestOffer), at one block: the newest OFFERS_READ DP requests at the
+# most, OFFER_WINDOW a call, when the wait begins and at every OFFERS_EVERY-th
+# line of it after.
+OFFERS_READ = 1024
+OFFER_WINDOW = 256
+OFFERS_EVERY = 10
+# What a line of the wait adds where no AVAILABLE offer covers the request.
+NO_OFFER_WITHIN = (" No AVAILABLE offer {scope} covers it within its ceiling of {ceiling} GFLOPS; the cheapest "
+                   "AVAILABLE offer that covers its resources holds {gflops} GFLOPS.")
+NO_OFFER = " No AVAILABLE offer {scope} covers its resources."
+OFFERS_AT = "at block {block}"
+OFFERS_NEWEST = "among the newest {count:,} offers at block {block}"
 # The time past the order's start time-out its end must lie ahead of the block
 # for the order to be approved: the trustedzones' stop margin and start
 # allowance (result-fields.json v6.run.networks startAllowanceSeconds).
@@ -276,7 +294,7 @@ class EthernityCloudRunner:
         a name the table does not hold, naming the package that serves it
         for a network of the PoX 1.x contracts (enums.network_entry), and for
         contracts of another form."""
-        install_web3_friendly_prefix_filter(suppress_codes=(-32000, -32010))
+        install_web3_rpc_error_filter()
         self.logger = logging.getLogger(__name__)
         self.logger.setLevel(logging.ERROR)  # Default to ERROR; set via set_log_level
         # LOCAL mode: run tasks against the SDK's local test API (`ecld-test
@@ -319,6 +337,10 @@ class EthernityCloudRunner:
         # The count of requests read before the add of the request in hand,
         # from which it is looked for again (_held_to_request).
         self.request_from_id: Optional[int] = None
+        # (request id, ask, ceiling) of the request this runner added last,
+        # what the wait for a node asks the PoX's reader of offers
+        # (request_terms.offer_ask, _offers_note); None before an add.
+        self._offer_ask: Optional[Tuple[int, tuple, int]] = None
         self.order: Optional[Any] = None
         self.order_id: int = -1
         self.script_hash: str = ""
@@ -1178,6 +1200,7 @@ class EthernityCloudRunner:
                 self.do_request = int(logs[0]["args"]["_rowNumber"])
             else:
                 self.do_request = self._request_found(effect_reads, landed, before)
+            self._offer_ask = (self.do_request, *request_terms.offer_ask(terms))
             if run is not None:
                 run.request_hash, run.request_id = landed.transaction_hash, self.do_request
                 run.held.add((self._requests_key(), self.do_request))
@@ -1809,7 +1832,9 @@ class EthernityCloudRunner:
         lock and is its run in progress, as attach_session() is. ValueError
         for neither or both ids and for an order or a request of another
         wallet; RuntimeError (NOT_CONNECTED) on a runner without a protocol
-        contract; RequestError for a request canceled already."""
+        contract; RequestError for a request canceled already;
+        chain_reads.ReadReverted, the PoX's reason, for an id it does not
+        hold."""
         if (order_id is None) == (request_id is None):
             raise ValueError("attach_task takes an order_id or a request_id, one of them")
         if self.contract is None:
@@ -1826,18 +1851,24 @@ class EthernityCloudRunner:
                     self.running = bool(self._sessions)
 
     def _attached(self, order_id: Optional[int], request_id: Optional[int]) -> Optional[Dict[str, Any]]:
-        """attach_task's work in the run it holds."""
+        """attach_task's work in the run it holds. A read of the order or
+        the request that reverts with the PoX's reason ends it
+        (chain_reads.ReadReverted)."""
         pox, reads = self.contract.pox_contract, self._chain()
         wallet = self.signer.address.lower()
-        head = self._polled(reads.head)
-        if order_id is not None:
-            order = self._polled(lambda: reads.call_at(head.number, pox.functions._getOrder(order_id)))
-            request_id, owner = int(order[2]), str(order[0])
-        else:
-            owner = str(self._polled(lambda: reads.call_at(head.number, pox.functions._getDORequest(request_id)))[0])
+
+        def first() -> tuple:
+            """(the head, the request's id, its owner), the head read first."""
+            head = reads.head()
+            if order_id is not None:
+                order = reads.call_at(head.number, pox.functions._getOrder(order_id))
+                return head, int(order[2]), str(order[0])
+            return head, request_id, str(reads.call_at(head.number, pox.functions._getDORequest(request_id))[0])
+
+        head, request_id, owner = self._polled(first, reads)
         if owner.lower() != wallet:
             raise ValueError(f"Request {request_id} is not of this wallet ({self.signer.address}).")
-        strings = self._polled(lambda: request_strings_of(reads, pox, request_id, head.number))
+        strings = self._polled(lambda: request_strings_of(reads, pox, request_id, head.number), reads)
         challenge = challenge_of(strings[0])
         keys = self._found_keys(challenge)
         if keys is None:
@@ -1851,18 +1882,20 @@ class EthernityCloudRunner:
                 raise RequestError(FILE_NOT_SERVED.format(cid=cid, id=request_id), request_id, order_id)
         self.do_request, self.request_keys, self.challenge_ipfs_hash = request_id, keys, challenge
         request = {"challenge_cid": challenge}
-        status = int(self._polled(lambda: reads.call_at(head.number, pox.functions.getDORequestStamp(request_id)))[9])
+        status = int(self._polled(lambda: reads.call_at(head.number, pox.functions.getDORequestStamp(request_id)),
+                                  reads)[9])
         if status == request_terms.REQUEST_CANCELED:
             raise RequestError(f"Request {request_id} is canceled; its escrow is in your balance inside the PoX.",
                                request_id, order_id)
-        booked, booked_id = self._polled(lambda: reads.call_at(head.number, pox.functions.orderOfDORequest(request_id)))
+        booked, booked_id = self._polled(lambda: reads.call_at(head.number, pox.functions.orderOfDORequest(request_id)),
+                                         reads)
         if not booked:
             if not self.check_order_for_task():
                 return None
         else:
             self.order_id = int(booked_id)
-        order_status = int(self._polled(lambda: reads.call_at(
-            self._polled(reads.head).number, pox.functions.getOrderStatus(self.order_id))))
+        order_status = int(self._polled(lambda: reads.call_at(reads.head().number,
+                                                              pox.functions.getOrderStatus(self.order_id)), reads))
         if order_status == request_terms.ORDER_OPEN:
             if self._too_late(reads, self.order_id):
                 self._reject(self.order_id)
@@ -1894,16 +1927,20 @@ class EthernityCloudRunner:
         counts the hours served, at least one once it started (TERMINATED).
         True once terminated, or where it is already. RequestError for an
         order of another wallet or one not PROCESSING, and for a refusal;
-        RuntimeError (NOT_CONNECTED) on a runner without a protocol
+        chain_reads.ReadReverted, the PoX's reason, for an id it does not
+        hold; RuntimeError (NOT_CONNECTED) on a runner without a protocol
         contract."""
         if self.contract is None:
             raise RuntimeError(NOT_CONNECTED.format(call="terminate_order()"))
         pox, reads = self.contract.pox_contract, self._chain()
-        head = self._polled(reads.head)
-        order, status, terminated = self._polled(lambda: (
-            reads.call_at(head.number, pox.functions._getOrder(order_id)),
-            int(reads.call_at(head.number, pox.functions.getOrderStatus(order_id))),
-            int(reads.call_at(head.number, pox.functions.orderTerminatedAt(order_id)))))
+
+        def read() -> tuple:
+            head = reads.head().number
+            return (reads.call_at(head, pox.functions._getOrder(order_id)),
+                    int(reads.call_at(head, pox.functions.getOrderStatus(order_id))),
+                    int(reads.call_at(head, pox.functions.orderTerminatedAt(order_id))))
+
+        order, status, terminated = self._polled(read, reads)
         if str(order[0]).lower() != self.signer.address.lower():
             raise RequestError(f"Order {order_id} is not of this wallet: nothing was sent.", int(order[2]), order_id)
         if terminated:
@@ -1929,14 +1966,19 @@ class EthernityCloudRunner:
         then those a verdict that pays would give, 1 validated, 2
         invalidated, 3 expired, 4 rejected, 5 reclaimed) and the PoX's
         verdictOf (verdict_word, the low 24 bits of the verdict's word, and
-        judged_at, its time; 0 and 0 for none). Nothing is sent."""
+        judged_at, its time; 0 and 0 for none). Nothing is sent.
+        chain_reads.ReadReverted, the contract's reason, where a read of the
+        order reverts with one."""
         if self.contract is None:
             raise RuntimeError(NOT_CONNECTED.format(call="settlement()"))
         terms, reads = self._terms_reads(), self._chain()
-        head = self._polled(reads.head)
-        (hours, work, fees, chain_paid, refund, outcome), (word, judged_at) = self._polled(lambda: (
-            reads.call_at(head.number, terms.reader.functions.settlementOf(order_id)),
-            reads.call_at(head.number, self.contract.pox_contract.functions.verdictOf(order_id))))
+
+        def read() -> tuple:
+            head = reads.head().number
+            return (reads.call_at(head, terms.reader.functions.settlementOf(order_id)),
+                    reads.call_at(head, self.contract.pox_contract.functions.verdictOf(order_id)))
+
+        (hours, work, fees, chain_paid, refund, outcome), (word, judged_at) = self._polled(read, reads)
         return {"order_id": order_id, "hours_billed": int(hours), "work_wei": int(work), "fees_wei": int(fees),
                 "chain_paid_wei": int(chain_paid), "refund_wei": int(refund), "outcome": int(outcome),
                 "outcome_name": OUTCOMES.get(int(outcome), str(outcome)), "verdict_word": int(word),
@@ -1986,19 +2028,23 @@ class EthernityCloudRunner:
         The order's settlement once it is reclaimed or judged. RequestError
         for an order not CLOSED with no outcome, where the end terms set no
         judging time-out, and before its time, naming it; nothing is sent
-        then."""
+        then. chain_reads.ReadReverted, the PoX's reason, for an id it does
+        not hold."""
         if self.contract is None:
             raise RuntimeError(NOT_CONNECTED.format(call="reclaim()"))
         pox, reads = self.contract.pox_contract, self._chain()
+
+        def read() -> tuple:
+            head = reads.head()
+            return (head, int(reads.call_at(head.number, pox.functions.getOrderStatus(order_id))),
+                    int(reads.call_at(head.number, pox.functions.settlementOutcome(order_id))),
+                    reads.call_at(head.number, pox.functions.orderResultAt(order_id)),
+                    reads.call_at(head.number, pox.functions.endTerms()),
+                    self._verdict_held(reads, head.number, order_id))
+
         told = False
         while True:
-            head = self._polled(reads.head)
-            status, outcome, (result_at, _), end_terms, held = self._polled(lambda: (
-                int(reads.call_at(head.number, pox.functions.getOrderStatus(order_id))),
-                int(reads.call_at(head.number, pox.functions.settlementOutcome(order_id))),
-                reads.call_at(head.number, pox.functions.orderResultAt(order_id)),
-                reads.call_at(head.number, pox.functions.endTerms()),
-                self._verdict_held(reads, head.number, order_id)))
+            head, status, outcome, (result_at, _), end_terms, held = self._polled(read, reads)
             if outcome != 0 and told:
                 return self.settlement(order_id)
             if status != request_terms.ORDER_CLOSED or outcome != 0:
@@ -2033,9 +2079,14 @@ class EthernityCloudRunner:
     def _chain(self) -> ChainReads:
         return ChainReads(self.contract.get_provider(), self._clock, self._ended_run)
 
-    def _polled(self, read: callable) -> Any:
+    def _polled(self, read: callable, id_reads: Optional[ChainReads] = None) -> Any:
         """`read()`, made again while the run lives and it fails, every
-        CHAIN_POLL_SECONDS: a wait's read decides nothing when it fails.
+        CHAIN_POLL_SECONDS: a wait's read decides nothing when it fails. A
+        read of an id the caller passed names the ChainReads it reads
+        through (`id_reads`): a call of it that reverts with the contract's
+        reason at a block not below a head they read is the contract's
+        answer and ends the read (chain_reads.ReadReverted). A node's error
+        answer is told with the read it met (chain_reads.NodeError).
         errors.RunEndedError once the run has ended."""
         while True:
             if self._ended_run():
@@ -2044,7 +2095,12 @@ class EthernityCloudRunner:
                 return read()
             except RunEndedError:
                 raise
+            except NodeError as error:
+                self.logger.info(f"{error}; it is made again in {CHAIN_POLL_SECONDS} s.")
             except Exception as error:
+                reverted = None if id_reads is None else id_reads.reverted(error)
+                if reverted is not None:
+                    raise reverted from error
                 self.logger.debug(f"A read of the wait failed ({provider_message(error)}); it is made again")
             self._clock.sleep(CHAIN_POLL_SECONDS)
 
@@ -2063,6 +2119,9 @@ class EthernityCloudRunner:
         (_held_to_request: where its id names another request, the wait
         starts again for the request found again); a cancel a node's
         placement overtook takes the order.
+        Where the runner added the request, each line of the wait adds what
+        the PoX's reader answered of the AVAILABLE offers when the wait
+        began and at every OFFERS_EVERY-th line after (_offers_note).
         True with self.order_id and self.order once an order is placed;
         NoNodeError once the request is cancelled; False where the run
         stopped."""
@@ -2073,6 +2132,7 @@ class EthernityCloudRunner:
             since = int(self._polled(lambda: reads.call_at(
                 reads.head().number, pox.functions.getDORequestStamp(self.do_request)))[6])
         started, told, past = self._clock.monotonic(), self._clock.monotonic(), None
+        note, lines = self._offers_note() or "", 0
         while self.is_running():
             head = self._polled(reads.head)
             booked, order_id = self._polled(lambda: reads.call_at(
@@ -2089,11 +2149,45 @@ class EthernityCloudRunner:
                                           "inside the PoX.", self.do_request, None)
                     continue
             if self._clock.monotonic() - told >= ORDER_WAIT_TOLD_SECONDS:
-                told = self._clock.monotonic()
+                told, lines = self._clock.monotonic(), lines + 1
+                if lines % OFFERS_EVERY == 0:
+                    read = self._offers_note()
+                    note = note if read is None else read
                 self.logger.info(f"Request {self.do_request}: no node has placed an order on it for "
-                                 f"{int((told - started) // 60)} min.")
+                                 f"{int((told - started) // 60)} min.{note}")
             self._clock.sleep(CHAIN_POLL_SECONDS)
         return False
+
+    def _offers_note(self) -> Optional[str]:
+        """What a line of the wait for a node adds of the AVAILABLE offers of
+        the request this runner added last (_offer_ask), read with the PoX's
+        reader (cheapestOffer) at the head, over the newest OFFERS_READ DP
+        requests at the most, OFFER_WINDOW a call: "" where one covers the
+        request's resources within its ceiling; NO_OFFER_WITHIN, naming the
+        ceiling and the GFLOPS of the cheapest that covers its resources
+        under no ceiling; NO_OFFER where none covers them. None where the
+        runner holds no ask of the request in hand, and where a read fails or
+        is refused (told at DEBUG)."""
+        held = self._offer_ask
+        if held is None or held[0] != self.do_request:
+            return None
+        _, ask, ceiling = held
+        try:
+            terms = self._terms_reads()
+            block = terms.reads.head().number
+            count = terms.dp_requests(block)
+            first = max(0, count - OFFERS_READ)
+            if terms.cheapest_offer(block, ask, ceiling, first, count, OFFER_WINDOW) is not None:
+                return ""
+            above = terms.cheapest_offer(block, ask, 0, first, count, OFFER_WINDOW) if ceiling else None
+        except Exception as error:
+            self.logger.debug(f"The offers of request {self.do_request} were not read ({provider_message(error)})")
+            return None
+        scope = (OFFERS_NEWEST.format(count=OFFERS_READ, block=block) if count > OFFERS_READ
+                 else OFFERS_AT.format(block=block))
+        if above is not None:
+            return NO_OFFER_WITHIN.format(scope=scope, ceiling=ceiling, gflops=above[2])
+        return NO_OFFER.format(scope=scope)
 
     def _take_order(self, order_id: int, block: int) -> bool:
         """The order a node placed on the request, read at `block`."""
@@ -2211,26 +2305,33 @@ class EthernityCloudRunner:
         times at most. True once cancelled, or where it is cancelled already.
         RequestError for a request whose order is running (the PoX's
         terminateOrder ends it, not this call) or has ended, and after
-        CANCEL_ATTEMPTS placements; RuntimeError (NOT_CONNECTED) on a runner
-        without a protocol contract. Nothing is sent where the request's
-        state refuses."""
+        CANCEL_ATTEMPTS placements; chain_reads.ReadReverted, the PoX's
+        reason, for an id it does not hold; RuntimeError (NOT_CONNECTED) on
+        a runner without a protocol contract. Nothing is sent where the
+        request's state refuses."""
         if self.contract is None:
             raise RuntimeError(NOT_CONNECTED.format(call="cancel_request()"))
         pox = self.contract.pox_contract
         reads = self._chain()
+
+        def read() -> tuple:
+            """(status, its order's id, the order's status) at one block, the head read first; the order's
+            None for a request CANCELED or AVAILABLE."""
+            head = reads.head().number
+            status = int(reads.call_at(head, pox.functions.getDORequestStamp(request_id))[9])
+            if status in (request_terms.REQUEST_CANCELED, request_terms.REQUEST_AVAILABLE):
+                return status, None, None
+            _, booked_id = reads.call_at(head, pox.functions.orderOfDORequest(request_id))
+            return status, int(booked_id), int(reads.call_at(head, pox.functions.getOrderStatus(booked_id)))
+
         for _ in range(CANCEL_ATTEMPTS):
-            head = self._polled(reads.head)
-            status = int(self._polled(lambda: reads.call_at(
-                head.number, pox.functions.getDORequestStamp(request_id)))[9])
+            status, order_id, order_status = self._polled(read, reads)
             if status == request_terms.REQUEST_CANCELED:
                 return True
             if status == request_terms.REQUEST_AVAILABLE:
                 if self._cancel_available(request_id):
                     return True
                 continue
-            _, order_id = self._polled(lambda: reads.call_at(head.number, pox.functions.orderOfDORequest(request_id)))
-            order_status = int(self._polled(lambda: reads.call_at(head.number,
-                                                                    pox.functions.getOrderStatus(order_id))))
             if order_status == request_terms.ORDER_OPEN:
                 self._reject(int(order_id))
                 continue
@@ -2838,7 +2939,9 @@ class EthernityCloudRunner:
         """The FINISHED event: SUCCESS when the enclave's task code is 0. A
         non-zero code is the task's own failure (an exception in the dApp, a
         checksum mismatch, ...): ERROR, with last_error naming the code and the
-        result kept, since its value carries the enclave's error report."""
+        result kept, since its value carries the enclave's error report. A
+        result whose row is terminated (task code 43) is told as its data
+        owner's termination (_terminated_end)."""
         self.progress = ECEvent.FINISHED
         result = self.result or {}
         if result.get("success"):
@@ -2851,11 +2954,27 @@ class EthernityCloudRunner:
         elif result.get("result_reading") is not None:
             self.last_error = (f"The stored result of order {result.get('order_id')} fails its test "
                                f"{result['result_reading']}: it is not the enclave's result of this order.")
+        elif (result.get("report") or {}).get("row") == "terminated":
+            self.last_error = self._terminated_end(result.get("order_id"))
         else:
             self.last_error = (
                 f"The task failed in the enclave with {result.get('result_task_code')} "
                 f"({result.get('result_task_code_int')}); the result holds its error report.")
         self.logger.error(self.last_error)
+
+    def _terminated_end(self, order_id: int) -> str:
+        """TERMINATED_END of order `order_id`, with the hours billed the
+        reader's settlementOf answers at the head where that read answers
+        (TERMINATED_HOURS), else without them (told at DEBUG)."""
+        hours = ""
+        try:
+            terms, reads = self._terms_reads(), self._chain()
+            block = reads.head().number
+            billed = int(reads.call_at(block, terms.reader.functions.settlementOf(order_id))[0])
+            hours = TERMINATED_HOURS.format(block=block, hours=billed)
+        except Exception as error:
+            self.logger.debug(f"The settlement of order {order_id} was not read ({provider_message(error)})")
+        return TERMINATED_END.format(order=order_id, hours=hours)
 
     def _run_local_attempt(self, code: str) -> None:
         """LOCAL mode: run the task against the ecld-test API, no blockchain.

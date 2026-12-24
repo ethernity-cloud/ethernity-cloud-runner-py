@@ -21,8 +21,10 @@ This module solves it by providing:
 1) `raw_rpc_error_message(e)`: extract the **raw** JSON-RPC error message from a `Web3RPCError`.
 2) A **context manager** `suppress_web3_friendly_prefix()` that temporarily drops the friendly
    line around a specific RPC call (works even when `exc_info` is missing).
-3) An optional **global filter** `install_web3_friendly_prefix_filter(...)` that suppresses the
-   friendly line only for selected error codes when `exc_info` is present.
+3) A **global filter** `install_web3_rpc_error_filter()`, which the runner's constructor
+   installs: the friendly line is a record of level DEBUG, whatever it carries, and reaches
+   no log that is not open to DEBUG. The runner tells each error of its own reads and sends
+   in a line of its own that names the read or the send, the node's message and what follows.
 4) `ECWeb3RPCError`: a subclass that renders only the raw node message when stringified.
 
 Recommended usage
@@ -36,10 +38,6 @@ Recommended usage
 
     msg = raw_rpc_error_message(e)
 
-- Optionally, at process startup (main **and** workers):
-
-    install_web3_friendly_prefix_filter(suppress_codes=(-32000, -32010))
-
 Notes
 -----
 - Multiprocessing: each process has its own logging config; install filters per process.
@@ -48,7 +46,7 @@ Notes
 """
 
 import logging
-from typing import Optional, Iterable
+from typing import Optional
 from web3.exceptions import ContractLogicError, Web3RPCError
 
 __all__ = [
@@ -58,7 +56,7 @@ __all__ = [
     "FeeCeilingError",
     "RunEndedError",
     "suppress_web3_friendly_prefix",
-    "install_web3_friendly_prefix_filter",
+    "install_web3_rpc_error_filter",
 ]
 
 # ---------- Helpers ----------
@@ -155,34 +153,16 @@ class RunEndedError(RuntimeError):
 # ---------- Filter (global) ----------
 
 _PREFIX = "An RPC error was returned by the node"
+_WEB3_LOGGER = "web3.manager.RequestManager"
 
-class _SuppressWeb3FriendlyPrefixByCode(logging.Filter):
-    """
-    Suppress Web3.py’s friendly prefix line for specific error codes.
-    NOTE: This only works when Web3 logs with exc_info containing Web3RPCError.
-    If exc_info is missing (common), this filter won't catch it — use the
-    context manager below to suppress during the critical call.
-    """
-    def __init__(self, suppress_codes: Iterable[int]):
-        super().__init__()
-        self._codes = set(int(c) for c in suppress_codes)
 
-    def _extract_code(self, exc: Optional[BaseException]):
-        if isinstance(exc, Web3RPCError):
-            # Prefer rpc_response.error.code
-            try:
-                resp = getattr(exc, "rpc_response", {}) or {}
-                err = resp.get("error", {}) or {}
-                if "code" in err:
-                    return err["code"]
-            except Exception:
-                pass
-            # Fallback
-            return getattr(exc, "code", None)
-        return None
+class _Web3RpcErrorAtDebug(logging.Filter):
+    """Web3.py's friendly line, whatever it carries, as a record of level
+    DEBUG: it passes only where its logger is open to DEBUG. Every other
+    record passes as it is."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if record.name != "web3.manager.RequestManager":
+        if record.name != _WEB3_LOGGER:
             return True
         try:
             msg = record.getMessage()
@@ -190,23 +170,16 @@ class _SuppressWeb3FriendlyPrefixByCode(logging.Filter):
             return True
         if not (isinstance(msg, str) and msg.startswith(_PREFIX)):
             return True
-
-        exc = record.exc_info[1] if record.exc_info else None
-        code = self._extract_code(exc)
-        if code in self._codes:
-            return False  # drop only for selected codes
-        return True
+        record.levelno, record.levelname = logging.DEBUG, logging.getLevelName(logging.DEBUG)
+        return logging.getLogger(_WEB3_LOGGER).isEnabledFor(logging.DEBUG)
 
 
-def install_web3_friendly_prefix_filter(suppress_codes: Iterable[int] = (-32000, -32010)) -> None:
-    """
-    Attach a best-effort filter to 'web3.manager.RequestManager' to hide the friendly line
-    for specific JSON-RPC codes. Call this in EVERY PROCESS (main & workers).
-    """
-    logger = logging.getLogger("web3.manager.RequestManager")
-    # Avoid duplicates
-    if not any(isinstance(f, _SuppressWeb3FriendlyPrefixByCode) for f in logger.filters):
-        logger.addFilter(_SuppressWeb3FriendlyPrefixByCode(suppress_codes))
+def install_web3_rpc_error_filter() -> None:
+    """Attaches _Web3RpcErrorAtDebug to 'web3.manager.RequestManager', once
+    a process."""
+    logger = logging.getLogger(_WEB3_LOGGER)
+    if not any(isinstance(f, _Web3RpcErrorAtDebug) for f in logger.filters):
+        logger.addFilter(_Web3RpcErrorAtDebug())
 
 
 # ---------- Context manager (works 100% of the time) ----------

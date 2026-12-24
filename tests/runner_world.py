@@ -42,7 +42,7 @@ def world(monkeypatch, matching=True, balance=10 ** 22, allowance=0, base_fee=No
     pox = chain.deploy(POX, Pox(TOKEN, named))
     pox.escrow_wei = None
     pricing = chain.deploy(ADDRESSES["pricing"], Pricing())
-    reader = chain.deploy(ADDRESSES["reader"], Reader(pricing))
+    reader = chain.deploy(ADDRESSES["reader"], Reader(pricing, pox=POX))
     match = chain.deploy(ADDRESSES["matching"], Matching(ADDRESSES["match_reader"])) if matching else None
     match_reader = chain.deploy(ADDRESSES["match_reader"], MatchReader()) if matching else None
     registry = chain.deploy(ADDRESSES["image_registry"], Registry())

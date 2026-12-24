@@ -48,6 +48,11 @@ def signature_of(fragment):
     return f"{fragment['name']}({','.join(type_of(p) for p in fragment['inputs'])})"
 
 
+def rpc_error(message, code=-32000):
+    """A node's JSON-RPC error answer that is no revert."""
+    return {"jsonrpc": "2.0", "id": 1, "error": {"code": code, "message": message}}
+
+
 class Clock:
     """The test's steady clock: monotonic() is `now`, and sleep(s) moves it
     and calls each of `waits` with the new time."""
@@ -133,7 +138,8 @@ class Chain:
         self.served = []
         # The contract each eth_call was made of, its address in lower case, in order.
         self.called = []
-        # Each is called with an eth_call's transaction before it is answered; what it raises the node raises.
+        # Each is called with the method and the transaction of an eth_call or an eth_estimateGas before it is
+        # answered: what it raises the node raises, and an answer it returns (rpc_error) is the node's.
         self.call_hooks = []
         self.sent = []
         # Each is called with the transaction's hash and the count of its hand-overs before it is taken; it
@@ -376,8 +382,10 @@ class StandInProvider(BaseProvider):
             tx = params[0]
             if method == "eth_call":
                 chain.called.append(tx["to"].lower())
-                for hook in list(chain.call_hooks):
-                    hook(tx)
+            for hook in list(chain.call_hooks):
+                answer = hook(method, tx)
+                if answer is not None:
+                    return answer
             data = bytes.fromhex((tx.get("data") or tx.get("input"))[2:])
             sender = (tx.get("from") or "0x" + "00" * 20).lower()
             try:
@@ -504,6 +512,16 @@ class Pox:
         self.verdicts = {}
         # Each order's gasPriceCapWei (orderTerms' fourth value).
         self.gas_cap = 2_000_000
+        # The DP requests, by id: each offer's resources (the struct Resources), its tip per CU-hour and
+        # whether it is AVAILABLE.
+        self.offers = []
+
+    def offer(self, resources, tip=10 ** 15, available=True):
+        """A node's offer, the next DP request."""
+        self.offers.append({"resources": tuple(resources), "tip": tip, "available": available})
+
+    def _getDPRequestsCount(self, context):
+        return [len(self.offers)]
 
     def NETWORK_FEE_PERCENT(self, context):
         return [self.network_fee]
@@ -868,13 +886,31 @@ class Pricing:
 
 
 class Reader:
-    """The reader's quote(): the price per CU-hour `price`."""
+    """The reader's quote(): the price per CU-hour `price`; cheapestOffer over the offers of the PoX at `pox`."""
 
-    def __init__(self, pricing, price=10 ** 18):
+    def __init__(self, pricing, price=10 ** 18, pox=None):
         self.pricing = pricing
         self.price = price
+        self.pox = pox
         # settlementOf by order: hoursBilled, workWei, feesWei, chainPaidWei, refundWei, outcome.
         self.settlements = {}
+
+    def cheapestOffer(self, context, from_id, count, ask, max_gflops):
+        """Among DP requests from_id to from_id + count - 1 (or the last), the AVAILABLE one whose every
+        resource is at least the ask's (0 for no bound) and whose GFLOPS are at most max_gflops (0: any), with
+        the lowest tip, between equal tips the lowest id: (id, tip, gflops), (0, 0, 0) where none is."""
+        offers = context.models[self.pox.lower()].offers
+        best = (0, 0, 0)
+        for offer_id in range(from_id, min(from_id + count, len(offers))):
+            offer = offers[offer_id]
+            resources = offer["resources"]
+            if not offer["available"] or any(have < want for have, want in zip(resources, ask)):
+                continue
+            if max_gflops and resources[6] > max_gflops:
+                continue
+            if best[2] == 0 or offer["tip"] < best[1]:
+                best = (offer_id, offer["tip"], resources[6])
+        return list(best)
 
     def quote(self, context):
         return [self.price, 10 ** 18, 2_000_000, 0, 0, 0, 1, tuple(self.pricing.values)]

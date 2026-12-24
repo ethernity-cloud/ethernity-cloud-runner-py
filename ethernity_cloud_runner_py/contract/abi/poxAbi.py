@@ -83,6 +83,7 @@ POX_ABI = [
                                ("judgingSeconds", "uint32"), ("unbondSeconds", "uint32"),
                                ("graceSeconds", "uint32")]),
     _function("_getDORequestsCount", [], [("_length", "uint256")]),
+    _function("_getDPRequestsCount", [], [("_length", "uint256")]),
     _function("_getDORequest", [("_requestListItem", "uint256")],
               [("downer", "address"), ("cpuRequest", "uint8"), ("memoryRequest", "uint8"),
                ("storageRequest", "uint8"), ("bandwidthRequest", "uint8"), ("duration", "uint16"),
@@ -182,6 +183,9 @@ READER_ABI = [
     _function("settlementOf", _ORDER, [("hoursBilled", "uint16"), ("workWei", "uint256"), ("feesWei", "uint256"),
                                        ("chainPaidWei", "uint256"), ("refundWei", "uint256"),
                                        ("outcome", "uint8")]),
+    _function("cheapestOffer", [("fromId", "uint256"), ("count", "uint256"), ("ask", RESOURCES),
+                                ("maxGflops", "uint32")],
+              [("id", "uint256"), ("tipPerCuHourWei", "uint256"), ("gflops", "uint32")]),
 ]
 
 MATCHING_ABI = [
