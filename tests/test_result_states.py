@@ -92,6 +92,28 @@ def test_the_registry_at_the_overtaking_save_gives_the_overtaken_entry_as_refuse
         assert caplog.messages.count(told) == 1
 
 
+@pytest.mark.parametrize("name, refused, standing", [
+    ("other-order-first", False, SAVED), ("overtaken", True, REFUSED), ("overtaken", False, UNSAVED),
+    ("made-on-the-overtaken", True, REFUSED), ("made-on-the-overtaken", False, UNSAVED),
+    ("after-reading-again", False, SAVED)])
+def test_each_step_of_the_refused_sequence_stated_by_a_result(monkeypatch, name, refused, standing):
+    """The registry at the step's `after`, from version 4 with before.cid through the saves that landed; the
+    result states the step's record, with the row of a CommitRefused of its order where `refused`."""
+    step = STEPS[name]
+    history = [cidv1_raw(b"v1"), cidv1_raw(b"v2"), cidv1_raw(b"v3"), STEPS["other-order-first"]["before"]["cid"],
+               STEPS["other-order-first"]["record"]["cid"]]
+    if step["after"]["version"] == 6:
+        history.append(STEPS["after-reading-again"]["record"]["cid"])
+    assert (len(history), history[-1]) == (step["after"]["version"], step["after"]["cid"])
+    during = [lambda w: commit_refused(w.chain, POX, 0, WALLET, "counter", 2)] if refused else []
+    w, result = _result(monkeypatch, [_entry(step)], before=[lambda w: _commits(w, history)], during=during)
+    [item] = result["result_states"]
+    assert (item["standing"], item["registry_version"], item["registry_cid"]) == (
+        standing, step["after"]["version"], step["after"]["cid"]), name
+    assert item["refused_rows"] == ([2] if refused else [])
+    assert (_cached(w) is not None) == (standing == SAVED)
+
+
 def test_an_entry_the_registry_holds_is_saved_and_cached(monkeypatch):
     """The registry at version 6 with the save of after-reading-again: the entry stating it is SAVED and
     cached, its state the program's word."""
