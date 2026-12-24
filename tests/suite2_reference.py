@@ -15,7 +15,9 @@ are read from pox-smart-contract-litvm spec/ at SPEC_COMMIT
   randomness over mlkem_reference (FIPS 203 in pure Python, a byte copy of
   etny-pynithy ca1e78d v3/build/trustedzone/test/mlkem_reference.py), and
   GivenKem, the runner's KEM interface answering a given encapsulation, so a
-  vector's envelope is sealed again by the runner's code.
+  vector's envelope is sealed again by the runner's code;
+  encapsulate_xwing(public_key, randomness) the same for MLKEM768-X25519, so
+  a vector's output object is sealed again from its randomness.
 - open_envelope: an enclave's opening of an ECE2 envelope the runner seals;
   seal_result: a trustedzone's seal of an order's result to the result key.
 """
@@ -44,12 +46,12 @@ def hexbytes(text: str) -> bytes:
 
 
 def labelled_bytes(label: str, count: int) -> bytes:
-    out = b""
-    block = keccak(text=label)
-    while len(out) < count:
-        out += block
+    blocks, block, held = [], keccak(text=label), 0
+    while held < count:
+        blocks.append(block)
+        held += len(block)
         block = keccak(block)
-    return out[:count]
+    return b"".join(blocks)[:count]
 
 
 class HybridPrivateKey(NamedTuple):
@@ -100,6 +102,19 @@ def encapsulate_hybrid(public_key: bytes, randomness: bytes):
                                                                                        recipient_point))
     return (pq_ciphertext + sender_point,
             hashlib.sha3_256(pq_secret + ecdh_x + sender_point + recipient_point + b"MLKEM1024-P384").digest())
+
+
+def encapsulate_xwing(public_key: bytes, randomness: bytes):
+    """(enc, shared secret) of MLKEM768-X25519 to the 1,216-byte
+    `public_key` with the 64 bytes `randomness`: the ML-KEM part's 32
+    (mlkem_reference), then the X25519 private key's 32."""
+    recipient = bytes(public_key[1184:])
+    pq_secret, pq_ciphertext = mlkem_reference.encaps(768, bytes(public_key[:1184]), randomness[:32])
+    ephemeral = x25519.X25519PrivateKey.from_private_bytes(bytes(randomness[32:64]))
+    share = ephemeral.public_key().public_bytes_raw()
+    x_secret = ephemeral.exchange(x25519.X25519PublicKey.from_public_bytes(recipient))
+    return (pq_ciphertext + share,
+            hashlib.sha3_256(pq_secret + x_secret + share + recipient + bytes.fromhex("5c2e2f2f5e5c")).digest())
 
 
 class GivenKem:

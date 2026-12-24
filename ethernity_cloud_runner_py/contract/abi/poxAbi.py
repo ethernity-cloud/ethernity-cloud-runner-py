@@ -159,6 +159,13 @@ POX_ABI = [
     _event("OrderReclaimed", [("orderId", "uint256", True), ("refundWei", "uint256", False)]),
     _event("CommitRefused", [("orderId", "uint256", True), ("enclave", "address", True), ("key", "bytes32", True),
                              ("position", "uint32", False)]),
+    _event("SessionStarted", [("orderId", "uint256", True), ("taskWallet", "address", False),
+                              ("attestation", "bytes", False)]),
+    _event("OutputRow", [("orderId", "uint256", True), ("position", "uint32", False),
+                         ("previousBlock", "uint64", False), ("previousHead", "bytes32", False), ("row", "bytes", False),
+                         ("signature", "bytes", False)]),
+    _event("InputRow", [("orderId", "uint256", True), ("position", "uint32", False), ("previousBlock", "uint64", False),
+                        ("previousHead", "bytes32", False), ("row", "bytes", False)]),
 ]
 
 TOKEN_ABI = [
@@ -222,6 +229,8 @@ REGISTRY_ABI = [
     _function("getTrustedZoneImageSession", _HASH, [("", "string")]),
     _function("getLatestImageVersionPublicKey", _IMAGE, _LATEST),
     _function("getLatestTrustedZoneImageCertPublicKey", _IMAGE, _LATEST),
+    _function("trustedZoneVersionsHash", [("", "string"), ("", "string"), ("", "uint256")], [("", "string")]),
+    _function("getTrustedZoneImageCertPublicKey", _HASH, [("", "string")]),
 ]
 
 STATE_REGISTRY_ABI = [

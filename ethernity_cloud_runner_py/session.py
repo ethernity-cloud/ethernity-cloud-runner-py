@@ -42,6 +42,7 @@ from eth_account import Account
 from eth_account.messages import encode_defunct
 
 from .crypto import decrypt_nacl, verify_certificate_signature
+from .enums import task_status_name
 from .ipfs import INTAKE_NOT_NAMED, owner_signature_message
 from .request_strings import raw_cid_digest
 from .rpc import read_again
@@ -74,20 +75,54 @@ SESSION_STATUS_NAMES = {
     7: "transfer-forced",
 }
 
-# Codes carried by 'error' output rows (msg["code"]): task codes for payload
-# failures (5 = no ___etny_on_input___ handler defined, 1 = handler raised)
-# and session notices 50-54 (malformed row, out-of-order seq, undecryptable
-# input, securelock build without session support, a predecessor's cut input
-# the successor could not replay). 0 for ok/late rows.
+# The names of the code of an error row by the notices' table
+# (spec/output-seal.json notices.table: 5 a payload with no input handler, 7
+# an input that begins with a reserved prefix, 50 a row outside the layouts,
+# 51 an input whose seq is not the next, 52 an input that does not open, 53 a
+# securelock without sessions, 54 a replay not served, 61 an output above
+# the bound of what the trustedzone takes back; writer.outsideCode
+# 4,294,967,295, a step whose envelope is outside its form); every other
+# code is a step's task code, named by the task codes' table, 33 by the text
+# of an input the session ended before the program answered (handover.json
+# texts.notAnswered). Both SDKs' securelocks also answer an input that is no
+# UTF-8 under 7; the output's text tells the two apart.
 SESSION_ERROR_CODE_NAMES = {
-    1: "handler-error",
     5: "handler-not-defined",
+    7: "input-reserved-prefix",
+    33: "not answered before the session ended",
     50: "input-malformed",
     51: "input-out-of-order",
     52: "input-undecryptable",
     53: "unsupported-securelock",
     54: "session-replay-unavailable",
+    61: "output-too-large",
+    4294967295: "output-malformed",
 }
+
+# The text of the notice of a program that ended before its session opened,
+# whose code is the program's: a reader tells it by its row's bytes 47 to
+# 78, the SHA-256 of this text (spec/output-seal.json notices.programEnded).
+PROGRAM_ENDED_TEXT = "SESSION_PROGRAM_ENDED: the program ended before its session opened; its code is this row's."
+PROGRAM_ENDED_SHA256 = hashlib.sha256(PROGRAM_ENDED_TEXT.encode("utf-8")).digest()
+
+
+def program_ended(read) -> bool:
+    """Whether the row read `read` (session_rows.read_output_row) is the
+    notice of a program that ended before its session opened: an error row
+    whose bytes 47 to 78 are PROGRAM_ENDED_TEXT's SHA-256."""
+    return read.status == "error" and bytes(read.sha256) == PROGRAM_ENDED_SHA256
+
+
+def session_code_name(read) -> Optional[str]:
+    """The name of the code of an error row read `read`: program-ended for
+    the notice of a program that ended before its session opened, else by
+    SESSION_ERROR_CODE_NAMES, else by the task codes' table
+    (enums.task_status_name); None for a row of another status."""
+    if read.status != "error":
+        return None
+    if program_ended(read):
+        return "program-ended"
+    return SESSION_ERROR_CODE_NAMES.get(read.code) or task_status_name(read.code)
 
 
 class SessionError(Exception):
