@@ -784,6 +784,11 @@ class Pox:
         o["started_at"], o["start_block"], o["task_wallet"] = context.timestamp, context.number, task_wallet
         return []
 
+    def refuse_commit(self, context, order_id, enclave, key, position):
+        """A record of output row `position` of the order that the registry refused: CommitRefused."""
+        context.emit("CommitRefused", [order_id, enclave, bytes(key), position])
+        return []
+
     def post_result(self, context, order_id, stored):
         """The node's _addResultToOrderV2: the order CLOSED with the result's time, block and digest, and
         OrderResult logging the stored result's bytes."""
@@ -1025,6 +1030,13 @@ def state_commit(chain, registry_address, wallet, key, cid):
     """A commit of `cid` under the key of text `key` of `wallet` that the registry takes in the next block."""
     kind, digest = cid_pointer(cid)
     chain.actions.append((registry_address, "0x" + "00" * 20, "commit", (wallet, keccak(text=key), kind, digest)))
+
+
+def commit_refused(chain, pox_address, order_id, wallet, key, position):
+    """The PoX's CommitRefused of a record of `wallet` and the key of text `key` in output row `position` of
+    `order_id`, in the next block."""
+    chain.actions.append((pox_address, "0x" + "00" * 20, "refuse_commit",
+                          (order_id, wallet, keccak(text=key), position)))
 
 
 def node_place(chain, pox_address, node, request_id):

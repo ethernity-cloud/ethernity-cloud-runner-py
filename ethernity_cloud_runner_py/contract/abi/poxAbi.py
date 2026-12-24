@@ -156,6 +156,8 @@ POX_ABI = [
     _event("OrderNoticed", [("orderId", "uint256", True), ("sender", "address", True)]),
     _event("OrderExpired", [("orderId", "uint256", True), ("refundWei", "uint256", False)]),
     _event("OrderReclaimed", [("orderId", "uint256", True), ("refundWei", "uint256", False)]),
+    _event("CommitRefused", [("orderId", "uint256", True), ("enclave", "address", True), ("key", "bytes32", True),
+                             ("position", "uint32", False)]),
 ]
 
 TOKEN_ABI = [

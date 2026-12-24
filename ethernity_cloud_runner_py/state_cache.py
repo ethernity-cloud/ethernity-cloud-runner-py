@@ -20,10 +20,11 @@ the typed view a whole-number literal is its int where it holds at most
 INT_TEXT_DIGITS digits, counted before it is converted, and stands as its
 text where it holds more.
 
-`StateCache` stores the ESR state carried by result envelopes, keyed by
-(network, enclave wallet, state key). The runner auto-populates it from every result
-and gates reads behind a free on-chain check (`getState` eth_call): while the
-cached version is current, a read costs zero orders and zero gas.
+`StateCache` stores the states result envelopes carry, keyed by (network,
+state registry, enclave wallet, state key). The runner caches a state of a
+result where the chain holds it (result_states: SAVED), and serves it again
+after a free check of the registry (`getState` eth_call): while the cached
+state is current, a read costs zero orders and zero gas.
 """
 
 import base64
@@ -170,20 +171,22 @@ def parse_result_envelope(raw, order_id: Optional[int] = None, challenge: Option
 
 
 class StateCache:
-    """Pluggable (network, enclave wallet, key) -> state cache.
+    """Pluggable (network, state registry, enclave wallet, key) -> state
+    cache.
 
     Default backend is an in-memory dict; pass `file=` for JSON persistence
     across restarts, or `backend=` with any dict-like object implementing
     __getitem__/__setitem__/__delitem__/__contains__ (plus .keys()) to plug in
     custom storage.
 
-    get, set and invalidate take the network an entry belongs to as
-    `network`, and an entry set under one network is found under no other:
-    the state registry each network's PoX names holds its own state for a
-    wallet and a key. The runner passes its network's key, <network>_<type>
-    in lower case (EthernityCloudRunner._state_network). The backend's key is
-    "<network>|<wallet in lower case>|<key>"; without `network` it is
-    "<wallet in lower case>|<key>", which the runner neither reads nor writes.
+    get, set and invalidate take the network and the state registry an entry
+    belongs to, and an entry set under one network or one registry is found
+    under no other: the state registry each network's PoX names holds its
+    own state for a wallet and a key. The runner passes its network's key,
+    <network>_<type> in lower case (EthernityCloudRunner._state_network), and
+    the address of the registry, the empty text in LOCAL mode, which reads no
+    registry. The backend's key is "<network>|<registry in lower
+    case>|<wallet in lower case>|<key>".
     """
 
     def __init__(self, backend=None, file=None):
@@ -199,9 +202,8 @@ class StateCache:
                 self._backend = {}
 
     @staticmethod
-    def _k(wallet, key, network=None):
-        entry = f"{(wallet or '').lower()}|{key}"
-        return f"{network}|{entry}" if network else entry
+    def _k(network, registry, wallet, key):
+        return f"{network}|{(registry or '').lower()}|{(wallet or '').lower()}|{key}"
 
     def _persist(self):
         if not self._file:
@@ -214,31 +216,31 @@ class StateCache:
         except Exception:
             pass
 
-    def get(self, wallet, key, network=None):
-        k = self._k(wallet, key, network)
+    def get(self, network, registry, wallet, key):
+        k = self._k(network, registry, wallet, key)
         with self._lock:
             entry = self._backend.get(k) if hasattr(self._backend, "get") \
                 else (self._backend[k] if k in self._backend else None)
             return dict(entry) if entry else None
 
-    def set(self, wallet, key, state, version, cid, network=None):
+    def set(self, network, registry, wallet, key, state, version, cid):
         entry = {
             "state": state,
             "version": int(version),
             "cid": cid,
             "wallet": wallet,
+            "network": network,
+            "registry": registry,
             "savedAt": int(time.time()),
         }
-        if network:
-            entry["network"] = network
         with self._lock:
-            self._backend[self._k(wallet, key, network)] = entry
+            self._backend[self._k(network, registry, wallet, key)] = entry
             self._persist()
 
-    def invalidate(self, wallet, key, network=None):
+    def invalidate(self, network, registry, wallet, key):
         with self._lock:
             try:
-                del self._backend[self._k(wallet, key, network)]
+                del self._backend[self._k(network, registry, wallet, key)]
             except KeyError:
                 pass
             self._persist()

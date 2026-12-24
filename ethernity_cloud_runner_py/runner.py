@@ -6,7 +6,7 @@ import weakref
 from contextlib import contextmanager
 from queue import Empty, Queue
 from types import SimpleNamespace
-from typing import List, Optional, Dict, Any, Tuple
+from typing import Callable, List, Optional, Dict, Any, Tuple
 import requests
 from eth_account import Account
 from eth_account.messages import encode_defunct
@@ -28,7 +28,9 @@ from .sends import Send, SendRefused, SendReverted, Sender
 from .key_sets import ChainKeySetReads, KeySet, runner_key_set
 from .rpc import read_again, rpc_answers
 from .state_cache import StateCache, parse_result_envelope
-from .state_registry import StateRegistry, registry_address
+from .state_registry import NoStateRegistry, State, StateRegistry, key_hash, registry_address
+from .result_states import (MAX_ENTRIES, REFUSED, REPLACED, SAVED, entry_refusal, standing_of,
+                            wallet_refusal)
 from . import suite2_envelope
 from .challenge_blob import challenge_line, make_blob
 from .crypto import sha256
@@ -102,6 +104,23 @@ EXPIRED = ("Order {order} has expired: it ended without a result, and its escrow
            "and the expiry, is in the balance inside the PoX{refund}.")
 RESENT_UNCOVERED = ("The task is sent again as a new request with an escrow of its own before the first order's "
                     "comes back with the validators' verdict, and the wallet does not cover it")
+# What is told of a result's states that do not stand as it gives them
+# (result_states; EthernityCloudRunner._hold_states), each once.
+STATE_REPLACED = ("Order {order}: the state of key {key!r} at version {version} stood on the chain, and a later save "
+                  "of the key took its place: the state registry holds version {held}.")
+STATE_REFUSED = ("Order {order}: the save of key {key!r} at version {version} did not stand: the PoX passed it over "
+                 "(CommitRefused, output row {rows}), and the state registry holds version {held}.")
+STATE_UNSAVED = ("Order {order}: the state of key {key!r} the result gives at version {version} is not the state "
+                 "registry's, which holds version {held}.")
+STATE_WALKED = " The key's chain was read back {walked} commits, to version {lowest}."
+NO_STATE = "Order {order}: the result's esr entry {index} is no state ({why}): it is given as the program wrote it."
+ESR_NO_STATE = ("Order {order}: the result's esr names no state ({why}): its entries are given as the program wrote "
+                "them.")
+PAST_ENTRIES = "it is past the entries held to the chain"
+STATES_PAST = ("Order {order}: the result names {count} esr entries; the first {held} are held to the chain, and "
+               "the rest are given as the program wrote them, with no standing.")
+STATES_UNREAD = "Order {order}: {refusal} The states the result names are given with no standing."
+LOCAL_STATES = "LOCAL mode reads no chain"
 # The readings of a stored result under which its signer and its tag stand,
 # and its result.txt is read.
 TEXT_READ = (None, "fields", stored_result.NO_CODE)
@@ -1187,9 +1206,9 @@ class EthernityCloudRunner:
 
         Keeps `value` as the legacy STRING view so string-treating dApps work
         against both old and new enclaves, and adds the typed accessors:
-        result_type / result_data / result_esr / result_raw. When the state
-        cache is enabled, every envelope's esr entries refresh it, under the
-        runner's network (_state_network)."""
+        result_type / result_data / result_esr / result_raw. The esr's
+        wallet, where it is 0x and 40 hex digits, is kept as the wallet of
+        the run's securelock (esr_version, esr_read without a wallet)."""
         parsed = parse_result_envelope(result.get("value"), *(binding or (None, None)))
         result["value"] = parsed["legacy"]
         result["result_type"] = parsed["type"]
@@ -1200,21 +1219,128 @@ class EthernityCloudRunner:
         result["result"] = parsed["data"]
         result["result_esr"] = parsed["esr"]
         result["result_raw"] = parsed["raw"]
-        esr = parsed["esr"]
-        if isinstance(esr, dict) and esr.get("wallet"):
+        if wallet_refusal(parsed["esr"]) is None and self.securelock_enclave:
+            self._esr_wallet_memo[self.securelock_enclave] = parsed["esr"]["wallet"]
+        return result
+
+    @staticmethod
+    def _state_item(entry: Any) -> Dict[str, Any]:
+        """The item of result_states of an esr entry, with no standing: its
+        key, version and cid as the result holds them."""
+        held = entry if isinstance(entry, dict) else {}
+        return {"key": held.get("key"), "version": held.get("version"), "cid": held.get("cid"), "standing": None,
+                "registry_version": None, "registry_cid": None, "refused_rows": [], "why": None}
+
+    def _local_states(self, result: Dict[str, Any]) -> Dict[str, Any]:
+        """result_states of a result of the local test API: each entry with
+        no standing (LOCAL_STATES); each entry that is a state and holds a
+        state is cached as the result states it, under the local network's
+        key and no registry."""
+        esr = result.get("result_esr")
+        entries = esr.get("entries") if isinstance(esr, dict) else None
+        items = []
+        cache = self._get_state_cache()
+        for entry in entries if isinstance(entries, list) else []:
+            items.append(dict(self._state_item(entry), why=LOCAL_STATES))
+            if (cache is not None and wallet_refusal(esr) is None and entry_refusal(entry) is None
+                    and "state" in entry):
+                cache.set(self._state_network(), "", esr["wallet"], entry["key"], entry["state"], entry["version"],
+                          entry["cid"])
+        result["result_states"] = items
+        return result
+
+    def _refused_rows(self, order_id: int, wallet: str, start_block: int, result_block: int
+                      ) -> Callable[[str], List[int]]:
+        """(key) -> the output rows, in their order, of order `order_id`
+        whose CommitRefused names `wallet` and the key: the logs of the order
+        and the wallet (the event's first two indexed topics) from the
+        session's start block to the result's block, in queries of at most
+        GET_LOGS_MAX_BLOCKS blocks, read when the first key is asked for and
+        kept; none where the session never started, before which no row of
+        the order lands."""
+        found: Optional[Dict[bytes, List[int]]] = None
+
+        def rows(key: str) -> List[int]:
+            nonlocal found
+            if found is None:
+                logs: Dict[bytes, List[int]] = {}
+                event = self.contract.pox_contract.events.CommitRefused
+                filters = {"orderId": order_id, "enclave": Web3.to_checksum_address(wallet)}
+                for low in range(start_block, result_block + 1, GET_LOGS_MAX_BLOCKS) if start_block else ():
+                    high = min(low + GET_LOGS_MAX_BLOCKS - 1, result_block)
+                    for log in event.get_logs(from_block=low, to_block=high, argument_filters=filters):
+                        logs.setdefault(bytes(log["args"]["key"]), []).append(int(log["args"]["position"]))
+                found = logs
+            return sorted(found.get(key_hash(key), []))
+
+        return rows
+
+    def _hold_states(self, reads: ChainReads, order_id: int, head: int, result_block: int,
+                     result: Dict[str, Any]) -> Dict[str, Any]:
+        """result_states of the result of order `order_id` whose block is
+        `result_block`, the registry read at `head` (result_states): an item
+        for each esr entry, in their order, its key, version and cid as the
+        result holds them, its standing (None for an entry that is no state,
+        past the first MAX_ENTRIES, of an esr whose wallet keys no state, or
+        of a PoX that names no state registry, "why" saying which), the
+        registry's version and cid of its key at `head`, and the output rows
+        of a REFUSED entry. Each entry not SAVED is told once
+        (STATE_REPLACED, STATE_REFUSED, STATE_UNSAVED, NO_STATE; ESR_NO_STATE,
+        STATES_PAST and STATES_UNREAD once a result); each SAVED entry that
+        holds a state enters the cache under the runner's network, the
+        registry, the wallet and the key."""
+        esr = result.get("result_esr")
+        entries = esr.get("entries") if isinstance(esr, dict) else None
+        if not isinstance(entries, list):
+            result["result_states"] = []
+            return result
+        wallet_why = wallet_refusal(esr)
+        registry, unread = None, None
+        try:
+            registry = self._state_registry("get_result_from_order()")
+        except NoStateRegistry as refused:
+            unread = str(refused)
+        items = [self._state_item(entry) for entry in entries]
+        if len(entries) > MAX_ENTRIES:
+            self.logger.warning(STATES_PAST.format(order=order_id, count=len(entries), held=MAX_ENTRIES))
+        if wallet_why is not None and entries:
+            self.logger.warning(ESR_NO_STATE.format(order=order_id, why=wallet_why))
+        elif unread is not None and entries:
+            self.logger.warning(STATES_UNREAD.format(order=order_id, refusal=unread))
+        refused = None
+        cache = self._get_state_cache()
+        for index, (entry, item) in enumerate(zip(entries, items)):
+            if index >= MAX_ENTRIES:
+                item["why"] = PAST_ENTRIES
+                continue
+            entry_why = None if wallet_why else entry_refusal(entry)
+            if entry_why is not None:
+                self.logger.warning(NO_STATE.format(order=order_id, index=index, why=entry_why))
+            item["why"] = wallet_why or entry_why or unread
+            if item["why"] is not None:
+                continue
             wallet = esr["wallet"]
-            if self.securelock_enclave:
-                self._esr_wallet_memo[self.securelock_enclave] = wallet
-            cache = self._get_state_cache()
-            if cache is not None:
-                for entry in esr.get("entries") or []:
-                    try:
-                        if "state" in entry:
-                            cache.set(
-                                wallet, entry["key"], entry.get("state"),
-                                entry.get("version", 0), entry.get("cid"), network=self._state_network())
-                    except Exception:
-                        continue
+            if refused is None:
+                start = int(self._polled(lambda: reads.call_at(
+                    head, self.contract.pox_contract.functions.sessionOf(order_id)))[2])
+                refused = self._refused_rows(order_id, wallet, start, result_block)
+            standing = self._polled(lambda: standing_of(registry, head, wallet, entry, refused))
+            item.update(standing=standing.standing, registry_version=standing.registry.version,
+                        registry_cid=standing.registry.cid, refused_rows=list(standing.rows))
+            told = dict(order=order_id, key=entry["key"], version=entry["version"], held=standing.registry.version)
+            if standing.standing == SAVED:
+                if cache is not None and "state" in entry:
+                    cache.set(self._state_network(), registry.address, wallet, entry["key"], entry["state"],
+                              entry["version"], entry["cid"])
+            elif standing.standing == REPLACED:
+                self.logger.warning(STATE_REPLACED.format(**told))
+            elif standing.standing == REFUSED:
+                self.logger.warning(STATE_REFUSED.format(rows=", ".join(map(str, standing.rows)), **told))
+            else:
+                walked = ("" if standing.lowest is None or standing.lowest <= entry["version"]
+                          else STATE_WALKED.format(walked=standing.walked, lowest=standing.lowest))
+                self.logger.warning(STATE_UNSAVED.format(**told) + walked)
+        result["result_states"] = items
         return result
 
     def _request_fields(self) -> Dict[str, Any]:
@@ -1264,7 +1390,9 @@ class EthernityCloudRunner:
         signer and the tag stand its result.txt is read and opened
         (_result_text: "value" its text, "result_note" why there is none),
         and a text of code 0 is read as an envelope bound to the order and
-        the run's enclave challenge (_apply_envelope). "success" where every
+        the run's enclave challenge (_apply_envelope), the states its esr
+        names held to the chain at the head the order's end was read at
+        ("result_states", _hold_states; [] for every other text). "success" where every
         test stands and the code is 0. The run's block and the start's time
         (_run_fields), and the row of the end (result_report.row_of: its
         "report" and "result_told", _report) stand beside them."""
@@ -1338,8 +1466,8 @@ class EthernityCloudRunner:
         binding = (order_id, result_fields[3]) if reading.why is None and code == 0 else None
         if binding is None:
             return dict(fields, result_type="text", result_data=text, result=text, result_esr=None,
-                        result_raw=text)
-        return self._apply_envelope(fields, binding)
+                        result_raw=text, result_states=[])
+        return self._hold_states(reads, order_id, end.head, end.result_block, self._apply_envelope(fields, binding))
 
     def _report(self, row: Optional[result_report.Row], order_id: int, code: Optional[int]) -> Dict[str, Any]:
         """The result's fields of its end's row (result_report): "report", the
@@ -2736,7 +2864,7 @@ class EthernityCloudRunner:
                 )
                 with urllib.request.urlopen(req, timeout=600) as r:
                     resp = json.loads(r.read())
-                self.result = self._apply_envelope({
+                self.result = self._local_states(self._apply_envelope({
                     "success": resp["task_code"] == 0,
                     "contract_address": "LOCAL",
                     "input_transaction_hash": None,
@@ -2752,7 +2880,7 @@ class EthernityCloudRunner:
                     "result_value": resp["result"],
                     "result_timestamp": 0,
                     "value": resp["result"],
-                })
+                }))
             elif event == ECEvent.FINISHED:
                 self._finish("Task completed (LOCAL mode).")
             self.processed_events.append(event.name)
@@ -3095,25 +3223,31 @@ class EthernityCloudRunner:
         Serves the state from the cache while a FREE on-chain check
         (`getState` eth_call) confirms it is current; otherwise submits one
         state-fetch task (the SDK's built-in `esr_fetch`, or `read_code` if
-        given) and refreshes the cache from its result envelope. The network
-        is read once, as the call begins: the cache is read under that
-        network's key (_state_network), the free check is made at the head on
-        the state registry of that network's PoX (_state_registry;
-        state_registry.NoStateRegistry where it names none), and a state-fetch task is run only
-        while the runner is still on that network (RuntimeError otherwise,
-        before any task). A state cached on another network is not served.
-        An entry under the wallet and the key alone, the key
-        ethernity-cloud-runner-py 0.5.38 wrote, is served when no entry of
-        the network is cached, its cid is not empty and the network's
-        registry holds that cid, and it is then cached under the network's
-        key as well. The free check's read is tried as the reads before a
-        request are (_read_before_request).
+        given), whose result's states are held to the chain as every
+        result's (_hold_states), the saved one entering the cache. The
+        network is read once, as the call begins: the cache is read under
+        that network's key (_state_network) and the address of the state
+        registry its PoX names (_state_registry;
+        state_registry.NoStateRegistry where it names none), the free check
+        is made at the head on that registry, tried as the reads before a
+        request are (_read_before_request), and a state-fetch task is run
+        only while the runner is still on that network (RuntimeError
+        otherwise, before any task). A state cached on another network or of
+        another registry is not served. A cached entry is served where its
+        cid and the registry's are both known and the same; where either is
+        missing, where the two versions are the same; and with
+        `trust_min_version`, also where the registry's version is at or
+        below it and the entry's own version at or above it. LOCAL mode
+        reads no registry: every read runs the task.
 
         Wallet resolution: explicit `enclave_wallet`, else the wallet learned
         from previous result envelopes for this enclave (self-healing across
         enclave identity rotation).
 
-        Returns {state, version, cid, wallet, from_cache, checked_on_chain}.
+        Returns {state, version, cid, wallet, from_cache, checked_on_chain,
+        standing}: `standing` the result entry's (result_states) on a task,
+        SAVED for a cached entry whose cid or version is the registry's, None
+        for one trust_min_version served and in LOCAL mode.
         """
         with self._change_lock:
             network_name, network_type = self.network_name, self.network_type
@@ -3125,37 +3259,13 @@ class EthernityCloudRunner:
         checked_on_chain = False
         cache = self._get_state_cache()
         if (not force) and cache is not None and wallet and registry is not None:
-            entry = cache.get(wallet, key, network=network)
-            legacy = None
-            if entry is None:
-                legacy = cache.get(wallet, key)
-                if legacy is not None and not legacy.get("cid"):
-                    legacy = None
-            if entry is not None or legacy is not None:
+            entry = cache.get(network, registry.address, wallet, key)
+            if entry is not None:
                 try:
-                    onchain = self._read_before_request(lambda: registry.at_head(wallet, key))._asdict()
+                    onchain = self._read_before_request(lambda: registry.at_head(wallet, key))
                     checked_on_chain = True
-                    fresh = False
-                    if entry is None:
-                        # The cid names the state's content, whatever
-                        # network the entry was written on.
-                        fresh = legacy["cid"] == onchain.get("cid")
-                        if fresh:
-                            entry = legacy
-                            cache.set(wallet, key, entry.get("state"), entry.get("version", 0), entry["cid"],
-                                      network=network)
-                    else:
-                        # Prefer cid equality (content-addressed); fall back
-                        # to version. trust_min_version covers the caller's
-                        # own still-relaying commit: external writes only
-                        # increase the version, so they still invalidate.
-                        if entry.get("cid") and onchain.get("cid"):
-                            fresh = entry["cid"] == onchain["cid"]
-                        if not fresh:
-                            fresh = int(onchain.get("version", -1)) == int(entry.get("version", -2))
-                        if not fresh and trust_min_version is not None:
-                            fresh = int(onchain.get("version", 0)) <= int(trust_min_version)
-                    if fresh:
+                    standing = self._cached_standing(entry, onchain, trust_min_version)
+                    if standing is not False:
                         return {
                             "state": entry.get("state"),
                             "version": entry.get("version"),
@@ -3163,7 +3273,10 @@ class EthernityCloudRunner:
                             "wallet": wallet,
                             "from_cache": True,
                             "checked_on_chain": True,
+                            "standing": standing,
                         }
+                except RunEndedError:
+                    raise
                 except Exception as e:
                     # Fail safe: never serve a maybe-stale cache on an errored
                     # check -- fall through and run the read task.
@@ -3200,23 +3313,42 @@ class EthernityCloudRunner:
             raise RuntimeError(f"esr_read task failed for key '{key}': {reason}")
         esr_att = result.get("result_esr") or {}
         wallet = esr_att.get("wallet") or wallet
-        entry = None
-        for e in esr_att.get("entries") or []:
-            if e.get("key") == key:
-                entry = e
-                break
-        if entry is None:
+        entries = esr_att.get("entries") if isinstance(esr_att.get("entries"), list) else []
+        found = next(((entry, item) for entry, item in zip(entries, result.get("result_states") or [])
+                      if isinstance(entry, dict) and entry.get("key") == key), None)
+        if found is None:
             raise RuntimeError(
                 f"esr_read: result carried no state for key '{key}' "
                 f"(is the enclave built with ESR and the new result API?)")
+        entry, item = found
         return {
             "state": entry.get("state"),
             "version": entry.get("version"),
             "cid": entry.get("cid"),
             "wallet": wallet,
             "from_cache": False,
-            "checked_on_chain": checked_on_chain,
+            "checked_on_chain": item["standing"] is not None,
+            "standing": item["standing"],
         }
+
+    @staticmethod
+    def _cached_standing(entry: Dict[str, Any], onchain: State, trust_min_version: Optional[int]) -> Any:
+        """Whether esr_read serves the cached `entry` against the registry's
+        state `onchain`: SAVED where both cids are known and the same, or
+        where one is missing and the two versions are the same; with
+        `trust_min_version`, None where the registry's version is at or
+        below it and the entry's own version at or above it; else False."""
+        cached = entry.get("cid")
+        if cached and onchain.cid:
+            served = cached == onchain.cid
+        else:
+            served = int(entry.get("version", -1)) == onchain.version
+        if served:
+            return SAVED
+        if (trust_min_version is not None and onchain.version <= int(trust_min_version)
+                and int(entry.get("version", -1)) >= int(trust_min_version)):
+            return None
+        return False
     def _state_registry(self, call: str) -> StateRegistry:
         """The state registry of the runner's PoX, its stateRegistryAddress()
         as verify_protocol keeps it (read where it was not), on the runner's
