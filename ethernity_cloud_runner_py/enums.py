@@ -196,7 +196,7 @@ class ECNetwork:
             PROTOCOL_ADDRESS = None
             TOKEN_ADDRESS = None
             TOKEN_NAME = 'tECLD'
-            RPC_URL = 'https://ethereum-sepolia-rpc.publicnode.com'
+            RPC_URL = 'https://sepolia.gateway.tenderly.co'
             CHAIN_ID = 11155111
             MIDDLEWARE = None
             BLOCK_TIME = 30

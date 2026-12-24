@@ -53,7 +53,7 @@ IOTEX_TESTNET = {
 }
 ETHEREUM_SEPOLIA = {
     "PROTOCOL_ADDRESS": None, "TOKEN_ADDRESS": None, "TOKEN_NAME": "tECLD",
-    "RPC_URL": "https://ethereum-sepolia-rpc.publicnode.com", "CHAIN_ID": 11155111, "MIDDLEWARE": None,
+    "RPC_URL": "https://sepolia.gateway.tenderly.co", "CHAIN_ID": 11155111, "MIDDLEWARE": None,
     "BLOCK_TIME": 30, "GAS_PRICE_MEASURE": "gwei", "EIP1559": True, "GAS_PRICE": 0, "MAX_FEE_PER_GAS": 15,
     "MAX_PRIORITY_FEE_PER_GAS": 1, "TRUSTEDZONE_IMAGE": "ecld-pynithy-ethereum-sepolia-pox20",
     "SPEC_NAME": "sepolia", "CONTRACT_BLOCKS": "own", "RUN_ALLOWANCE": (360, 20), "READING_DEPTH": "finalized",
