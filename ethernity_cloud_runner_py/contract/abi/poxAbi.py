@@ -2,9 +2,10 @@
 # (EthernityImplementationV2_2_0), its token (IEthernityCloudERC20 and the
 # testnet tokens' faucet()), the pricing (IPoxPricing, PoxPricing's
 # hasBaseFee), the reader (IPoxReader), the matching (IPoxMatching), the
-# matching's reader (IPoxMatchReader) and the image registry
-# (ECImageRegistryV4), each in the form of pox-smart-contract-litvm's abi/
-# files (tests/test_release_abi.py holds each to abi-selectors.json).
+# matching's reader (IPoxMatchReader), the image registry
+# (ECImageRegistryV4) and the state registry (EnclaveStateRegistry), each in
+# the form of pox-smart-contract-litvm's abi/ files
+# (tests/test_release_abi.py holds each to abi-selectors.json).
 
 
 def _parameter(name, kind):
@@ -215,4 +216,13 @@ REGISTRY_ABI = [
     _function("getTrustedZoneImageSession", _HASH, [("", "string")]),
     _function("getLatestImageVersionPublicKey", _IMAGE, _LATEST),
     _function("getLatestTrustedZoneImageCertPublicKey", _IMAGE, _LATEST),
+]
+
+STATE_REGISTRY_ABI = [
+    _function("getState", [("enclave", "address"), ("key", "bytes32")],
+              [("kind", "uint8"), ("digest", "bytes32"), ("version", "uint64"), ("committedBlock", "uint64")]),
+    _event("StateCommitted", [("enclave", "address", True), ("key", "bytes32", True), ("kind", "uint8", False),
+                              ("digest", "bytes32", False), ("version", "uint64", False),
+                              ("sequence", "uint256", False), ("previousKeyBlock", "uint64", False),
+                              ("previousCommitBlock", "uint64", False)]),
 ]

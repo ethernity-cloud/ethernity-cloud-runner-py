@@ -3,17 +3,15 @@ of every ECNetwork entry, the PoX and the token of the bloxberg testnet's
 deployment, None on every other entry, the figures held to pox-smart-contract-
 litvm at SPEC_COMMIT (result-fields.json v6.run, contract-blocks.json
 networks and readingDepth), the default trustedzones, the words of the PoX
-1.x networks, a deployment's contracts given to the runner, the esrAbi
-address table, ipfs.PUBLIC_INTAKE and what the runner derives from an entry
-(its intake key, is_unsafe, its default trustedzone and its Enclave State
-Registry). No chain: the runners are constructed without a key, and the ones
-that connect have a provider that answers nothing."""
+1.x networks, a deployment's contracts given to the runner,
+ipfs.PUBLIC_INTAKE and what the runner derives from an entry (its intake
+key, is_unsafe and its default trustedzone). No chain: the runners are
+constructed without a key, and the ones that connect have a provider that
+answers nothing."""
 import pytest
 from web3 import Web3
 
 from ethernity_cloud_runner_py import ipfs
-from ethernity_cloud_runner_py.contract.abi.esrAbi import contract as esr_abi
-from ethernity_cloud_runner_py.contract.operation.esrContract import ESRContract
 from ethernity_cloud_runner_py.contract.operation.protocolContract import deployment
 from ethernity_cloud_runner_py.enums import (ECNetwork, POX10_NETWORKS, POX10_PACKAGE, UNSAFE_NETWORK_SUFFIX,
                                              UNSAFE_TRUSTEDZONE_SUFFIX, network_entry)
@@ -86,36 +84,17 @@ TABLE = {
     ("LITVM", "LITEFORGE_UNSAFE"): _twin(LITVM_LITEFORGE),
 }
 
-BLOXBERG_TESTNET_ESR = "0x0Ea1728EAE108FD3B9340ae91451348E2Cc6b4E4"
-LITVM_ESR = "0x709052Fe77Af543d3d9FE2Ac06a15c635c8D4Be5"
-SEPOLIA_ESR = "0x9927809B61122B2af3f3b3A3303875e0687b8eE3"
-AMOY_ESR = "0x1DC58496ed1cA66FD1E0b51fA28A9E7451970843"
-# The address entries of the esrAbi table.
-ESR_TABLE = {
-    "address_bloxberg": "0x4Bf5cDE3BFD73dd10B707f8B123Ba631D2EBEAD2",
-    "address_bloxberg_testnet": BLOXBERG_TESTNET_ESR,
-    "address_bloxberg_testnet_unsafe": BLOXBERG_TESTNET_ESR,
-    "address_bloxberg_testnet_pox10": BLOXBERG_TESTNET_ESR,
-    "address_litvm_liteforge": LITVM_ESR,
-    "address_litvm_liteforge_unsafe": LITVM_ESR,
-    "address_ethereum_sepolia": SEPOLIA_ESR,
-    "address_ethereum_sepolia_unsafe": SEPOLIA_ESR,
-    "address_polygon_amoy": AMOY_ESR,
-    "address_polygon_amoy_unsafe": AMOY_ESR,
-}
-
-# What the runner derives from each entry: its intake key, is_unsafe() and the Enclave State Registry its
-# free ESR reads go to (None: the network has none).
+# What the runner derives from each entry: its intake key and is_unsafe().
 DERIVED = {
-    ("BLOXBERG", "TESTNET"): ("bloxberg_testnet", False, BLOXBERG_TESTNET_ESR),
-    ("BLOXBERG", "TESTNET_UNSAFE"): ("bloxberg_testnet_unsafe", True, BLOXBERG_TESTNET_ESR),
-    ("POLYGON", "AMOY"): ("polygon_amoy", False, AMOY_ESR),
-    ("POLYGON", "AMOY_UNSAFE"): ("polygon_amoy_unsafe", True, AMOY_ESR),
-    ("IOTEX", "TESTNET"): ("iotex_testnet", False, None),
-    ("ETHEREUM", "SEPOLIA"): ("ethereum_sepolia", False, SEPOLIA_ESR),
-    ("ETHEREUM", "SEPOLIA_UNSAFE"): ("ethereum_sepolia_unsafe", True, SEPOLIA_ESR),
-    ("LITVM", "LITEFORGE"): ("litvm_liteforge", False, LITVM_ESR),
-    ("LITVM", "LITEFORGE_UNSAFE"): ("litvm_liteforge_unsafe", True, LITVM_ESR),
+    ("BLOXBERG", "TESTNET"): ("bloxberg_testnet", False),
+    ("BLOXBERG", "TESTNET_UNSAFE"): ("bloxberg_testnet_unsafe", True),
+    ("POLYGON", "AMOY"): ("polygon_amoy", False),
+    ("POLYGON", "AMOY_UNSAFE"): ("polygon_amoy_unsafe", True),
+    ("IOTEX", "TESTNET"): ("iotex_testnet", False),
+    ("ETHEREUM", "SEPOLIA"): ("ethereum_sepolia", False),
+    ("ETHEREUM", "SEPOLIA_UNSAFE"): ("ethereum_sepolia_unsafe", True),
+    ("LITVM", "LITEFORGE"): ("litvm_liteforge", False),
+    ("LITVM", "LITEFORGE_UNSAFE"): ("litvm_liteforge_unsafe", True),
 }
 
 ENTRIES = pytest.mark.parametrize("network_name, network_type", list(TABLE),
@@ -231,10 +210,6 @@ def test_contracts_of_another_form_are_refused(contracts):
         EthernityCloudRunner("POLYGON", "AMOY", contracts=contracts)
 
 
-def test_the_esr_address_table():
-    assert {key: value for key, value in esr_abi.items() if key != "abi"} == ESR_TABLE
-
-
 def test_the_public_intake():
     assert ipfs.PUBLIC_INTAKE == "https://ipfs.ethernity.cloud"
 
@@ -246,18 +221,13 @@ def test_the_unsafe_suffixes():
 
 @ENTRIES
 def test_what_the_runner_derives_from_the_entry(network_name, network_type):
-    intake_key, unsafe, esr = DERIVED[(network_name, network_type)]
+    intake_key, unsafe = DERIVED[(network_name, network_type)]
     runner = EthernityCloudRunner(network_name, network_type)
     assert (runner.network_name, runner.network_type) == (network_name, network_type)
     assert runner._intake_network() == intake_key
     assert runner.is_unsafe() is unsafe
     assert runner.trustedZoneImage == TABLE[(network_name, network_type)]["TRUSTEDZONE_IMAGE"]
     assert runner.block_time == TABLE[(network_name, network_type)]["BLOCK_TIME"]
-    if esr is None:
-        with pytest.raises(ValueError, match=f"{network_name}/{network_type}"):
-            ESRContract.registry_address_for(network_name, network_type)
-    else:
-        assert ESRContract.registry_address_for(network_name, network_type) == esr
 
 
 @ENTRIES

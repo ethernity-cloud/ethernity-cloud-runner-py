@@ -179,7 +179,7 @@ class StateCache:
 
     get, set and invalidate take the network an entry belongs to as
     `network`, and an entry set under one network is found under no other:
-    the Enclave State Registry of each network holds its own state for a
+    the state registry each network's PoX names holds its own state for a
     wallet and a key. The runner passes its network's key, <network>_<type>
     in lower case (EthernityCloudRunner._state_network). The backend's key is
     "<network>|<wallet in lower case>|<key>"; without `network` it is

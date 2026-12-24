@@ -3,7 +3,7 @@ import hashlib
 import secrets
 import threading
 import time
-from typing import Hashable, Optional
+from typing import Hashable, Optional, Tuple
 
 import requests  # type: ignore
 
@@ -190,6 +190,74 @@ def cidv1_raw(content: bytes) -> str:
     """The CID of `content` as one raw block: its CID through RAW_BLOCK_PARAMS
     up to BLOCK_SIZE bytes."""
     return _b32(_raw_cid(content))
+
+
+# The kinds of a state's pointer (session-rows.json pointerKinds), each a CID
+# whose multihash is sha2-256 (0x12 0x20 and a digest of 32 bytes): a CIDv0,
+# the multihash in base58btc; a CIDv1 of codec raw (0x55) or dag-pb (0x70),
+# 0x01, the codec and the multihash in lower-case base32 behind a b, with no
+# padding. The state registry holds a pointer as its kind and its digest.
+KIND_CIDV0 = 1
+KIND_CIDV1_RAW = 2
+KIND_CIDV1_DAG_PB = 3
+_CODEC_OF_KIND = {KIND_CIDV1_RAW: 0x55, KIND_CIDV1_DAG_PB: 0x70}
+_KIND_OF_CODEC = {codec: kind for kind, codec in _CODEC_OF_KIND.items()}
+_BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+_SHA256_MULTIHASH = b"\x12\x20"
+
+
+def _base58(data: bytes) -> str:
+    n = int.from_bytes(data, "big")
+    out = ""
+    while n:
+        n, r = divmod(n, 58)
+        out = _BASE58[r] + out
+    return "1" * (len(data) - len(data.lstrip(b"\x00"))) + out
+
+
+def _from_base58(text: str) -> bytes:
+    n = 0
+    for c in text:
+        digit = _BASE58.find(c)
+        if digit < 0:
+            raise ValueError("not base58btc")
+        n = n * 58 + digit
+    return b"\x00" * (len(text) - len(text.lstrip("1"))) + n.to_bytes((n.bit_length() + 7) // 8, "big")
+
+
+def cid_pointer(cid: str) -> Tuple[int, bytes]:
+    """(kind, digest) of `cid`, the pointer the state registry holds for it.
+    ValueError for a text that is no CID of a pointer kind in its canonical
+    spelling: a CIDv0 of 46 characters, a CIDv1 of 59, each whose bytes,
+    encoded again, are the text (no upper case, no padding, no bits set past
+    the 36 bytes of a CIDv1)."""
+    if isinstance(cid, str) and len(cid) == 46 and cid.startswith("Qm"):
+        raw = _from_base58(cid)
+        if len(raw) == 34 and raw[:2] == _SHA256_MULTIHASH and _base58(raw) == cid:
+            return KIND_CIDV0, raw[2:]
+    elif isinstance(cid, str) and len(cid) == 59 and cid.startswith("b"):
+        try:
+            raw = base64.b32decode(cid[1:].upper() + "=" * (-len(cid[1:]) % 8))
+        except ValueError:
+            raw = b""
+        if (len(raw) == 36 and raw[0] == 0x01 and raw[1] in _KIND_OF_CODEC and raw[2:4] == _SHA256_MULTIHASH
+                and _b32(raw) == cid):
+            return _KIND_OF_CODEC[raw[1]], raw[4:]
+    raise ValueError(f"{cid!r} is no CID of a pointer kind in its canonical spelling")
+
+
+def pointer_cid(kind: int, digest: bytes) -> str:
+    """The CID text of the pointer (`kind`, `digest`) in its canonical
+    spelling. ValueError for a kind that is none of the three and for a
+    digest that is not 32 bytes."""
+    digest = bytes(digest)
+    if len(digest) != 32:
+        raise ValueError(f"a pointer's digest is 32 bytes, not {len(digest)}")
+    if kind == KIND_CIDV0:
+        return _base58(_SHA256_MULTIHASH + digest)
+    if kind in _CODEC_OF_KIND:
+        return _b32(bytes([0x01, _CODEC_OF_KIND[kind]]) + _SHA256_MULTIHASH + digest)
+    raise ValueError(f"{kind!r} is no pointer kind")
 
 
 class IPFSClient:

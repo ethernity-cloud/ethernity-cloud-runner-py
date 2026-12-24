@@ -20,7 +20,6 @@ from .errors import (FeeCeilingError, install_web3_friendly_prefix_filter, raw_r
                      RunEndedError)
 from .contract.operation.imageRegistryContract import ImageRegistryContract
 from .contract.operation.protocolContract import deployment, protocolContract
-from .contract.operation.esrContract import ESRContract
 from .contract.abi.keySetAbi import APPROVALS_ABI, POX_APPROVALS_ABI
 from .chain_reads import (ChainReads, Clock, Highest, NotHeld, challenge_of, request_of,
                           request_strings as request_strings_of)
@@ -29,6 +28,7 @@ from .sends import Send, SendRefused, SendReverted, Sender
 from .key_sets import ChainKeySetReads, KeySet, runner_key_set
 from .rpc import read_again, rpc_answers
 from .state_cache import StateCache, parse_result_envelope
+from .state_registry import StateRegistry, registry_address
 from . import suite2_envelope
 from .challenge_blob import challenge_line, make_blob
 from .crypto import sha256
@@ -3067,9 +3067,10 @@ class EthernityCloudRunner:
 
     def _state_network(self) -> str:
         """The key the ESR state cache keeps the runner's network's entries
-        under: <network>_<type>, lower case (polygon_amoy_pox10). Each
-        network's Enclave State Registry holds its own state for a wallet and
-        a key, so an entry cached on one network is read on no other."""
+        under: <network>_<type>, lower case (polygon_amoy). Each network's
+        PoX names a state registry of its own, which holds its own state for
+        a wallet and a key, so an entry cached on one network is read on no
+        other."""
         return self._network_key(self.network_name, self.network_type)
 
     @staticmethod
@@ -3096,8 +3097,9 @@ class EthernityCloudRunner:
         state-fetch task (the SDK's built-in `esr_fetch`, or `read_code` if
         given) and refreshes the cache from its result envelope. The network
         is read once, as the call begins: the cache is read under that
-        network's key (_state_network), the free check is made on that
-        network's Enclave State Registry, and a state-fetch task is run only
+        network's key (_state_network), the free check is made at the head on
+        the state registry of that network's PoX (_state_registry;
+        state_registry.NoStateRegistry where it names none), and a state-fetch task is run only
         while the runner is still on that network (RuntimeError otherwise,
         before any task). A state cached on another network is not served.
         An entry under the wallet and the key alone, the key
@@ -3118,10 +3120,11 @@ class EthernityCloudRunner:
         network = self._network_key(network_name, network_type)
         enclave_name = securelock_enclave or self.securelock_enclave
         wallet = enclave_wallet or self._esr_wallet_memo.get(enclave_name or "")
+        registry = None if self.local_mode else self._state_registry("esr_read()")
 
         checked_on_chain = False
         cache = self._get_state_cache()
-        if (not force) and cache is not None and wallet:
+        if (not force) and cache is not None and wallet and registry is not None:
             entry = cache.get(wallet, key, network=network)
             legacy = None
             if entry is None:
@@ -3130,8 +3133,7 @@ class EthernityCloudRunner:
                     legacy = None
             if entry is not None or legacy is not None:
                 try:
-                    esr = ESRContract(network_name, network_type)
-                    onchain = self._read_before_request(lambda: esr.get_state(wallet, key))
+                    onchain = self._read_before_request(lambda: registry.at_head(wallet, key))._asdict()
                     checked_on_chain = True
                     fresh = False
                     if entry is None:
@@ -3215,50 +3217,53 @@ class EthernityCloudRunner:
             "from_cache": False,
             "checked_on_chain": checked_on_chain,
         }
-    def _esr_onchain(self, key: str, enclave_wallet: Optional[str] = None) -> Dict[str, Any]:
-        """FREE on-chain {wallet, version, cid} for an ESR key (one eth_call,
-        asked again while the RPC does not serve it: rpc.read_again).
+    def _state_registry(self, call: str) -> StateRegistry:
+        """The state registry of the runner's PoX, its stateRegistryAddress()
+        as verify_protocol keeps it (read where it was not), on the runner's
+        own provider. RuntimeError (NOT_CONNECTED, naming `call`) on a runner
+        without a protocol contract; state_registry.NoStateRegistry where the
+        PoX names none."""
+        contract = self._sender()
+        if contract is None:
+            raise RuntimeError(NOT_CONNECTED.format(call=call))
+        named = self.release_contracts or self.verify_protocol()
+        return StateRegistry(ChainReads(contract.get_provider(), self._clock, self._ended_run),
+                             registry_address(named, contract.get_protocol_address()))
 
-        Wallet resolution mirrors esr_read: explicit `enclave_wallet`, else the
-        wallet learned from previous result envelopes for this enclave."""
-        enclave_name = self.securelock_enclave
-        wallet = enclave_wallet or self._esr_wallet_memo.get(enclave_name or "")
+    def _esr_onchain(self, key: str, enclave_wallet: Optional[str], call: str) -> Dict[str, Any]:
+        """{wallet, version, cid, committed_block} of `key` at the head: the
+        state registry's getState of the wallet, read first, at one block,
+        asked again while the RPC does not serve it (rpc.read_again). The
+        wallet is `enclave_wallet`, else the one learned from the results of
+        the last run's securelock; ValueError naming `call` where neither
+        names one."""
+        wallet = enclave_wallet or self._esr_wallet_memo.get(self.securelock_enclave or "")
         if not wallet:
-            raise ValueError(
-                "esr_version/esr_wait_for_version need enclave_wallet "
-                "(no previous run to learn it from)")
-        esr = ESRContract(self.network_name, self.network_type)
-        onchain = read_again(lambda: esr.get_state(wallet, key))
-        return {
-            "wallet": wallet,
-            "version": int(onchain.get("version", 0) or 0),
-            "cid": onchain.get("cid"),
-        }
+            raise ValueError(f"{call} needs enclave_wallet (no previous run to learn it from)")
+        registry = self._state_registry(call)
+        state = read_again(lambda: registry.at_head(wallet, key), self._ended_run)
+        return {"wallet": wallet, "version": state.version, "cid": state.cid,
+                "committed_block": state.committed_block}
 
     def esr_version(self, key: str, enclave_wallet: Optional[str] = None) -> Dict[str, Any]:
-        """Current on-chain {wallet, version, cid} for `key` -- free (a single
-        eth_call), no task, no gas. version 0 means never committed."""
-        return self._esr_onchain(key, enclave_wallet)
+        """The state of `key` in the state registry of the runner's PoX:
+        {wallet, version, cid, committed_block}, read at the head and nothing
+        sent. Version 0, no cid and block 0 for a key never committed; cid
+        the CID of the registry's pointer (ipfs.pointer_cid). The wallet is
+        `enclave_wallet`, else the one learned from the results of the last
+        run's securelock. A read the RPC does not serve is asked again
+        (rpc.read_again); state_registry.NoStateRegistry, not asked again,
+        on a PoX that names no state registry."""
+        return self._esr_onchain(key, enclave_wallet, "esr_version()")
 
     def esr_nonce(self, key: str, enclave_wallet: Optional[str] = None) -> Dict[str, Any]:
-        """Last accepted idempotency nonce for `key` -- {wallet, nonce}, free
-        (a single eth_call, asked again while the RPC does not serve it:
-        rpc.read_again), no task, no gas. nonce 0 means no guarded commit was
-        ever made.
-
-        The nonce is PUBLIC on-chain data: the registry records it next to the
-        version, so a web3 app reads the latest accepted value here and
-        submits the state-writing task with EXACTLY nonce + 1 -- the contract
-        enforces the sequence strictly (1, 2, 3, ... per key; no gaps, no
-        reuse). A duplicate or out-of-sequence submission fails with task code
-        36 (ESR_NONCE_VIOLATION) instead of applying twice."""
-        enclave_name = self.securelock_enclave
-        wallet = enclave_wallet or self._esr_wallet_memo.get(enclave_name or "")
-        if not wallet:
-            raise ValueError(
-                "esr_nonce needs enclave_wallet (no previous run to learn it from)")
-        esr = ESRContract(self.network_name, self.network_type)
-        return {"wallet": wallet, "nonce": read_again(lambda: esr.get_nonce(wallet, key))}
+        """{wallet, nonce} of `key`: the nonce is the version getState gives
+        at the head, read as esr_version reads it (session-commits.json
+        idempotency.rule). The idempotency number of the next save of the key
+        is that and 1: a save under any other number ends the step or the
+        task under task code 36, whose text names the next number."""
+        state = self._esr_onchain(key, enclave_wallet, "esr_nonce()")
+        return {"wallet": state["wallet"], "nonce": state["version"]}
 
     def esr_wait_for_version(
         self,
@@ -3268,33 +3273,31 @@ class EthernityCloudRunner:
         timeout: float = 120.0,
         interval: float = 2.0,
     ) -> Dict[str, Any]:
-        """Wait (free polling eth_calls) until `key`'s on-chain version is
-        GREATER than `since_version`; returns the fresh {wallet, version, cid}.
-
-        The intended pattern -- read the version, submit the state-writing
-        task, then wait for the commit to actually land on-chain:
+        """Waits until the version of `key` in the state registry is above
+        `since_version`, and answers its state as esr_version does. Each
+        `interval` seconds the head is read and the state at it; the pauses
+        and the `timeout` are of the runner's steady clock. A read the RPC
+        does not serve, or that a replica answers for a block it does not
+        hold, is made again at the next interval. TimeoutError where the
+        version is not above `since_version` within `timeout` seconds.
 
             v = runner.esr_version("dashboard", enclave_wallet=W)["version"]
-            runner.run(...)                       # task that commits state
+            runner.run(...)                       # a task that saves the key
             runner.esr_wait_for_version("dashboard", v, enclave_wallet=W)
-
-        Raises TimeoutError if the version does not advance within `timeout`
-        seconds. A read the RPC does not answer (requests.RequestException)
-        is made again at the next interval."""
-        deadline = time.monotonic() + float(timeout)
+        """
+        deadline = self._clock.monotonic() + float(timeout)
         while True:
             try:
-                cur = self._esr_onchain(key, enclave_wallet)
-            except requests.exceptions.RequestException as e:
-                self.logger.debug(f"ESR version read of '{key}' failed ({type(e).__name__}: {e})")
+                cur = self._esr_onchain(key, enclave_wallet, "esr_wait_for_version()")
+            except (requests.exceptions.RequestException, NotHeld) as e:
+                self.logger.debug(f"The state of '{key}' was not read ({type(e).__name__}: {e})")
                 cur = None
             if cur is not None and cur["version"] > int(since_version):
                 return cur
-            if time.monotonic() >= deadline:
+            if self._clock.monotonic() >= deadline:
                 raise TimeoutError(
-                    f"ESR state for '{key}' did not advance past version "
-                    f"{since_version} within {timeout}s")
-            time.sleep(interval)
+                    f"The state of '{key}' did not pass version {since_version} within {timeout} s")
+            self._clock.sleep(interval)
 
     def _release_session(self, session: Any) -> None:
         """Takes `session` out of the runner's handles once its close(wait=True)

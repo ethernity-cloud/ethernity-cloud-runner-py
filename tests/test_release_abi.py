@@ -1,6 +1,7 @@
 """The fragments of contract/abi/poxAbi.py against pox-smart-contract-litvm at
 SPEC_COMMIT: each function and event of the PoX, the pricing, the reader,
-the matching, the matching's reader and the image registry is the entry of
+the matching, the matching's reader, the image registry and the state
+registry is the entry of
 spec/abi-selectors.json under its ABI file, by its signature and its
 selector or topic0, and has the inputs and outputs of that entry in the ABI
 file of abi/; the token's allowance, approve and balanceOf are
@@ -28,6 +29,8 @@ HELD = [
     (poxAbi.MATCH_READER_ABI, "IPoxMatchReader.json",
      "03048ce966e3a903a01784987914cddd482925434559618cce1afe81ac133af8"),
     (poxAbi.REGISTRY_ABI, "ECImageRegistryV4.json", "f9113c982deab8a4f74027aba71f69aa93c428f5bb80516a40129eb08ffd0bb3"),
+    (poxAbi.STATE_REGISTRY_ABI, "EnclaveStateRegistry.json",
+     "a1f1e31d2e8c9c814cb02a91bd08cbdd17b7a61fef6da1ee8282156a25c2a630"),
     (APPROVALS_ABI, "IPoxApprovals.json", "c5d636fdc30dcbe9086457da2e21c8cda1246b9897c35d098076e9be20de7315"),
 ]
 TOKEN_FILE = ("IEthernityCloudERC20.json", "85b84248ae9378cad7c7e3acf4da72cf052020f415dfd7b55dfad3edd778620a")

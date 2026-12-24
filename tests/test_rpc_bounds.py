@@ -1,12 +1,13 @@
 """One RPC call of the runner is one HTTP request, bounded in time: the
-providers of the protocol contract, the Enclave State Registry and the image
-registry carry rpc.RPC_TIMEOUT and web3 sends each request once, so a call
-to an RPC that accepts the connection and never answers ends after the read
-timeout, well inside RUN_END_WAIT_SECONDS. What is tried again is tried by
-the runner: the receipt poll, the image registry read, a send's reads, a
-session handle's reads and the ESR version wait read again after a read the
-RPC did not answer. The hanging RPC is a socket on 127.0.0.1 that accepts and
-never answers; every other provider is a stand-in."""
+providers of the protocol contract (whose provider the state registry's
+reads go through) and the image registry carry rpc.RPC_TIMEOUT and web3
+sends each request once, so a call to an RPC that accepts the connection and
+never answers ends after the read timeout, well inside RUN_END_WAIT_SECONDS.
+What is tried again is tried by the runner: the receipt poll, the image
+registry read, a send's reads, a session handle's reads and the wait for a
+state's version read again after a read the RPC did not answer. The hanging
+RPC is a socket on 127.0.0.1 that accepts and never answers; every other
+provider is a stand-in."""
 import json
 import logging
 import socket
@@ -24,13 +25,14 @@ from web3.providers.base import BaseProvider
 import ethernity_cloud_runner_py.contract.operation.protocolContract as protocol_module
 import ethernity_cloud_runner_py.runner as runner_module
 import ethernity_cloud_runner_py.rpc as rpc_module
-from ethernity_cloud_runner_py.contract.operation.esrContract import ESRContract
+from ethernity_cloud_runner_py.chain_reads import ChainReads
 from ethernity_cloud_runner_py.contract.operation.imageRegistryContract import ImageRegistryContract
 from ethernity_cloud_runner_py.contract.operation.protocolContract import protocolContract
 from ethernity_cloud_runner_py.enums import ECNetwork
 from ethernity_cloud_runner_py.rpc import RPC_CONNECT_RETRIES, RPC_REQUEST_MAX_SECONDS, RPC_TIMEOUT
 from ethernity_cloud_runner_py.runner import CHAIN_POLL_SECONDS, RUN_END_WAIT_SECONDS, EthernityCloudRunner
 from ethernity_cloud_runner_py.session import EthernityCloudSession
+from ethernity_cloud_runner_py.state_registry import StateRegistry
 
 from test_set_network import (  # noqa: F401 (chain is the fixture a case asks for)
     AMOY, DEPLOYMENTS, ORDER, REGISTRY, _runner, _switch, chain)
@@ -43,8 +45,7 @@ NOT_ANSWERED = requests.exceptions.ReadTimeout("Read timed out. (read timeout=10
 
 
 def _contracts():
-    return (protocolContract(SIGNER, *AMOY, contracts=GIVEN), ESRContract(*AMOY),
-            ImageRegistryContract(*AMOY, REGISTRY))
+    return protocolContract(SIGNER, *AMOY, contracts=GIVEN), ImageRegistryContract(*AMOY, REGISTRY)
 
 
 # ---- the providers ----
@@ -90,23 +91,30 @@ def hanging_rpc(monkeypatch):
         connection.close()
 
 
+# Each read: what it is made through, built of the requests arguments, and the read made through it.
 READS = {
-    "the protocol contract": lambda kwargs: protocolContract(
-        SIGNER, *AMOY, request_kwargs=kwargs, contracts=GIVEN).token_contract.functions.balanceOf(
-        SIGNER.address).call(),
-    "the Enclave State Registry": lambda kwargs: ESRContract(*AMOY, request_kwargs=kwargs).get_state(
-        SIGNER.address, "counter"),
-    "the image registry": lambda kwargs: ImageRegistryContract(
-        *AMOY, REGISTRY, request_kwargs=kwargs).get_enclave_details_v3("ecld-pynithy-amoy-pox20"),
+    "the protocol contract": (
+        lambda kwargs: protocolContract(SIGNER, *AMOY, request_kwargs=kwargs, contracts=GIVEN),
+        lambda contract: contract.token_contract.functions.balanceOf(SIGNER.address).call()),
+    "the state registry": (
+        lambda kwargs: StateRegistry(ChainReads(protocolContract(
+            SIGNER, *AMOY, request_kwargs=kwargs, contracts=GIVEN).get_provider()), GIVEN["pox"]),
+        lambda registry: registry.state(1, SIGNER.address, "counter")),
+    "the image registry": (
+        lambda kwargs: ImageRegistryContract(*AMOY, REGISTRY, request_kwargs=kwargs),
+        lambda registry: registry.get_enclave_details_v3("ecld-pynithy-amoy-pox20")),
 }
 
 
 @pytest.mark.parametrize("read", list(READS))
 def test_a_read_of_an_rpc_that_never_answers_is_one_request_and_ends_at_the_read_timeout(hanging_rpc, read):
-    """A read timeout of 0.3 s: web3 does not send the request again, and the timeout is raised."""
+    """A read timeout of 0.3 s: web3 does not send the request again, and the timeout is raised. The time is
+    the read's, from the contract built."""
+    build, made = READS[read]
+    through = build({"timeout": (2, 0.3)})
     started = time.monotonic()
     with pytest.raises(requests.exceptions.ReadTimeout):
-        READS[read]({"timeout": (2, 0.3)})
+        made(through)
     took = time.monotonic() - started
     assert len(hanging_rpc) == 1
     assert took < 1.5
@@ -369,18 +377,17 @@ def test_a_session_handle_tries_a_read_the_rpc_does_not_answer_a_bounded_number_
     assert caller.unanswered == []
 
 
-def test_the_esr_version_wait_reads_again_after_a_read_the_rpc_did_not_answer():
+def test_the_wait_for_a_states_version_reads_again_after_a_read_the_rpc_did_not_answer():
     runner = EthernityCloudRunner(*AMOY)
-    answers = [NOT_ANSWERED, {"wallet": SIGNER.address, "version": 1, "cid": ""},
-               {"wallet": SIGNER.address, "version": 2, "cid": "bafkreistate"}]
+    state = {"wallet": SIGNER.address, "version": 2, "cid": "bafkreistate", "committed_block": 7}
+    answers = [NOT_ANSWERED, dict(state, version=1, committed_block=3), state]
 
-    def esr_onchain(key, enclave_wallet=None):
+    def esr_onchain(key, enclave_wallet, call):
         answer = answers.pop(0)
         if isinstance(answer, Exception):
             raise answer
         return answer
 
     runner._esr_onchain = esr_onchain
-    assert runner.esr_wait_for_version("counter", 1, enclave_wallet=SIGNER.address, timeout=10, interval=0) == {
-        "wallet": SIGNER.address, "version": 2, "cid": "bafkreistate"}
+    assert runner.esr_wait_for_version("counter", 1, enclave_wallet=SIGNER.address, timeout=10, interval=0) == state
     assert answers == []

@@ -2,15 +2,15 @@
 (chain_standin.py) that holds the release's contracts: the token, the PoX,
 the pricing, the reader, the matching (where `matching` is true) and its
 reader, the image registry with a securelock and a trustedzone certified,
-and the approvals contract, the validator registry and the key store the key
-sets' gate reads. The runner's clock is the test's."""
+the state registry, and the approvals contract, the validator registry and
+the key store the key sets' gate reads. The runner's clock is the test's."""
 from types import SimpleNamespace
 
 from eth_account import Account
 from web3 import Web3
 
 import ethernity_cloud_runner_py.runner as runner_module
-from chain_standin import Chain, Clock, Matching, MatchReader, Pox, Pricing, Reader, Registry, Token
+from chain_standin import Chain, Clock, Matching, MatchReader, Pox, Pricing, Reader, Registry, StateRegistry, Token
 from ethernity_cloud_runner_py.contract.operation.imageRegistryContract import ImageRegistryContract
 from ethernity_cloud_runner_py.contract.operation.protocolContract import protocolContract
 from ethernity_cloud_runner_py.enums import ECNetwork
@@ -51,6 +51,7 @@ def world(monkeypatch, matching=True, balance=10 ** 22, allowance=0, base_fee=No
     registry.records[SECURELOCK_TREE] = (3, 0, True, 1, False, 0, b"\x00" * 32, b"\x00" * 32)
     registry.epc[SECURELOCK_TREE] = 1
     pox.publisher[(TRUSTEDZONE, SECURELOCK_TREE)] = (10, 0)
+    state_registry = chain.deploy(ADDRESSES["state_registry"], StateRegistry())
     chain.mine()
 
     class Offline(protocolContract):
@@ -71,4 +72,5 @@ def world(monkeypatch, matching=True, balance=10 ** 22, allowance=0, base_fee=No
     runner.connect()
     chain.every = 5
     return SimpleNamespace(chain=chain, clock=clock, runner=runner, token=token, pox=pox, pricing=pricing,
-                           reader=reader, matching=match, match_reader=match_reader, registry=registry)
+                           reader=reader, matching=match, match_reader=match_reader, registry=registry,
+                           state_registry=state_registry)

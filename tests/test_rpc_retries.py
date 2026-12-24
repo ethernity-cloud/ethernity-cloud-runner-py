@@ -36,8 +36,10 @@ from web3.providers.base import BaseProvider
 import ethernity_cloud_runner_py.contract.operation.protocolContract as protocol_module
 import ethernity_cloud_runner_py.rpc as rpc_module
 import ethernity_cloud_runner_py.runner as runner_module
-from chain_standin import Clock
+import runner_world
+from chain_standin import Clock, state_commit
 from ethernity_cloud_runner_py.contract.operation.protocolContract import protocolContract
+from ethernity_cloud_runner_py.ipfs import cidv1_raw
 from ethernity_cloud_runner_py.errors import RunEndedError
 from ethernity_cloud_runner_py.key_sets import KeySet
 from ethernity_cloud_runner_py.runner import EthernityCloudRunner
@@ -555,35 +557,26 @@ def test_attach_session_raises_a_revert_of_the_order_read_at_once(chain):
     assert [entry[3] for entry in chain.log] == ["_getOrder"]
 
 
-class _Registry:
-    """Stands for ESRContract: the first read of the state and of the nonce is not served (an HTTP 429)."""
+def test_esr_version_and_esr_nonce_read_again_after_a_read_the_rpc_did_not_serve(monkeypatch):
+    """Over the stand-in chain of runner_world.py: the first getState of each call is not served (an HTTP 429)."""
+    w = runner_world.world(monkeypatch)
+    wallet = "0x" + "5e" * 20
+    for index in range(4):
+        state_commit(w.chain, runner_world.ADDRESSES["state_registry"], wallet, "counter", cidv1_raw(b"%d" % index))
+        w.chain.mine()
     missed = []
 
-    def __init__(self, network_name, network_type):
-        pass
+    def unserved(tx):
+        if tx["to"].lower() == runner_world.ADDRESSES["state_registry"].lower():
+            missed.append(tx)
+            if len(missed) % 2:
+                raise requests.exceptions.HTTPError("429 Client Error: Too Many Requests for url: RPC")
 
-    def _miss(self, read):
-        if read not in _Registry.missed:
-            _Registry.missed.append(read)
-            raise requests.exceptions.HTTPError("429 Client Error: Too Many Requests for url: RPC")
-
-    def get_state(self, wallet, key):
-        self._miss("state")
-        return {"cid": "", "version": 4, "updated_at": 1, "valid": False}
-
-    def get_nonce(self, wallet, key):
-        self._miss("nonce")
-        return 9
-
-
-def test_esr_version_and_esr_nonce_read_again_after_a_read_the_rpc_did_not_serve(monkeypatch):
-    monkeypatch.setattr(runner_module, "ESRContract", _Registry)
-    monkeypatch.setattr(_Registry, "missed", [])
-    runner = EthernityCloudRunner(*AMOY)
-    wallet = "0x" + "5e" * 20
-    assert runner.esr_version("counter", enclave_wallet=wallet)["version"] == 4
-    assert runner.esr_nonce("counter", enclave_wallet=wallet)["nonce"] == 9
-    assert _Registry.missed == ["state", "nonce"]
+    w.runner.verify_protocol()
+    w.chain.call_hooks.append(unserved)
+    assert w.runner.esr_version("counter", enclave_wallet=wallet)["version"] == 4
+    assert w.runner.esr_nonce("counter", enclave_wallet=wallet)["nonce"] == 4
+    assert len(missed) == 4
 
 
 def _unanswered_once(chain, network):

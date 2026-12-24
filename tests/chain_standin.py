@@ -24,6 +24,7 @@ from web3.providers.base import BaseProvider
 from ethernity_cloud_runner_py.contract.abi import poxAbi
 from ethernity_cloud_runner_py.contract.abi.keySetAbi import (APPROVALS_ABI, KEY_STORE_ABI, POX_APPROVALS_ABI,
                                                              VALIDATOR_REGISTRY_ABI)
+from ethernity_cloud_runner_py.ipfs import cid_pointer
 
 ESTIMATE = 100_000
 NOT_HELD = "header not found"
@@ -130,6 +131,10 @@ class Chain:
         self._turn = itertools.cycle([0, 1])
         self.route = lambda method: next(self._turn)
         self.served = []
+        # The contract each eth_call was made of, its address in lower case, in order.
+        self.called = []
+        # Each is called with an eth_call's transaction before it is answered; what it raises the node raises.
+        self.call_hooks = []
         self.sent = []
         # Each is called with the transaction's hash and the count of its hand-overs before it is taken; it
         # raises what the node raises or returns a JSON-RPC error, and None takes it.
@@ -144,8 +149,8 @@ class Chain:
         self._last_auto = clock.now
         clock.waits.append(self._auto)
         for abi in (poxAbi.POX_ABI, poxAbi.TOKEN_ABI, poxAbi.PRICING_ABI, poxAbi.READER_ABI, poxAbi.MATCHING_ABI,
-                    poxAbi.MATCH_READER_ABI, poxAbi.REGISTRY_ABI, POX_APPROVALS_ABI, APPROVALS_ABI,
-                    VALIDATOR_REGISTRY_ABI, KEY_STORE_ABI):
+                    poxAbi.MATCH_READER_ABI, poxAbi.REGISTRY_ABI, poxAbi.STATE_REGISTRY_ABI, POX_APPROVALS_ABI,
+                    APPROVALS_ABI, VALIDATOR_REGISTRY_ABI, KEY_STORE_ABI):
             for fragment in abi:
                 if fragment["type"] == "function":
                     self.functions.setdefault(keccak(text=signature_of(fragment))[:4], fragment)
@@ -369,6 +374,10 @@ class StandInProvider(BaseProvider):
                 return self._error(NOT_HELD)
             block = chain.blocks[number]
             tx = params[0]
+            if method == "eth_call":
+                chain.called.append(tx["to"].lower())
+                for hook in list(chain.call_hooks):
+                    hook(tx)
             data = bytes.fromhex((tx.get("data") or tx.get("input"))[2:])
             sender = (tx.get("from") or "0x" + "00" * 20).lower()
             try:
@@ -647,12 +656,13 @@ class Pox:
         return [self._of(order_id, "digest", b"\x00" * 32)]
 
     def sessionOf(self, context, order_id):
-        """The order's session: its task wallet, start, status (1 running, 3 closed) and lastOutputAt."""
+        """The order's session: its task wallet, start, status (1 running, 3 closed), its count of output rows,
+        lastOutputAt and its output head."""
         o = self.orders[order_id] if order_id < len(self.orders) else {}
         status = 0 if not o.get("started_at") else (3 if o.get("status") in (2, 3) else 1)
-        return [o.get("task_wallet", "0x" + "00" * 20), o.get("started_at", 0), o.get("start_block", 0), status, 0, 0,
-                0, 0, o.get("last_output_at", 0), 0, b"\x00" * 32, b"\x00" * 32, o.get("node", "0x" + "00" * 20),
-                o.get("owner", "0x" + "00" * 20)]
+        return [o.get("task_wallet", "0x" + "00" * 20), o.get("started_at", 0), o.get("start_block", 0), status,
+                o.get("outputs", 0), 0, 0, 0, o.get("last_output_at", 0), 0, o.get("output_head", b"\x00" * 32),
+                b"\x00" * 32, o.get("node", "0x" + "00" * 20), o.get("owner", "0x" + "00" * 20)]
 
     def orderTerminatedAt(self, context, order_id):
         return [self._of(order_id, "terminated_at")]
@@ -985,6 +995,36 @@ class Registry:
 
     def getTrustedZoneImageSession(self, context, tree):
         return [self.sessions.get(tree, "")]
+
+
+class StateRegistry:
+    """The EnclaveStateRegistry: each (enclave, key) its pointer's kind and digest, its version and the block of
+    its last commit (getState). commit(context, enclave, key, kind, digest) is a commit the registry takes: the
+    version one more, StateCommitted logged with the block of the key's commit before it."""
+
+    def __init__(self):
+        self.entries = {}
+        self.sequence = 0
+        self.last_block = 0
+
+    def getState(self, context, enclave, key):
+        return list(self.entries.get((enclave.lower(), bytes(key)), (0, b"\x00" * 32, 0, 0)))
+
+    def commit(self, context, enclave, key, kind, digest):
+        held = (enclave.lower(), bytes(key))
+        _, _, version, previous = self.entries.get(held, (0, b"\x00" * 32, 0, 0))
+        self.sequence += 1
+        self.entries[held] = (kind, bytes(digest), version + 1, context.number)
+        context.emit("StateCommitted", [enclave, bytes(key), kind, bytes(digest), version + 1, self.sequence,
+                                        previous, self.last_block])
+        self.last_block = context.number
+        return []
+
+
+def state_commit(chain, registry_address, wallet, key, cid):
+    """A commit of `cid` under the key of text `key` of `wallet` that the registry takes in the next block."""
+    kind, digest = cid_pointer(cid)
+    chain.actions.append((registry_address, "0x" + "00" * 20, "commit", (wallet, keccak(text=key), kind, digest)))
 
 
 def node_place(chain, pox_address, node, request_id):
