@@ -20,7 +20,7 @@ the typed view a whole-number literal is its int where it holds at most
 INT_TEXT_DIGITS digits, counted before it is converted, and stands as its
 text where it holds more.
 
-`StateCache` stores the states result envelopes carry, keyed by (network,
+`StateCache` stores the states result envelopes carry, keyed by (chain id,
 state registry, enclave wallet, state key). The runner caches a state of a
 result where the chain holds it (result_states: SAVED), and serves it again
 after a free check of the registry (`getState` eth_call): while the cached
@@ -171,21 +171,23 @@ def parse_result_envelope(raw, order_id: Optional[int] = None, challenge: Option
 
 
 class StateCache:
-    """Pluggable (network, state registry, enclave wallet, key) -> state
+    """Pluggable (chain id, state registry, enclave wallet, key) -> state
     cache.
 
     Default backend is an in-memory dict; pass `file=` for JSON persistence
     across restarts, or `backend=` with any dict-like object implementing
     __getitem__/__setitem__/__contains__ (or get) to plug in custom storage.
 
-    get and set take the network and the state registry an entry
-    belongs to, and an entry set under one network or one registry is found
-    under no other: the state registry each network's PoX names holds its
-    own state for a wallet and a key. The runner passes its network's key,
-    <network>_<type> in lower case (EthernityCloudRunner._state_network), and
-    the address of the registry, the empty text in LOCAL mode, which reads no
-    registry. The backend's key is "<network>|<registry in lower
-    case>|<wallet in lower case>|<key>".
+    get and set take the chain and the state registry an entry belongs to,
+    and an entry set under one chain or one registry is found under no
+    other: the state registry each PoX names holds its own state for a
+    wallet and a key. The runner passes its network's chain id as decimal
+    text (EthernityCloudRunner._cache_chain) and the address of the
+    registry; in LOCAL mode, which reads no registry, the word LOCAL and the
+    empty text. The backend's key is "<chain id>|<registry in lower
+    case>|<wallet in lower case>|<key>", and an entry is {state, version,
+    cid, wallet, chainId, registry, savedAt}, as the JavaScript runner's
+    cache file holds it.
     """
 
     def __init__(self, backend=None, file=None):
@@ -201,8 +203,8 @@ class StateCache:
                 self._backend = {}
 
     @staticmethod
-    def _k(network, registry, wallet, key):
-        return f"{network}|{(registry or '').lower()}|{(wallet or '').lower()}|{key}"
+    def _k(chain_id, registry, wallet, key):
+        return f"{chain_id}|{(registry or '').lower()}|{(wallet or '').lower()}|{key}"
 
     def _persist(self):
         if not self._file:
@@ -215,23 +217,23 @@ class StateCache:
         except Exception:
             pass
 
-    def get(self, network, registry, wallet, key):
-        k = self._k(network, registry, wallet, key)
+    def get(self, chain_id, registry, wallet, key):
+        k = self._k(chain_id, registry, wallet, key)
         with self._lock:
             entry = self._backend.get(k) if hasattr(self._backend, "get") \
                 else (self._backend[k] if k in self._backend else None)
             return dict(entry) if entry else None
 
-    def set(self, network, registry, wallet, key, state, version, cid):
+    def set(self, chain_id, registry, wallet, key, state, version, cid):
         entry = {
             "state": state,
             "version": int(version),
             "cid": cid,
             "wallet": wallet,
-            "network": network,
+            "chainId": chain_id,
             "registry": registry,
             "savedAt": int(time.time()),
         }
         with self._lock:
-            self._backend[self._k(network, registry, wallet, key)] = entry
+            self._backend[self._k(chain_id, registry, wallet, key)] = entry
             self._persist()

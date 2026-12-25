@@ -5,21 +5,25 @@ pointer's CID both ways over the three kinds, a text of another spelling
 refused; then, over a stand-in chain with the release's contracts
 (runner_world.py), the registry the PoX names read on the runner's provider
 at one block, the head read first: a state as its kind, digest, version,
-block and CID, a key never committed, the next idempotency number, a block a
+block and CID, a key's hash as TextEncoder's UTF-8, a key that is no string
+refused, a key never committed, the next idempotency number, a block a
 replica does not hold asked again, the commits of a key read back block by
-block, the wait for a version on the runner's clock, and a PoX that names no
-registry refused."""
+block, the wait for a version on the runner's clock (one read a round, a
+failed read told and made again, a closed runner ending it), and a PoX that
+names no registry refused."""
 import base64
+import logging
 
 import pytest
+import requests
 from eth_utils import keccak
 from web3 import Web3
 
-from chain_standin import state_commit
+from chain_standin import rpc_error, state_commit
 from ethernity_cloud_runner_py.chain_reads import ChainReads, NotHeld
 from ethernity_cloud_runner_py.ipfs import (KIND_CIDV0, KIND_CIDV1_DAG_PB, KIND_CIDV1_RAW, cid_pointer, cidv1_raw,
                                             pointer_cid)
-from ethernity_cloud_runner_py.runner import EthernityCloudRunner
+from ethernity_cloud_runner_py.runner import NOT_CONNECTED, EthernityCloudRunner
 from ethernity_cloud_runner_py.state_registry import (NO_STATE_REGISTRY, NoStateRegistry, StateRegistry, key_hash,
                                                       registry_address)
 from runner_world import ADDRESSES, POX, world
@@ -91,6 +95,38 @@ def test_the_registry_is_the_poxs_and_a_state_is_read_at_the_head_as_its_pointer
     kind, digest = cid_pointer(cid)
     assert w.state_registry.entries[(ESR_WALLET.lower(), keccak(text="counter"))][:2] == (kind, digest)
     assert key_hash("counter") == keccak("counter".encode("utf-8"))
+
+
+def test_a_key_is_hashed_as_textencoder_writes_it_a_lone_surrogate_as_u_fffd():
+    assert key_hash("\ud800") == keccak(b"\xef\xbf\xbd") == key_hash("\udc00") == key_hash("\ufffd")
+    assert key_hash("a\udc00b") == keccak(b"a\xef\xbf\xbdb")
+    assert key_hash("\ud83d\ude00") == keccak("\U0001f600".encode("utf-8")) == key_hash("\U0001f600")
+    assert key_hash("\ude00\ud83d") == keccak(b"\xef\xbf\xbd" * 2)
+    assert key_hash("zürich") == keccak("zürich".encode("utf-8"))
+
+
+@pytest.mark.parametrize("key, given", [(7, "int"), (None, "NoneType"), (b"k", "bytes"), ("", "the empty string")],
+                         ids=["7", "None", "bytes", "empty"])
+def test_a_key_that_is_no_string_or_is_empty_is_refused_by_each_state_call_before_any_request(monkeypatch, key,
+                                                                                               given):
+    w = world(monkeypatch)
+    del w.chain.served[:]
+    calls = {
+        "esr_read": lambda runner: runner.esr_read(key, enclave_wallet=ESR_WALLET, securelock_enclave="s",
+                                                   securelock_version="v3"),
+        "esr_version": lambda runner: runner.esr_version(key, enclave_wallet=ESR_WALLET),
+        "esr_nonce": lambda runner: runner.esr_nonce(key, enclave_wallet=ESR_WALLET),
+        "esr_wait_for_version": lambda runner: runner.esr_wait_for_version(key, 0, enclave_wallet=ESR_WALLET),
+    }
+    for call, made in calls.items():
+        with pytest.raises(TypeError) as refused:
+            made(w.runner)
+        assert str(refused.value) == f"{call} takes a key, a string of one character or more, not {given}"
+    assert w.chain.served == [] and w.runner.release_contracts is None
+    local = EthernityCloudRunner("LOCAL")
+    with pytest.raises(TypeError) as refused:
+        calls["esr_read"](local)
+    assert str(refused.value) == f"esr_read takes a key, a string of one character or more, not {given}"
 
 
 def test_a_key_never_committed_answers_version_0_no_cid_and_block_0(monkeypatch):
@@ -175,9 +211,76 @@ def test_the_wait_for_a_version_reads_at_each_interval_on_the_runners_clock(monk
     answer = w.runner.esr_wait_for_version("counter", 0, enclave_wallet=ESR_WALLET, timeout=60, interval=5)
     assert answer["version"] == 1 and answer["cid"] == cidv1_raw(b"landed")
     assert w.clock.now - started == 20 and set(w.clock.slept) == {5}
-    with pytest.raises(TimeoutError):
+    with pytest.raises(TimeoutError) as late:
         w.runner.esr_wait_for_version("counter", 1, enclave_wallet=ESR_WALLET, timeout=30, interval=5)
     assert w.clock.now - started == 20 + 30
+    assert str(late.value) == 'The state of "counter" did not pass version 1 within 30 s'
+
+
+def _registry_reads(w):
+    """The calls of the state registry the chain served."""
+    return [to for to in w.chain.called if to == ADDRESSES["state_registry"].lower()]
+
+
+def test_a_wait_whose_read_meets_a_nodes_error_tells_it_at_debug_and_reads_again_at_the_next_round(monkeypatch,
+                                                                                                  caplog):
+    w = world(monkeypatch)
+    state_commit(w.chain, ADDRESSES["state_registry"], ESR_WALLET, "counter", cidv1_raw(b"held"))
+    w.chain.mine()
+    w.runner.verify_protocol()
+    caplog.set_level(logging.DEBUG, logger="ethernity_cloud_runner_py.runner")
+    answered = []
+
+    def once(method, tx):
+        if method == "eth_call" and tx["to"].lower() == ADDRESSES["state_registry"].lower() and not answered:
+            answered.append(method)
+            return rpc_error("the node is not synced")
+
+    w.chain.call_hooks.append(once)
+    slept = len(w.clock.slept)
+    answer = w.runner.esr_wait_for_version("counter", 0, enclave_wallet=ESR_WALLET, timeout=60, interval=5)
+    assert answer["version"] == 1 and answered == ["eth_call"]
+    assert w.clock.slept[slept:] == [5]
+    assert ("ethernity_cloud_runner_py.runner", logging.DEBUG,
+            'The state of "counter" was not read (the node is not synced)') in caplog.record_tuples
+
+
+def test_a_wait_makes_one_read_a_round_with_no_tries_inside_it(monkeypatch):
+    """The state's read the RPC does not serve three times: three rounds, one read each, `interval` apart on
+    the runner's clock, and no pause of two seconds between."""
+    w = world(monkeypatch)
+    state_commit(w.chain, ADDRESSES["state_registry"], ESR_WALLET, "counter", cidv1_raw(b"held"))
+    w.chain.mine()
+    w.runner.verify_protocol()
+    missed = []
+
+    def unserved(method, tx):
+        if method == "eth_call" and tx["to"].lower() == ADDRESSES["state_registry"].lower() and len(missed) < 3:
+            missed.append(method)
+            raise requests.exceptions.ReadTimeout("Read timed out. (read timeout=10)")
+
+    w.chain.call_hooks.append(unserved)
+    del w.chain.called[:]
+    slept = len(w.clock.slept)
+    assert w.runner.esr_wait_for_version("counter", 0, enclave_wallet=ESR_WALLET, timeout=60, interval=5)[
+        "version"] == 1
+    assert len(missed) == 3 and len(_registry_reads(w)) == 4
+    assert w.clock.slept[slept:] == [5, 5, 5]
+
+
+def test_a_runner_closed_during_the_wait_ends_it_at_its_next_round(monkeypatch):
+    w = world(monkeypatch)
+    started = w.clock.now
+
+    def close_once(now):
+        if now - started >= 12 and w.runner.contract is not None:
+            w.runner.close()
+
+    w.clock.waits.append(close_once)
+    with pytest.raises(RuntimeError) as ended:
+        w.runner.esr_wait_for_version("counter", 0, enclave_wallet=ESR_WALLET, timeout=60, interval=5)
+    assert str(ended.value) == NOT_CONNECTED.format(call="esr_wait_for_version()")
+    assert w.clock.now - started == 15
 
 
 def test_a_pox_that_names_no_state_registry_is_refused_and_not_asked_again(monkeypatch):

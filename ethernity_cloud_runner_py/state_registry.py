@@ -6,12 +6,19 @@ A state of a wallet (a securelock's ESR wallet) and a key is the kind and the
 digest of its pointer, its version and the block of its last commit
 (getState): a key never committed answers kind 0, a zero digest, version 0
 and block 0. The pointer's CID is rebuilt from its kind and digest
-(ipfs.pointer_cid). A key is keccak256 of its UTF-8 text. Each commit of a key
+(ipfs.pointer_cid). A key is keccak256 of its UTF-8 text, a surrogate that
+stands in no pair written as U+FFFD (key_hash). Each commit of a key
 logs StateCommitted with the version it leaves and the block of the key's
 commit before it (previousKeyBlock, 0 for the key's first), so the key's
 commits are read back one block at a time from getState's committedBlock: a
 block a state or a commit names holds a commit of the key, and an answer that
-holds none is no answer (chain_reads.NotHeld), never an absence."""
+holds none is no answer (chain_reads.NotHeld), never an absence.
+
+A key a caller gives is read with its pairs of surrogates joined
+(joined_key), and a key is shown, in the payload of a state read and in a
+sentence, as the string literal JSON.stringify writes of it (key_literal)."""
+import json
+import re
 from typing import List, NamedTuple, Optional
 
 from eth_abi import decode as abi_decode
@@ -60,8 +67,33 @@ class Commit(NamedTuple):
 
 def key_hash(key: str) -> bytes:
     """The bytes32 the registry keys a state of `key` under: keccak256 of
-    its UTF-8 text."""
-    return keccak(text=key)
+    its UTF-8 text as the JavaScript runner's TextEncoder writes it: the key
+    read by its UTF-16 units, a high surrogate directly followed by a low one
+    their code point, and every other surrogate U+FFFD (EF BF BD), so that no
+    key ends a read."""
+    return keccak(key.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace").encode("utf-8"))
+
+
+def joined_key(key: str) -> str:
+    """`key` with each high surrogate directly followed by a low one joined
+    into their code point, as json.loads joins a pair it reads; a surrogate
+    in no pair stays as it stands."""
+    return key.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "surrogatepass")
+
+
+# A surrogate, which a key holds after joined_key only where it stands in no
+# pair.
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def key_literal(key: str) -> str:
+    """The string literal JSON.stringify writes of `key`: json.dumps(key,
+    ensure_ascii=False) of the key with its pairs joined, each surrogate in
+    no pair as its \\uXXXX escape in lower-case hex digits ("\\ud800"), so the
+    literal encodes as UTF-8 and reads back as the key in a Python and in a
+    JavaScript securelock."""
+    return _SURROGATE.sub(lambda found: f"\\u{ord(found.group()):04x}",
+                          json.dumps(joined_key(key), ensure_ascii=False))
 
 
 def registry_address(named: dict, pox: str) -> str:

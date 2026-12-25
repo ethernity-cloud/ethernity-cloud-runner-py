@@ -1,20 +1,20 @@
-"""The ESR state cache keeps each network's entries under that network and
+"""The ESR state cache keeps each network's entries under its chain id and
 its state registry: each network's PoX names a state registry of its own,
 which holds its own state for a wallet and a key, so esr_read on one network
-serves no state cached on another, nor one cached under another registry, in
-a runner moved with set_network and in a cache file two runners share. One
-esr_read reads the network once: its cache key, its free check and its
-state-fetch task are those of the network the call began on. A cached entry
-is served where its cid is the registry's; the versions decide only where a
-cid is missing. The state-fetch task's payload names the key as a string
-literal of the language, whatever the key holds. Over a stand-in chain with
-the release's contracts (runner_world.py),
+serves no state cached on another chain, nor one cached under another
+registry, in a runner moved with set_network and in a cache file two runners
+share; LOCAL mode keeps its entries under LOCAL. One esr_read reads the
+network once: its cache key, its free check and its state-fetch task are
+those of the network the call began on. A cached entry is served where its
+cid is the registry's; the versions decide only where a cid is missing. The
+state-fetch task's payload is ecld.fetch(<the key's literal>), the string
+literal JSON.stringify writes, whatever the key holds. Over a stand-in chain
+with the release's contracts (runner_world.py),
 the runners on BLOXBERG TESTNET and on POLYGON AMOY with the deployment's
 contracts: each network's state registry holds the key "counter" of the
 wallet at version 1 with CID, and the state-fetch task is a stand-in whose
 result carries the state of the network the runner is on, held to the chain
 as a result's states are."""
-import ast
 import json
 
 import pytest
@@ -34,7 +34,8 @@ AMOY_POX = Web3.to_checksum_address("0x" + "a1" * 20)
 AMOY_REGISTRY = Web3.to_checksum_address("0x" + "a2" * 20)
 CONTRACTS = {AMOY: {"pox": AMOY_POX, "token": TOKEN}, BLOXBERG: None}
 REGISTRIES = {AMOY: AMOY_REGISTRY, BLOXBERG: ADDRESSES["state_registry"]}
-NETWORK_KEYS = {AMOY: "polygon_amoy", BLOXBERG: "bloxberg_testnet"}
+# The chain each network's entries are cached under: its entry's chain id as decimal text.
+CHAINS = {AMOY: "80002", BLOXBERG: "8995"}
 ENCLAVE_WALLET = "0x" + "5E" * 20
 SECURELOCK = "my-dapp-securelock"
 CID = cidv1_raw(b"counter at version 1")
@@ -91,8 +92,9 @@ def _read(runner, **kwargs):
     return answer["state"], answer["from_cache"], answer["checked_on_chain"]
 
 
-def _key(network, registry=None):
-    return f"{NETWORK_KEYS[network]}|{(registry or REGISTRIES[network]).lower()}|{ENCLAVE_WALLET.lower()}|counter"
+def _key(network, registry=None, chain=None):
+    return (f"{chain or CHAINS[network]}|{(registry or REGISTRIES[network]).lower()}|{ENCLAVE_WALLET.lower()}"
+            "|counter")
 
 
 def test_a_state_cached_on_one_network_is_not_served_on_the_network_set(w):
@@ -127,20 +129,23 @@ def test_a_cache_file_two_runners_share_keeps_each_networks_state_apart(w, tmp_p
         assert sorted(json.load(stored)) == sorted([_key(BLOXBERG), _key(AMOY)])
 
 
-def test_the_runners_key_for_a_network_is_its_name_and_type_in_lower_case():
-    assert EthernityCloudRunner("ETHEREUM", "SEPOLIA")._state_network() == "ethereum_sepolia"
-    assert EthernityCloudRunner(*BLOXBERG)._state_network() == "bloxberg_testnet"
+def test_the_runners_chain_of_a_network_is_its_chain_id_and_local_mode_is_local():
+    assert EthernityCloudRunner("ETHEREUM", "SEPOLIA")._cache_chain() == "11155111"
+    assert EthernityCloudRunner(*BLOXBERG)._cache_chain() == "8995"
+    assert EthernityCloudRunner("ETHEREUM", "SEPOLIA_UNSAFE")._cache_chain() == "11155111"
+    assert EthernityCloudRunner("LOCAL")._cache_chain() == "LOCAL"
 
 
-def test_the_cache_finds_an_entry_under_its_network_and_its_registry_alone():
+def test_the_cache_finds_an_entry_under_its_chain_and_its_registry_alone():
     backend = {}
     cache = StateCache(backend=backend)
-    cache.set("polygon_amoy", AMOY_REGISTRY, ENCLAVE_WALLET, "counter", {"n": 1}, 1, CID)
+    cache.set("80002", AMOY_REGISTRY, ENCLAVE_WALLET, "counter", {"n": 1}, 1, CID)
     assert list(backend) == [_key(AMOY)]
-    entry = cache.get("polygon_amoy", AMOY_REGISTRY.lower(), ENCLAVE_WALLET.lower(), "counter")
-    assert (entry["state"], entry["network"], entry["registry"]) == ({"n": 1}, "polygon_amoy", AMOY_REGISTRY)
-    assert cache.get("ethereum_sepolia", AMOY_REGISTRY, ENCLAVE_WALLET, "counter") is None
-    assert cache.get("polygon_amoy", REGISTRIES[BLOXBERG], ENCLAVE_WALLET, "counter") is None
+    entry = cache.get("80002", AMOY_REGISTRY.lower(), ENCLAVE_WALLET.lower(), "counter")
+    assert entry == {"state": {"n": 1}, "version": 1, "cid": CID, "wallet": ENCLAVE_WALLET, "chainId": "80002",
+                     "registry": AMOY_REGISTRY, "savedAt": entry["savedAt"]}
+    assert cache.get("11155111", AMOY_REGISTRY, ENCLAVE_WALLET, "counter") is None
+    assert cache.get("80002", REGISTRIES[BLOXBERG], ENCLAVE_WALLET, "counter") is None
 
 
 # ---- what is served ----
@@ -149,7 +154,7 @@ def test_an_entry_of_the_registrys_version_and_another_cid_is_not_served(w):
     """Both cids are known and differ: they decide alone, whatever the versions say."""
     runner = _runner(w, AMOY)
     cache = runner.enable_state_cache()
-    cache.set("polygon_amoy", AMOY_REGISTRY, ENCLAVE_WALLET, "counter", {"stale": True}, 1, cidv1_raw(b"other"))
+    cache.set(CHAINS[AMOY], AMOY_REGISTRY, ENCLAVE_WALLET, "counter", {"stale": True}, 1, cidv1_raw(b"other"))
     assert _read(runner) == ({"network": "amoy"}, False, True)
     assert w.tasks == [AMOY]
 
@@ -158,19 +163,32 @@ def test_an_entry_cached_under_another_registry_is_not_read(w):
     runner = _runner(w, AMOY)
     backend = {}
     cache = runner.enable_state_cache(backend=backend)
-    cache.set("polygon_amoy", REGISTRIES[BLOXBERG], ENCLAVE_WALLET, "counter", {"another registry": 1}, 1, CID)
+    cache.set(CHAINS[AMOY], REGISTRIES[BLOXBERG], ENCLAVE_WALLET, "counter", {"another registry": 1}, 1, CID)
     assert _read(runner) == ({"network": "amoy"}, False, True)
     assert w.tasks == [AMOY] and sorted(backend) == sorted([_key(AMOY, REGISTRIES[BLOXBERG]), _key(AMOY)])
+
+
+def test_an_entry_cached_under_another_chain_id_is_not_read(w):
+    """The entry of the key under the PoX's registry and the wallet, cached under BLOXBERG TESTNET's chain id
+    and under the network's name and type: neither is read on POLYGON AMOY."""
+    runner = _runner(w, AMOY)
+    backend = {}
+    cache = runner.enable_state_cache(backend=backend)
+    for chain in (CHAINS[BLOXBERG], "polygon_amoy"):
+        cache.set(chain, AMOY_REGISTRY, ENCLAVE_WALLET, "counter", {"another chain": 1}, 1, CID)
+    assert _read(runner) == ({"network": "amoy"}, False, True)
+    assert w.tasks == [AMOY] and sorted(backend) == sorted(
+        [_key(AMOY, chain=CHAINS[BLOXBERG]), _key(AMOY, chain="polygon_amoy"), _key(AMOY)])
 
 
 def test_the_versions_decide_only_where_a_cid_is_missing(w):
     runner = _runner(w, AMOY)
     cache = runner.enable_state_cache()
-    cache.set("polygon_amoy", AMOY_REGISTRY, ENCLAVE_WALLET, "counter", {"no cid": True}, 1, None)
+    cache.set(CHAINS[AMOY], AMOY_REGISTRY, ENCLAVE_WALLET, "counter", {"no cid": True}, 1, None)
     answer = runner.esr_read("counter", enclave_wallet=ENCLAVE_WALLET, securelock_enclave=SECURELOCK,
                              securelock_version="v3")
     assert (answer["state"], answer["from_cache"], answer["standing"]) == ({"no cid": True}, True, SAVED)
-    cache.set("polygon_amoy", AMOY_REGISTRY, ENCLAVE_WALLET, "counter", {"no cid": True}, 2, None)
+    cache.set(CHAINS[AMOY], AMOY_REGISTRY, ENCLAVE_WALLET, "counter", {"no cid": True}, 2, None)
     assert _read(runner) == ({"network": "amoy"}, False, True)
 
 
@@ -194,17 +212,45 @@ def _asked(w, key, **settings):
 
 
 @pytest.mark.parametrize("key", ["it's", 'say "hi"', "back\\slash", "two\nlines", "zürich-état-東京", "profile-7"])
-def test_the_state_fetch_payload_names_the_key_as_a_string_literal_of_the_language(w, key):
+def test_the_state_fetch_payload_names_the_key_as_the_literal_json_stringify_writes(w, key):
     """A key with a single quote, a double quote, a backslash, a line end and one outside ASCII: the payload is
-    esr_fetch(<json.dumps(key, ensure_ascii=False)>), and Python reads the literal back as the key."""
+    ecld.fetch(<json.dumps(key, ensure_ascii=False)>), whose literal reads back as the key."""
     payload = _asked(w, key)
-    assert payload == f"esr_fetch({json.dumps(key, ensure_ascii=False)})"
-    assert payload.startswith("esr_fetch(") and payload.endswith(")")
-    assert ast.literal_eval(payload[len("esr_fetch("):-1]) == key
+    assert payload == f"ecld.fetch({json.dumps(key, ensure_ascii=False)})"
+    assert payload.startswith("ecld.fetch(") and payload.endswith(")")
+    assert json.loads(payload[len("ecld.fetch("):-1]) == key
 
 
-def test_profile_7_gives_esr_fetch_of_its_double_quoted_literal(w):
-    assert _asked(w, "profile-7") == 'esr_fetch("profile-7")'
+def test_profile_7_gives_ecld_fetch_of_its_double_quoted_literal(w):
+    assert _asked(w, "profile-7") == 'ecld.fetch("profile-7")'
+
+
+def test_a_lone_surrogate_is_its_escape_in_the_payload_and_a_pair_of_halves_its_character(w):
+    payload = _asked(w, "\ud800")
+    assert payload == 'ecld.fetch("\\ud800")' and payload.encode("utf-8") == b'ecld.fetch("\\ud800")'
+    assert json.loads(payload[len("ecld.fetch("):-1]) == "\ud800"
+    assert _asked(w, "\ud83d\ude00") == 'ecld.fetch("\U0001f600")' == _asked(w, "\U0001f600")
+
+
+def test_a_key_given_as_the_two_halves_of_a_pair_finds_the_entry_of_its_character(w):
+    """The state-fetch task's result names the key of the character the two halves are (json.loads joins the
+    pair the envelope's text writes): esr_read finds that entry."""
+    runner = _runner(w, AMOY)
+    asked = []
+
+    def run(resources, enclave, version, code, **kwargs):
+        asked.append(code)
+        envelope = {"ecld": 1, "type": "json", "data": None, "esr": {"wallet": ENCLAVE_WALLET, "entries": [
+            {"key": "\U0001f600", "version": 1, "cid": CID, "state": {"smile": True}}]}}
+        reads = runner._chain()
+        head = reads.head().number
+        runner.result = runner._hold_states(reads, 0, head, head, runner._apply_envelope(
+            {"success": True, "value": json.dumps(envelope)}))
+
+    runner.run = run
+    answer = runner.esr_read("\ud83d\ude00", enclave_wallet=ENCLAVE_WALLET, securelock_enclave=SECURELOCK,
+                             securelock_version="v3")
+    assert asked == ['ecld.fetch("\U0001f600")'] and answer["state"] == {"smile": True}
 
 
 def test_a_read_code_the_caller_gives_is_the_payload_as_it_stands(w):
@@ -243,7 +289,7 @@ def test_esr_read_checks_the_entry_of_the_network_it_was_called_on_against_that_
     runner = _runner(w, AMOY)
     backend = MovingBackend(runner)
     cache = runner.enable_state_cache(backend=backend)
-    cache.set("polygon_amoy", AMOY_REGISTRY, ENCLAVE_WALLET, "counter", STATES[AMOY], 1, CID)
+    cache.set(CHAINS[AMOY], AMOY_REGISTRY, ENCLAVE_WALLET, "counter", STATES[AMOY], 1, CID)
     del w.chain.called[:]
     assert _read(runner) == ({"network": "amoy"}, True, True)
     assert backend.moved and (runner.network_name, runner.network_type) == BLOXBERG
@@ -257,21 +303,25 @@ def test_esr_read_runs_no_state_fetch_task_on_a_network_the_runner_was_moved_to(
     registry's), and the runner is on another network when the task would be run: none is run."""
     runner = _runner(w, AMOY)
     cache = runner.enable_state_cache(backend=MovingBackend(runner))
-    cache.set("polygon_amoy", AMOY_REGISTRY, ENCLAVE_WALLET, "counter", STATES[AMOY], 2, cidv1_raw(b"another"))
+    cache.set(CHAINS[AMOY], AMOY_REGISTRY, ENCLAVE_WALLET, "counter", STATES[AMOY], 2, cidv1_raw(b"another"))
     with pytest.raises(RuntimeError) as refused:
         _read(runner)
     assert str(refused.value) == (
-        "esr_read('counter') was called on POLYGON AMOY, and the runner was moved to BLOXBERG TESTNET before "
+        'esr_read("counter") was called on POLYGON AMOY, and the runner was moved to BLOXBERG TESTNET before '
         "its state-fetch task: no task was run. Call esr_read again on the network meant.")
     assert w.tasks == []
 
 
-def test_in_local_mode_a_results_states_are_cached_as_it_states_them_under_no_registry():
+def test_in_local_mode_a_results_states_are_cached_as_it_states_them_under_local_and_no_registry():
     runner = EthernityCloudRunner("LOCAL")
+    backend = {}
+    runner.enable_state_cache(backend=backend)
     envelope = {"ecld": 1, "type": "json", "data": None, "esr": {"wallet": ENCLAVE_WALLET, "entries": [
         {"key": "counter", "version": 3, "cid": CID, "state": {"local": True}}, {"key": 1, "version": 1}]}}
     result = runner._local_states(runner._apply_envelope({"success": True, "value": json.dumps(envelope)}))
     assert [item["standing"] for item in result["result_states"]] == [None, None]
     assert result["result_states"][0]["why"] == "LOCAL mode reads no chain"
-    entry = runner.state_cache.get("local_testnet", "", ENCLAVE_WALLET, "counter")
-    assert (entry["state"], entry["version"], entry["registry"]) == ({"local": True}, 3, "")
+    assert list(backend) == [f"LOCAL||{ENCLAVE_WALLET.lower()}|counter"]
+    entry = runner.state_cache.get("LOCAL", "", ENCLAVE_WALLET, "counter")
+    assert (entry["state"], entry["version"], entry["registry"], entry["chainId"]) == ({"local": True}, 3, "",
+                                                                                        "LOCAL")

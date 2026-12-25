@@ -347,6 +347,29 @@ def test_attach_task_of_an_order_placed_hours_ago_rejects_it_and_cancels_its_req
     assert w.pox.requests[request_id]["status"] == 2 and not w.runner.is_running()
 
 
+def test_attach_task_on_a_pox_of_another_version_is_refused_and_approves_nothing(monkeypatch):
+    w, _, _, request_id, order_id = _attachable(monkeypatch)
+    w.pox.version = "1.0"
+    w.chain.mine()
+    with pytest.raises(RuntimeError) as refused:
+        w.runner.attach_task(order_id)
+    assert str(refused.value) == (f"The PoX {POX} answers VERSION() '1.0', not '2.0': it is no PoX of this "
+                                  "release. Nothing was sent.")
+    assert _sent(w) == [] and w.pox.orders[order_id]["status"] == 0
+
+
+def test_a_direct_read_of_a_running_order_on_a_pox_of_another_version_ends_with_the_check(monkeypatch):
+    """The order is PROCESSING with no result, and the runner has checked no PoX: the figures of its end are
+    read through the terms reads, whose check of the PoX refuses it once and ends the read."""
+    w, _, _ = _order(monkeypatch)
+    w.runner.release_contracts = None
+    w.pox.version = "1.0"
+    w.chain.mine()
+    with pytest.raises(RuntimeError) as refused:
+        w.runner.get_result_from_order(0)
+    assert "answers VERSION() '1.0'" in str(refused.value) and _sent(w) == []
+
+
 def test_attach_task_approves_an_open_order_and_reads_its_result(monkeypatch):
     w, endpoints, keys, request_id, order_id = _attachable(monkeypatch)
     stored, result_txt, cid = stored_of(keys, order_id, wait.CHAIN, POX, text="attached")

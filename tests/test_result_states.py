@@ -7,12 +7,16 @@ an entry is SAVED where the registry's pointer is its cid, REPLACED where the
 key's chain holds its save under a later one, REFUSED where a CommitRefused of
 the order names its key, UNSAVED otherwise; only a saved state is cached; an
 entry outside the form of a state, of an esr whose wallet is outside its form,
-past the first 256 or of a PoX that names no registry has no standing; the
-result's dict passes json.dumps."""
+past the first 256 or of a PoX that names no registry has no standing; a key
+that holds a lone surrogate is read to its end and a wallet in mixed case is
+read as its address; a key is told by its literal; the result's dict passes
+json.dumps."""
 import json
 import logging
 
 import pytest
+from eth_utils import keccak
+from web3 import Web3
 
 import test_order_end as order_end
 import test_result_wait as wait
@@ -22,7 +26,8 @@ from ethernity_cloud_runner_py.ipfs import cidv1_raw
 from ethernity_cloud_runner_py.result_states import (KEY_CHAIN_COMMITS, MAX_ENTRIES, REFUSED, REPLACED, SAVED,
                                                      UNSAVED, entry_refusal, wallet_refusal)
 from ethernity_cloud_runner_py.runner import (ESR_NO_STATE, NO_STATE, PAST_ENTRIES, STATE_REFUSED, STATE_REPLACED,
-                                              STATE_UNSAVED, STATE_WALKED, STATES_PAST, STATES_UNREAD)
+                                              STATE_UNSAVED, STATE_WALKED, STATES_PAST, STATES_UNREAD,
+                                              EthernityCloudRunner)
 from ethernity_cloud_runner_py.state_registry import NO_STATE_REGISTRY
 from result_standin import ENCLAVE_CHALLENGE, stored_of
 from runner_world import ADDRESSES, POX
@@ -68,7 +73,7 @@ def _result(monkeypatch, entries, before=(), during=(), caplog=None):
 
 
 def _cached(w, key="counter"):
-    return w.runner.state_cache.get(w.runner._state_network(), REGISTRY, WALLET, key)
+    return w.runner.state_cache.get(w.runner._cache_chain(), REGISTRY, WALLET, key)
 
 
 def test_the_registry_at_the_overtaking_save_gives_the_overtaken_entry_as_refused_or_unsaved(monkeypatch, caplog):
@@ -87,8 +92,8 @@ def test_the_registry_at_the_overtaking_save_gives_the_overtaken_entry_as_refuse
                         "standing": REFUSED if refused else UNSAVED, "registry_version": 5, "registry_cid": landed,
                         "refused_rows": [3] if refused else [], "why": None}
         assert _cached(w) is None
-        told = (STATE_REFUSED.format(order=0, key="counter", version=5, held=5, rows="3") if refused
-                else STATE_UNSAVED.format(order=0, key="counter", version=5, held=5))
+        told = (STATE_REFUSED.format(order=0, key='"counter"', version=5, held=5, rows="3") if refused
+                else STATE_UNSAVED.format(order=0, key='"counter"', version=5, held=5))
         assert caplog.messages.count(told) == 1
 
 
@@ -136,7 +141,7 @@ def test_a_save_of_the_result_a_later_order_replaced_is_given_as_replaced_and_no
     [item] = result["result_states"]
     assert (item["standing"], item["registry_version"], item["registry_cid"]) == (REPLACED, 3, later)
     assert _cached(w) is None
-    assert caplog.messages.count(STATE_REPLACED.format(order=0, key="counter", version=2, held=3)) == 1
+    assert caplog.messages.count(STATE_REPLACED.format(order=0, key='"counter"', version=2, held=3)) == 1
 
 
 def test_an_entry_of_version_0_with_no_cid_is_saved_where_the_registry_answers_version_0(monkeypatch):
@@ -187,7 +192,7 @@ def test_a_wallet_outside_its_form_and_an_esr_that_is_null_name_no_state(monkeyp
     assert [(item["standing"], item["why"]) for item in result["result_states"]] == [(None, why), (None, why)]
     assert caplog.messages.count(ESR_NO_STATE.format(order=0, why=why)) == 1
     assert not [m for m in caplog.messages if m.startswith("Order 0: the result's esr entry")]
-    assert w.runner.state_cache.get(w.runner._state_network(), REGISTRY, "0x" + "ab" * 19, "counter") is None
+    assert w.runner.state_cache.get(w.runner._cache_chain(), REGISTRY, "0x" + "ab" * 19, "counter") is None
     w, endpoints, keys = wait._order(monkeypatch)
     stored, result_txt, cid = wait._posts(w, keys, text=json.dumps(
         {"ecld": 1, "type": "text", "data": "x", "esr": None, "order_id": 0, "challenge": ENCLAVE_CHALLENGE}))
@@ -224,7 +229,7 @@ def test_a_key_whose_chain_is_longer_than_the_walk_reads_is_unsaved_saying_how_f
     [item] = result["result_states"]
     held = KEY_CHAIN_COMMITS + 45
     assert (item["standing"], item["registry_version"]) == (UNSAVED, held)
-    told = STATE_UNSAVED.format(order=0, key="counter", version=1, held=held) + STATE_WALKED.format(
+    told = STATE_UNSAVED.format(order=0, key='"counter"', version=1, held=held) + STATE_WALKED.format(
         walked=KEY_CHAIN_COMMITS, lowest=held - KEY_CHAIN_COMMITS + 1)
     assert caplog.messages.count(told) == 1
 
@@ -279,6 +284,71 @@ def test_a_result_read_after_the_keys_next_save_gives_its_save_as_replaced(monke
     order_end._jump(w, 24 * 3600)
     [item] = w.runner.attach_task(order_id)["result_states"]
     assert (item["standing"], item["registry_version"], item["registry_cid"]) == (REPLACED, 2, next_save)
+
+
+@pytest.mark.parametrize("held", [True, False], ids=["saved", "unsaved"])
+def test_an_entry_whose_key_holds_a_lone_surrogate_is_read_to_its_end_with_the_standing_of_its_hash(
+        monkeypatch, caplog, held):
+    """The result's text writes the key as "\\ud800", which json reads as a lone surrogate: the registry holds
+    the entry's pointer under the key's hash (state_registry.key_hash), or holds none, and the read ends with
+    that standing; an unsaved entry is told once with the key's literal."""
+    key, cid = "\ud800", cidv1_raw(b"a state under a lone surrogate")
+    before = [lambda w: _commits(w, [cid], key=key)] if held else []
+    w, result = _result(monkeypatch, [{"key": key, "version": 1, "cid": cid, "state": {"n": 1}}], before=before,
+                        caplog=caplog)
+    [item] = result["result_states"]
+    assert (item["key"], item["standing"], item["registry_version"]) == (key, SAVED if held else UNSAVED,
+                                                                         1 if held else 0)
+    told = STATE_UNSAVED.format(order=0, key='"\\ud800"', version=1, held=0)
+    assert caplog.messages.count(told) == (0 if held else 1)
+    assert (_cached(w, key) is not None) is held
+    assert w.runner.esr_version(key, enclave_wallet=WALLET)["version"] == (1 if held else 0)
+    json.dumps(result)
+
+
+def test_a_key_with_a_quote_is_told_by_its_literal(monkeypatch, caplog):
+    w, result = _result(monkeypatch, [{"key": 'say "hi"', "version": 1, "cid": cidv1_raw(b"never saved")}],
+                        caplog=caplog)
+    assert result["result_states"][0]["standing"] == UNSAVED
+    told = STATE_UNSAVED.format(order=0, key='"say \\"hi\\""', version=1, held=0)
+    assert caplog.messages.count(told) == 1
+    assert told == 'Order 0: the state of key "say \\"hi\\"" the result gives at version 1 is not the state ' \
+                   "registry's, which holds version 0."
+
+
+def test_an_entry_of_a_wallet_in_mixed_case_that_is_no_checksum_has_its_standing(monkeypatch):
+    step = STEPS["after-reading-again"]
+    history = [cidv1_raw(b"v%d" % i) for i in range(1, 6)] + [step["record"]["cid"]]
+    mixed = "0x" + WALLET[2:22].lower() + WALLET[22:].upper()
+    assert mixed.lower() == WALLET.lower() and not Web3.is_checksum_address(mixed)
+    w, endpoints, keys = wait._order(monkeypatch)
+    _commits(w, history)
+    stored, result_txt, cid = wait._posts(w, keys, text=_envelope([_entry(step)], wallet=mixed))
+    endpoints.served[wait.API] = {cid: (200, result_txt)}
+    [item] = w.runner.get_result_from_order(0)["result_states"]
+    assert (item["standing"], item["registry_version"], item["why"]) == (SAVED, 6, None)
+
+
+def test_a_result_that_names_no_state_on_a_runner_that_checked_no_pox_reads_none_of_its_contracts(monkeypatch):
+    """The order holds its result when it is read; the result's esr names no entry and its field 20 is 0 (no
+    program started): its read asks the PoX for none of the contracts it names."""
+    w, endpoints, keys = wait._order(monkeypatch)
+    pointers = {"0x" + keccak(text=f"{name}()")[:4].hex() for _, name in EthernityCloudRunner.RELEASE_POINTERS}
+    asked = []
+
+    def pointer_read(method, tx):
+        data = tx.get("data") or tx.get("input") or ""
+        if method == "eth_call" and data[:10] in pointers:
+            asked.append(data[:10])
+
+    w.chain.call_hooks.append(pointer_read)
+    stored, result_txt, cid = stored_of(keys, 0, wait.CHAIN, POX, text=_envelope([]), run_block="0")
+    endpoints.served[wait.API] = {cid: (200, result_txt)}
+    node_result(w.chain, POX, wait.NODE, 0, stored, task_wallet=wait.NODE)
+    w.chain.mine()
+    result = w.runner.get_result_from_order(0)
+    assert result["success"] is True and result["result_states"] == [] and result["run_block"] == 0
+    assert asked == [] and w.runner.release_contracts is None
 
 
 def test_a_standing_is_one_of_four_words():

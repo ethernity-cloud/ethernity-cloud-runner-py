@@ -25,6 +25,7 @@ from ethernity_cloud_runner_py.contract.abi import poxAbi
 from ethernity_cloud_runner_py.contract.abi.keySetAbi import (APPROVALS_ABI, KEY_STORE_ABI, POX_APPROVALS_ABI,
                                                              VALIDATOR_REGISTRY_ABI)
 from ethernity_cloud_runner_py.ipfs import cid_pointer
+from ethernity_cloud_runner_py.state_registry import key_hash
 
 ESTIMATE = 100_000
 NOT_HELD = "header not found"
@@ -1210,16 +1211,17 @@ class StateRegistry:
 
 
 def state_commit(chain, registry_address, wallet, key, cid):
-    """A commit of `cid` under the key of text `key` of `wallet` that the registry takes in the next block."""
+    """A commit of `cid` under the key of text `key` of `wallet` (its hash state_registry.key_hash) that the
+    registry takes in the next block."""
     kind, digest = cid_pointer(cid)
-    chain.actions.append((registry_address, "0x" + "00" * 20, "commit", (wallet, keccak(text=key), kind, digest)))
+    chain.actions.append((registry_address, "0x" + "00" * 20, "commit", (wallet, key_hash(key), kind, digest)))
 
 
 def commit_refused(chain, pox_address, order_id, wallet, key, position):
-    """The PoX's CommitRefused of a record of `wallet` and the key of text `key` in output row `position` of
-    `order_id`, in the next block."""
+    """The PoX's CommitRefused of a record of `wallet` and the key of text `key` (its hash
+    state_registry.key_hash) in output row `position` of `order_id`, in the next block."""
     chain.actions.append((pox_address, "0x" + "00" * 20, "refuse_commit",
-                          (order_id, wallet, keccak(text=key), position)))
+                          (order_id, wallet, key_hash(key), position)))
 
 
 def node_place(chain, pox_address, node, request_id):

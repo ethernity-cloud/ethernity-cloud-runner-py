@@ -25,17 +25,19 @@ from eth_utils import keccak
 from web3.providers.base import BaseProvider
 
 import ethernity_cloud_runner_py.rpc as rpc_module
-from chain_standin import Clock
+from chain_standin import Clock, state_commit
 from ethernity_cloud_runner_py.chain_reads import ChainReads
 from ethernity_cloud_runner_py.contract.operation.imageRegistryContract import ImageRegistryContract
 from ethernity_cloud_runner_py.contract.operation.protocolContract import protocolContract
 from ethernity_cloud_runner_py.enums import ECNetwork
+from ethernity_cloud_runner_py.ipfs import cidv1_raw
 from ethernity_cloud_runner_py.rpc import RPC_CONNECT_RETRIES, RPC_REQUEST_MAX_SECONDS, RPC_TIMEOUT
 from ethernity_cloud_runner_py.runner import CHAIN_POLL_SECONDS, RUN_END_WAIT_SECONDS, EthernityCloudRunner
 from ethernity_cloud_runner_py.sends import POLL_SECONDS, Send, Sender
 from ethernity_cloud_runner_py.session import SessionError
 from ethernity_cloud_runner_py.session_rows import close_row
 from ethernity_cloud_runner_py.state_registry import StateRegistry
+from runner_world import ADDRESSES, world
 from session_world import session_world
 from suite2_reference import spec
 
@@ -366,17 +368,29 @@ def test_a_session_wait_whose_reads_the_rpc_never_answers_reads_again_until_the_
     assert w.session.state is None
 
 
-def test_the_wait_for_a_states_version_reads_again_after_a_read_the_rpc_did_not_answer():
-    runner = EthernityCloudRunner(*AMOY)
-    state = {"wallet": SIGNER.address, "version": 2, "cid": "bafkreistate", "committed_block": 7}
-    answers = [NOT_ANSWERED, dict(state, version=1, committed_block=3), state]
+def test_the_wait_for_a_states_version_reads_again_after_a_read_the_rpc_did_not_answer(monkeypatch):
+    """The state registry the world's PoX names holds the key at version 1; the wait's first read of it is not
+    answered, its second answers version 1, and the third, once the key's second save landed, version 2."""
+    w = world(monkeypatch)
+    registry = ADDRESSES["state_registry"]
+    state_commit(w.chain, registry, SIGNER.address, "counter", cidv1_raw(b"version 1"))
+    w.chain.mine()
+    w.runner.verify_protocol()
+    started, missed, saved = w.clock.now, [], []
 
-    def esr_onchain(key, enclave_wallet, call):
-        answer = answers.pop(0)
-        if isinstance(answer, Exception):
-            raise answer
-        return answer
+    def unserved(method, tx):
+        if method == "eth_call" and tx["to"].lower() == registry.lower() and not missed:
+            missed.append(method)
+            raise NOT_ANSWERED
 
-    runner._esr_onchain = esr_onchain
-    assert runner.esr_wait_for_version("counter", 1, enclave_wallet=SIGNER.address, timeout=10, interval=0) == state
-    assert answers == []
+    def second_save(now):
+        if now - started >= 10 and not saved:
+            saved.append(now)
+            state_commit(w.chain, registry, SIGNER.address, "counter", cidv1_raw(b"version 2"))
+            w.chain.mine()
+
+    w.chain.call_hooks.append(unserved)
+    w.clock.waits.append(second_save)
+    answer = w.runner.esr_wait_for_version("counter", 1, enclave_wallet=SIGNER.address, timeout=60, interval=5)
+    assert (answer["version"], answer["cid"]) == (2, cidv1_raw(b"version 2"))
+    assert missed == ["eth_call"] and w.clock.now - started == 10
