@@ -23,9 +23,6 @@ class ImageRegistryContract:
             self.provider.middleware_onion.inject(ExtraDataToPOAMiddleware, layer=0)
         self.contract = self.provider.eth.contract(address=to_checksum_address(address), abi=REGISTRY_ABI)
 
-    def get_signer(self) -> Any:
-        return self.signer
-
     def get_contract(self) -> Contract:
         return self.contract
 

@@ -141,10 +141,6 @@ def test_the_cache_finds_an_entry_under_its_network_and_its_registry_alone():
     assert (entry["state"], entry["network"], entry["registry"]) == ({"n": 1}, "polygon_amoy", AMOY_REGISTRY)
     assert cache.get("ethereum_sepolia", AMOY_REGISTRY, ENCLAVE_WALLET, "counter") is None
     assert cache.get("polygon_amoy", REGISTRIES[BLOXBERG], ENCLAVE_WALLET, "counter") is None
-    cache.invalidate("polygon_amoy", REGISTRIES[BLOXBERG], ENCLAVE_WALLET, "counter")
-    assert cache.get("polygon_amoy", AMOY_REGISTRY, ENCLAVE_WALLET, "counter") is not None
-    cache.invalidate("polygon_amoy", AMOY_REGISTRY, ENCLAVE_WALLET, "counter")
-    assert backend == {}
 
 
 # ---- what is served ----

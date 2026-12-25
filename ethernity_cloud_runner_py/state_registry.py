@@ -25,7 +25,6 @@ from .ipfs import pointer_cid
 STATE_COMMITTED_TOPIC = keccak(text="StateCommitted(address,bytes32,uint8,bytes32,uint64,uint256,uint64,uint64)")
 # The values of a StateCommitted log that are not indexed, in their order.
 _COMMITTED_DATA = ["uint8", "bytes32", "uint64", "uint256", "uint64", "uint64"]
-ZERO_ADDRESS = "0x" + "00" * 20
 # Why a PoX that names no state registry is not read for a state.
 NO_STATE_REGISTRY = ("The PoX {pox} names no state registry: its stateRegistryAddress() is the zero address until "
                      "setStateRegistry links one. No state is read.")

@@ -1,18 +1,9 @@
 import secrets
-import time
 from typing import Any
 from eth_account import Account
 from eth_utils.address import to_checksum_address
 
 from .crypto import sha256
-
-
-def delay(seconds: int) -> None:
-    return time.sleep(seconds)
-
-
-def get_retry_delay(retry_count: int, base_delay: int = 1) -> int:
-    return base_delay * 2**retry_count
 
 
 # The bytes of a task's client challenge. The trustedzone derives the task
@@ -25,10 +16,6 @@ def generate_client_challenge() -> str:
     """A task's client challenge: CLIENT_CHALLENGE_BYTES bytes from the
     operating system's CSPRNG (secrets.token_hex), as lowercase hex."""
     return secrets.token_hex(CLIENT_CHALLENGE_BYTES)
-
-
-def is_null_or_empty(value: str) -> bool:
-    return value is None or value == ""
 
 
 def generate_wallet(client_challenge: str, enclave_challenge: str) -> Any:

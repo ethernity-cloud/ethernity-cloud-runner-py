@@ -22,14 +22,13 @@ from eth_account import Account
 
 from ethernity_cloud_runner_py import runner as runner_module
 from ethernity_cloud_runner_py import utils as utils_module
-from ethernity_cloud_runner_py.challenge_blob import read_blob
 from ethernity_cloud_runner_py.errors import FeeCeilingError
 from ethernity_cloud_runner_py.suite2_kem import KEM
 from ethernity_cloud_runner_py.utils import CLIENT_CHALLENGE_BYTES, generate_client_challenge, generate_wallet
 
 from ethernity_cloud_runner_py import ipfs
 from request_standin import Kubo, task_runner
-from suite2_reference import open_envelope
+from suite2_reference import open_envelope, read_blob
 from test_set_network import TRUSTEDZONE_PRIVATE_KEY
 
 CHALLENGE = re.compile(r"[0-9a-f]{64}")

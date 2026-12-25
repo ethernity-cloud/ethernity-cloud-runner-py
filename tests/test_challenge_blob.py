@@ -1,18 +1,22 @@
 """challenge_blob against pox-smart-contract-litvm spec/ at SPEC_COMMIT: the
 blob the runner builds of a client challenge and a result key
-(challenge-blob.json vectors.blob), the grammar's readings with the client
-challenge's bytes and the task wallet utils.generate_wallet derives from them
-(vectors.readings), and the stored line of an envelope (suite2-envelope.json
-vectors.challenge, challenge-blob.json vectors.sealed, challenge-line.json)."""
+(challenge-blob.json vectors.blob), the grammar's readings
+(suite2_reference.read_blob, the reader the tests open a challenge with)
+with the client challenge's bytes and the task wallet utils.generate_wallet
+derives from them (vectors.readings), the result key's bytes the
+MLKEM768-X25519 public key's, and the stored line of an envelope
+(suite2-envelope.json vectors.challenge, challenge-blob.json vectors.sealed,
+challenge-line.json)."""
 import base64
 import hashlib
 
 import pytest
 
-from ethernity_cloud_runner_py.challenge_blob import LINE_MAX_BYTES, challenge_line, make_blob, read_blob
+from ethernity_cloud_runner_py.challenge_blob import LINE_MAX_BYTES, RESULT_KEY_BYTES, challenge_line, make_blob
+from ethernity_cloud_runner_py.suite2_kem import KEM
 from ethernity_cloud_runner_py.utils import generate_wallet
 
-from suite2_reference import hexbytes, labelled_bytes, spec
+from suite2_reference import hexbytes, labelled_bytes, read_blob, spec
 
 
 def vectors():
@@ -36,6 +40,13 @@ def test_each_reading_gives_its_fields_its_client_challenges_bytes_and_its_walle
         assert generate_wallet(challenge, v["enclaveChallenge"]).lower() == expected["wallet"], reading["name"]
     challenge, key = read_blob(v["blob"])
     assert (challenge, key) == (v["challenge"], hexbytes(v["resultKey"]["publicKey"]))
+
+
+def test_a_result_key_is_the_mlkem768_x25519_public_key_of_its_seed():
+    v = vectors()
+    public_key = KEM.result_key_pair(hexbytes(v["resultKey"]["seed"]))[1]
+    assert public_key == hexbytes(v["resultKey"]["publicKey"])
+    assert RESULT_KEY_BYTES == len(public_key) == 1216
 
 
 def test_a_challenge_or_a_key_of_another_form_makes_no_blob():

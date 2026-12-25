@@ -18,9 +18,9 @@ from ethernity_cloud_runner_py.key_sets import KeySet
 from ethernity_cloud_runner_py.runner import EXPIRY_OFF, OUTPUT_COVER, TERMINATED, RequestError
 from ethernity_cloud_runner_py.session import (CLOSED_PAID, COUNTED, ON_ITS_WAY, PROGRAM_ENDED_TEXT, SessionError,
                                                TERMINATE_PAYS)
-from ethernity_cloud_runner_py.session_rows import NO_INPUT_ACK, close_row, fold_head
+from ethernity_cloud_runner_py.session_rows import close_row, fold_head
 from result_standin import stored_of
-from session_world import input_rows, logged_rows, session_world, texts
+from session_world import NO_INPUT_ACK, input_rows, logged_rows, session_world, texts
 from suite2_reference import hexbytes, spec
 
 # The session summaries of the two securelocks: the JavaScript one's compact, the Python one's with json's

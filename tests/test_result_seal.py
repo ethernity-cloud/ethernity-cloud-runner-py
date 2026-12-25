@@ -11,8 +11,8 @@ import hashlib
 import pytest
 
 from ethernity_cloud_runner_py.ipfs import unixfs_cid
-from ethernity_cloud_runner_py.result_seal import (BACK_MAX_BYTES, HEADER_BYTES, READER_TESTS,
-                                                   RESULT_TXT_MAX_BYTES, ResultRefused, open_result, result_info)
+from ethernity_cloud_runner_py.result_seal import (BACK_MAX_BYTES, HEADER_BYTES, RESULT_TXT_MAX_BYTES, ResultRefused,
+                                                   open_result, result_info)
 from ethernity_cloud_runner_py.suite2_kem import KEM, XWING_ENC_BYTES
 
 from suite2_reference import hexbytes, spec
@@ -33,9 +33,17 @@ def opened(result_txt, order_id, field2, cid=None):
                        v["pox"], field2)
 
 
-def test_the_readers_tests_are_the_files_in_their_order():
-    assert READER_TESTS == tuple(test["why"] for test in fixture()["reader"]["tests"])
-    assert READER_TESTS[0] == "pointer" and READER_TESTS[-1] == "utf8"
+def test_every_why_the_reader_gives_over_the_files_cases_is_a_name_of_reader_tests():
+    names = {test["why"] for test in fixture()["reader"]["tests"]}
+    v = fixture()["vectors"]
+    whys = set()
+    for case in v["cases"]:
+        try:
+            opened(case_text(case, v), case.get("orderId", v["orderId"]), case.get("field2", v["hello"]["field2"]),
+                   case["cid"])
+        except ResultRefused as refused:
+            whys.add(refused.why)
+    assert whys and whys <= names, whys - names
 
 
 def test_the_bound_of_a_result_txt_is_twice_the_envelope_of_the_largest_plaintext():

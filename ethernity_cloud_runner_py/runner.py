@@ -55,7 +55,6 @@ from .enums import (
 from .ipfs import ETHERNITY_GATEWAY, IPFSClient, PUBLIC_INTAKE, cidv1_raw
 from .utils import normalize_node_address
 import logging
-LAST_BLOCKS = 20
 TRUSTEDZONE_VERSION = "v3"
 # The VERSION() of the PoX of this release (Ethernity20.sol).
 RELEASE_VERSION = "2.0"
@@ -2637,9 +2636,6 @@ class EthernityCloudRunner:
             self._large_files = True
         return self.storage().upload_to_ipfs(ciphertext)
 
-    @staticmethod
-    def _data_bytes(value) -> bytes:
-        return value if isinstance(value, bytes) else str(value).encode("utf-8")
     def set_public_intake(self, base_url: str = PUBLIC_INTAKE) -> None:
         """The storage of the payload intake at `base_url`, under the
         current network's key: the client storage() builds when neither this

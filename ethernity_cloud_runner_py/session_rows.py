@@ -36,11 +36,6 @@ CLOSE_ROW_BYTES = (9, 13)
 TAG_BYTES = 32
 # session-rows.json outputStatus.
 OUTPUT_STATUS = {0: "ok", 1: "late", 2: "error", 3: "save"}
-# The ack of an output row that answers no input, and the base of the ack of
-# the answer of a predecessor's replay, 2^63 + its position
-# (spec/output-seal.json rows.noInputAck, rows.replayAckBase).
-NO_INPUT_ACK = 2 ** 64 - 1
-REPLAY_ACK_BASE = 2 ** 63
 # The statement form of a trustedzone's own statements
 # (spec/reserved-prefixes.json statementForm): 0xFF, "ecld-stmt-1", 0x00.
 STATEMENT_FORM = b"\xff" + b"ecld-stmt-1" + b"\x00"

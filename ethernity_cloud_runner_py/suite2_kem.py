@@ -18,17 +18,19 @@ with draft-irtf-cfrg-concrete-hybrid-kems.
   shared secret, the X25519 shared secret, the sender's share, the
   recipient's X25519 key and the label 0x5c2e2f2f5e5c.
 
-The runner reaches both through the interface Suite2Kem:
+PycaKem gives the runner both through three calls,
 encapsulate_hybrid(public_key), result_key_pair(seed) and
-decapsulate_xwing(private_key, enc). PycaKem implements it over
-pyca/cryptography (ML-KEM-1024 and ML-KEM-768 from 47.0.0, P-384 ECDH,
-X25519); SHAKE-256 and SHA3-256 are hashlib's. The keyless tests of a P-384
+decapsulate_xwing(private_key, enc), over pyca/cryptography (ML-KEM-1024 and
+ML-KEM-768 from 47.0.0, P-384 ECDH, X25519); SHAKE-256 and SHA3-256 are
+hashlib's. The `kem` argument of suite2_envelope.seal, SealOf.envelope and
+result_seal.open_result is an object of the three calls, KEM (a PycaKem)
+where none is given. The keyless tests of a P-384
 point and of an ML-KEM encapsulation key (p384_point_valid,
 mlkem_modulus_valid) are this module's own arithmetic.
 """
 
 import hashlib
-from typing import NamedTuple, Protocol, Tuple
+from typing import NamedTuple, Tuple
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, mlkem, x25519
@@ -107,23 +109,6 @@ def expand_xwing_seed(seed: bytes) -> Tuple[bytes, bytes]:
     return expanded[:64], expanded[64:]
 
 
-class Suite2Kem(Protocol):
-    """The interface the runner's code reaches the KEMs through."""
-
-    def encapsulate_hybrid(self, public_key: bytes) -> Tuple[bytes, bytes]:
-        """(enc, shared secret) of an encapsulation to the 1,665-byte
-        MLKEM1024-P384 public key `public_key`, its randomness from the
-        platform's cryptographic source."""
-
-    def result_key_pair(self, seed: bytes):
-        """(private key, 1,216-byte public key) of the MLKEM768-X25519
-        decapsulation key `seed`, 32 bytes."""
-
-    def decapsulate_xwing(self, private_key, enc: bytes) -> bytes:
-        """The 32-byte shared secret of the 1,120-byte MLKEM768-X25519
-        ciphertext `enc` for `private_key`."""
-
-
 class XWingPrivateKey(NamedTuple):
     """An MLKEM768-X25519 decapsulation key as PycaKem holds it: the
     ML-KEM-768 key, the X25519 key and the X25519 public key."""
@@ -133,7 +118,13 @@ class XWingPrivateKey(NamedTuple):
 
 
 class PycaKem:
-    """Suite2Kem over pyca/cryptography."""
+    """The two KEMs over pyca/cryptography: encapsulate_hybrid(public_key),
+    (enc, shared secret) of an encapsulation to the 1,665-byte
+    MLKEM1024-P384 public key, its randomness from the platform's
+    cryptographic source; result_key_pair(seed), (private key, 1,216-byte
+    public key) of the 32-byte MLKEM768-X25519 decapsulation key `seed`;
+    decapsulate_xwing(private_key, enc), the 32-byte shared secret of the
+    1,120-byte MLKEM768-X25519 ciphertext `enc`."""
 
     def encapsulate_hybrid(self, public_key: bytes) -> Tuple[bytes, bytes]:
         public_key = bytes(public_key)

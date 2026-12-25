@@ -102,17 +102,6 @@ HOUR_SECONDS = 3600
 # 2^32, a position's.
 LOW_ACKS = 2 ** 32
 
-SESSION_STATUS_NAMES = {
-    0: "closed",
-    1: "complete-at-timeout",
-    2: "expired-idle",
-    3: "expired-unprocessed",
-    4: "flooded",
-    5: "unsupported-securelock",
-    6: "transferred",
-    7: "transfer-forced",
-}
-
 # The names of the code of an error row by the notices' table
 # (spec/output-seal.json notices.table: 5 a payload with no input handler, 7
 # an input that begins with a reserved prefix, 50 a row outside the layouts,

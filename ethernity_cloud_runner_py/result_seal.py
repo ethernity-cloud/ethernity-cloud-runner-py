@@ -31,9 +31,6 @@ FORMAT = 0x01
 HEADER_BYTES = 26
 # The label of the info (spec proof-tags.json labels), with its 0x00.
 LABEL = b"ecld-s2-result-seal\x00"
-# The reader's tests in their order (reader.tests); the first that fails is
-# the refusal. A failure of pointer is no answer yet.
-READER_TESTS = ("pointer", "hex", "form", "orderId", "lengths", "aead", "checksum", "utf8")
 LOWER_HEX = re.compile(rb"[0-9a-f]*")
 BACK_MAX_BYTES = 8388608
 RESULT_TXT_MAX_BYTES = 2 * (HEADER_BYTES + suite2_kem.XWING_ENC_BYTES + BACK_MAX_BYTES + suite2_hpke.NT)
@@ -41,7 +38,8 @@ RESULT_TXT_MAX_BYTES = 2 * (HEADER_BYTES + suite2_kem.XWING_ENC_BYTES + BACK_MAX
 
 class ResultRefused(ValueError):
     """A result.txt that does not open for its order; `why` is the first
-    test of READER_TESTS it fails."""
+    test of open_result it fails (spec result-seal.json reader.tests), a
+    failure of pointer no answer yet."""
 
     def __init__(self, why: str) -> None:
         super().__init__(f"the result does not open ({why})")
@@ -59,8 +57,9 @@ def open_result(result_txt: bytes, cid: str, order_id: int, private_key, chain_i
                 kem=suite2_kem.KEM) -> str:
     """The text of the bytes `result_txt` read where the stored result of
     order `order_id` on the PoX `pox` of chain `chain_id` names the CID
-    `cid`, opened under `private_key`, a key of kem.result_key_pair, in the
-    order of READER_TESTS: the bytes give `cid` by the pointer rule
+    `cid`, opened under `private_key`, a key of kem.result_key_pair, by its
+    tests in this order (pointer, hex, form, orderId, lengths, aead,
+    checksum, utf8): the bytes give `cid` by the pointer rule
     (ipfs.unixfs_cid); lower-case hex of whole bytes; the magic, the format,
     kem_id, kdf_id, aead_id and mode; the order; encLen 1,120, ctLen at least
     16 and the envelope's length; decapsulation, the key schedule and the

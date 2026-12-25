@@ -16,14 +16,13 @@ import hashlib
 import pytest
 
 from ethernity_cloud_runner_py import ipfs
-from ethernity_cloud_runner_py.challenge_blob import read_blob
 from ethernity_cloud_runner_py.enums import ZERO_CHECKSUM
 from ethernity_cloud_runner_py.ipfs import INTAKE_TAKES_NO_FILE, StorageRefused, cidv1_raw
 from ethernity_cloud_runner_py.request_strings import raw_cid_digest, suite_of
 from ethernity_cloud_runner_py.suite2_kem import KEM
 
 from request_standin import Kubo, task_runner
-from suite2_reference import open_envelope
+from suite2_reference import open_envelope, read_blob
 from test_set_network import TRUSTEDZONE_PRIVATE_KEY
 
 

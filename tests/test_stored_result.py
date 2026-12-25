@@ -3,7 +3,7 @@ grammar of every vector of result-fields.json `stored`; each vector of
 `v6t.vectors` and `v6t.longest` read in the members' order (the grammar, the
 order, the PoX, the chain, the signer the file states, the form and the tag
 over the pointer of the CID that follows the transaction, the code) with its
-closing position and its run's block by position; `v6.writers` by position;
+run's block by position; `v6.writers`' run's block by position;
 agent-objects.json `vectors.result`, `endedBeforeLoop` and `terminated`. Then
 read_result over stored results signed here by the task wallet a client
 challenge and field 3 derive, each test of its order failing in turn."""
@@ -17,8 +17,8 @@ from web3 import Web3
 from ethernity_cloud_runner_py import proof_tags, stored_result
 from ethernity_cloud_runner_py.ipfs import unixfs_cid
 from ethernity_cloud_runner_py.proof_tags import OrderOf
-from ethernity_cloud_runner_py.stored_result import (ADD_RESULT_SELECTOR, FieldRefused, closing_position,
-                                                     pointer_of, read_result, read_stored, run_block, stored_cid)
+from ethernity_cloud_runner_py.stored_result import (ADD_RESULT_SELECTOR, FieldRefused, pointer_of, read_result,
+                                                     read_stored, run_block, stored_cid)
 
 from suite2_reference import hexbytes, spec
 
@@ -87,10 +87,6 @@ def test_each_v6t_vector_reads_as_the_members_read_it_with_its_fields_by_positio
         if why is not None:
             continue
         assert read.code == int(expected["code"]), vector["name"]
-        position = closing_position(fields, fields[11] != "0f")
-        stated = expected["closingPosition"]
-        assert position == (None if stated is None else (int(stated["closeBlock"]), int(stated["closeRows"]))), \
-            vector["name"]
         run = run_block(fields[:-1])
         if isinstance(vector["run"], dict):
             assert run == FieldRefused(20, vector["run"]["invalid"]["why"]), vector["name"]
@@ -125,14 +121,6 @@ def test_each_writer_vector_reads_by_position():
     for writer in writers:
         fields = writer["result"].split(":")
         assert len(fields) == writer["fieldCount"], writer["name"]
-        position = closing_position(fields, writer["sessionRequest"])
-        expected = writer["expected"]
-        if "invalid" in expected:
-            assert position == FieldRefused(expected["invalid"]["field"], expected["invalid"]["why"]), writer["name"]
-        else:
-            stated = expected["closingPosition"]
-            assert position == (None if stated is None else (int(stated["closeBlock"]), int(stated["closeRows"]))), \
-                writer["name"]
         run = run_block(fields)
         if isinstance(writer["run"], dict):
             assert run == FieldRefused(20, writer["run"]["invalid"]["why"]), writer["name"]

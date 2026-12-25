@@ -17,10 +17,10 @@ beside the network's), the signer (the task wallet the client challenge and
 the result's field 3 derive), the form of a suite-2 result and its tag over
 the pointer of the CID after the transaction, its twenty-two fields, then the
 task code. The fields
-of the result string are read by position: closing_position its fields 18
-and 19 and run_block its field 20, on a suite-2 result of twenty-two fields
-or more with its tag, and output_rows its fields 10, 9 and 15 on a result
-that holds field 11, a plain task's and a session's.
+of the result string are read by position: run_block its field 20, on a
+suite-2 result of twenty-two fields or more with its tag, and output_rows its
+fields 10, 9 and 15 on a result that holds field 11, a plain task's and a
+session's.
 """
 import base64
 import re
@@ -56,13 +56,9 @@ DIGITS = frozenset("0123456789")
 CID_TEXT = re.compile(r"b[a-z2-7]{58}")
 POINTER_KINDS = {0x55: 2, 0x70: 3}
 # Field 20, the run's block, read from a suite-2 result of twenty-two fields
-# or more with its tag; fields 18 and 19, the closing position, from one of
-# twenty or more; field 11 the session's status, 0f on a plain task.
+# or more with its tag; field 11 the session's status.
 RUN_FIELD = 20
-CLOSE_FIELDS = (18, 19)
-CLOSING_READ_FIELDS = 20
 SESSION_STATUS_FIELD = 11
-PLAIN_STATUS = "0f"
 # An order's output rows, a plain task's (result-fields.json
 # v6.plainTaskRows, fields) and a session's alike: field 10 the count of its
 # output rows, a plain decimal of at most 2^32 - 1; field 9 their head, 64
@@ -296,8 +292,7 @@ def read_result(stored: bytes, order_id: int, chain_id: int, pox: str, client_ch
 class FieldRefused(NamedTuple):
     """A field of the result string outside its form: its index and the
     test it fails (empty, leadingZero, notDigit, aboveMax; absent for a
-    result too short to hold it; rowsWithoutBlock, sessionDisagrees,
-    pairWithoutSession of the closing position)."""
+    result too short to hold it)."""
     field: int
     why: str
 
@@ -315,32 +310,6 @@ def field_refusal(text: str, maximum: int = UINT64_MAX) -> Optional[str]:
     if int(text) > maximum:
         return "aboveMax"
     return None
-
-
-def closing_position(fields: List[str], session_request: bool) -> Union[None, tuple, FieldRefused]:
-    """The closing position (closeBlock, closeRows) of the result whose
-    fields are `fields`, on a session request or not (its metadata3 names a
-    session): None for fewer than twenty fields and for the pair 0 and 0;
-    else fields 18 and 19 plain decimal at most 2^64 - 1, field 11 a session
-    status on a session request and 0f on another, closeBlock 0 only with
-    closeRows 0, and no pair under 0f; FieldRefused for an invalid form."""
-    if len(fields) < CLOSING_READ_FIELDS:
-        return None
-    for index in CLOSE_FIELDS:
-        why = field_refusal(fields[index])
-        if why:
-            return FieldRefused(index, why)
-    status = fields[SESSION_STATUS_FIELD]
-    if (status == PLAIN_STATUS) == session_request:
-        return FieldRefused(SESSION_STATUS_FIELD, "sessionDisagrees")
-    close_block, close_rows = int(fields[18]), int(fields[19])
-    if close_block == 0 and close_rows != 0:
-        return FieldRefused(18, "rowsWithoutBlock")
-    if status == PLAIN_STATUS and close_block != 0:
-        return FieldRefused(SESSION_STATUS_FIELD, "pairWithoutSession")
-    if close_block == 0:
-        return None
-    return close_block, close_rows
 
 
 def output_rows(fields: List[str]) -> Optional[Tuple[Optional[int], Optional[str], Optional[int]]]:

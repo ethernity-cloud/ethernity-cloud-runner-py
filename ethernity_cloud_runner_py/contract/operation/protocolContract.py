@@ -2,7 +2,6 @@ import os
 import re
 import threading
 from typing import Any, Optional
-from eth_account.messages import encode_defunct
 from eth_typing import Address
 from web3 import Web3
 from web3.contract.contract import Contract
@@ -169,18 +168,7 @@ class protocolContract:
                 f"not called, with the environment variable {MAX_FEE_PER_GAS_ENV} (a whole number of gwei).")
         return {"type": "0x2", "maxFeePerGas": max_fee_per_gas, "maxPriorityFeePerGas": priority_fee}
 
-    def get_signer(self) -> Any:
-        return self.signer
-    def get_contract(self) -> Contract:
-        return self.protocol_contract
     def get_provider(self) -> Web3:
         return self.provider
     def get_current_wallet(self) -> Any:
         return self.signer
-
-    def sign_message(self, message: str) -> Any:
-        if isinstance(message, bytes):
-            message = message.decode("utf-8")
-        return self.provider.eth.account.sign_message(
-            encode_defunct(text=message), self.signer._private_key
-        )

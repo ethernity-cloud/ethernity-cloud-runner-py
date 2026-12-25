@@ -1,15 +1,15 @@
 """The task codes the trustedzone asserts at a handover or a termination
-(41, 42, 43) and the session notice 54 are named, as the constants of
-pox-smart-contract-litvm spec/result-v5.json at SPEC_COMMIT name them
-(tests/litvm_spec.py; the tests that read it skip where no checkout holds the
-commit)."""
+(41, 42, 43) are named, as the constants of pox-smart-contract-litvm
+spec/result-v5.json at SPEC_COMMIT name them (tests/litvm_spec.py; the tests
+that read it skip where no checkout holds the commit), and so is the session
+notice 54."""
 import pytest
 
 from ethernity_cloud_runner_py.enums import (
     ECOrderTaskStatus,
     task_status_name,
 )
-from ethernity_cloud_runner_py.session import SESSION_ERROR_CODE_NAMES, SESSION_STATUS_NAMES
+from ethernity_cloud_runner_py.session import SESSION_ERROR_CODE_NAMES
 from litvm_spec import SPEC_COMMIT, spec_or_skip
 
 
@@ -38,11 +38,8 @@ def test_the_table_matches_the_fixture_constants(result_v5):
     assert ECOrderTaskStatus[constants["serviceTransferForcedCode"]] == "SERVICE_TRANSFER_FORCED"
 
 
-def test_session_notice_54_and_the_session_statuses_are_named(result_v5):
+def test_session_notice_54_is_named():
     assert SESSION_ERROR_CODE_NAMES[54] == "session-replay-unavailable"
-    codes = result_v5["constants"]["sessionStatusCodes"]
-    assert codes["transferred"] == 6 and codes["transfer-forced"] == 7
-    assert {code: name for name, code in codes.items()} == SESSION_STATUS_NAMES
 
 
 def test_the_transfer_examples_carry_the_handover_codes(result_v5):

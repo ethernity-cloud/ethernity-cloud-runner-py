@@ -70,17 +70,6 @@ def task_status_name(code: int) -> str:
     return ECOrderTaskStatus.get(code, f"UNKNOWN_{code}")
 
 
-class ECOrderTaskStatusCode(Enum):
-    SUCCESS = "SUCCESS"
-    SYSTEM_ERROR = "SYSTEM_ERROR"
-    KEY_ERROR = "KEY_ERROR"
-    SYNTAX_WARNING = "SYNTAX_WARNING"
-    BASE_EXCEPTION = "BASE_EXCEPTION"
-    PAYLOAD_NOT_DEFINED = "PAYLOAD_NOT_DEFINED"
-    PAYLOAD_CHECKSUM_ERROR = "PAYLOAD_CHECKSUM_ERROR"
-    INPUT_CHECKSUM_ERROR = "INPUT_CHECKSUM_ERROR"
-    EXECVE = "EXECVE"
-
 # An -unsafe network: a network type ending in _UNSAFE, with the chain of the
 # type it is named after and the trustedzones that run without a CAS, whose
 # names end in -unsafe. The runner runs an -unsafe trustedzone only on an

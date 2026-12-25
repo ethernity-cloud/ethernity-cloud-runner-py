@@ -38,7 +38,6 @@ FORM = 0x01
 HEADER_BYTES = 12
 SESSION_NAME_MAX_BYTES = 247
 RECORD_SUFFIX = "/keyset/2"
-DIGEST_BYTES = 32
 # The checks of a value in their order, each with what its failure says.
 CHECKS = {
     "K1": "it holds no suite-2 key set",

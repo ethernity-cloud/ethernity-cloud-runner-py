@@ -12,8 +12,7 @@ import json
 import pytest
 
 from ethernity_cloud_runner_py.session import PROGRAM_ENDED_TEXT, ROWS_USED, SessionError
-from ethernity_cloud_runner_py.session_rows import NO_INPUT_ACK
-from session_world import session_world
+from session_world import NO_INPUT_ACK, session_world
 from suite2_reference import hexbytes, spec
 
 

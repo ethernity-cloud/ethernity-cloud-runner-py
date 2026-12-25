@@ -176,10 +176,9 @@ class StateCache:
 
     Default backend is an in-memory dict; pass `file=` for JSON persistence
     across restarts, or `backend=` with any dict-like object implementing
-    __getitem__/__setitem__/__delitem__/__contains__ (plus .keys()) to plug in
-    custom storage.
+    __getitem__/__setitem__/__contains__ (or get) to plug in custom storage.
 
-    get, set and invalidate take the network and the state registry an entry
+    get and set take the network and the state registry an entry
     belongs to, and an entry set under one network or one registry is found
     under no other: the state registry each network's PoX names holds its
     own state for a wallet and a key. The runner passes its network's key,
@@ -235,25 +234,4 @@ class StateCache:
         }
         with self._lock:
             self._backend[self._k(network, registry, wallet, key)] = entry
-            self._persist()
-
-    def invalidate(self, network, registry, wallet, key):
-        with self._lock:
-            try:
-                del self._backend[self._k(network, registry, wallet, key)]
-            except KeyError:
-                pass
-            self._persist()
-
-    def clear(self):
-        with self._lock:
-            try:
-                keys = list(self._backend.keys())
-            except Exception:
-                keys = []
-            for k in keys:
-                try:
-                    del self._backend[k]
-                except KeyError:
-                    pass
             self._persist()

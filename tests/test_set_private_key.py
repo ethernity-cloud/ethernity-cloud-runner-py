@@ -127,7 +127,6 @@ def test_a_connected_runner_holds_a_contract_of_its_network_for_the_new_wallet(c
     assert runner.signer.address == B
     assert runner.contract is not left
     assert runner.contract.signer is runner.signer
-    assert runner.contract.get_signer() is runner.signer
     assert runner.contract.get_current_wallet() is runner.signer
     assert runner.contract.network_config is entry
     assert runner.contract.provider.provider.url == entry.RPC_URL
@@ -155,7 +154,7 @@ def test_the_wallet_left_keeps_nothing_in_hand(chain):
     runner.node_address = "0x" + "22" * 20
     runner._esr_wallet_memo[SECURELOCK] = "0x" + "ee" * 20
     assert runner.image_registry_contract is not None
-    assert runner.image_registry_contract.get_signer().address == A
+    assert runner.image_registry_contract.signer.address == A
     assert runner.order_id == ORDER
     runner.set_private_key(KEY_B)
     assert runner.image_registry_contract is None

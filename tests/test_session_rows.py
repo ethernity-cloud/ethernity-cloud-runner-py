@@ -16,6 +16,7 @@ from eth_utils import keccak, to_checksum_address
 from ethernity_cloud_runner_py import proof_tags, session_rows
 from ethernity_cloud_runner_py.ipfs import cid_pointer, unixfs_cid
 from ethernity_cloud_runner_py.suite2_envelope import KIND_SESSION_INPUT, seal
+from session_world import NO_INPUT_ACK
 from suite2_reference import GivenKem, encapsulate_hybrid, hexbytes, hybrid_key_pair, labelled_bytes, spec
 
 
@@ -195,5 +196,4 @@ def test_the_figures_of_the_rows_are_the_layouts_of_version_2():
     assert (session_rows.OUTPUT_BODY_BYTES, session_rows.TAG_BYTES) == at("outputV2", "tag")
     assert (session_rows.INPUT_BODY_BYTES, session_rows.TAG_BYTES) == at("inputV2", "tag")
     assert session_rows.CLOSE_ROW_BYTES == tuple(layouts["close"]["bytes"])
-    assert session_rows.NO_INPUT_ACK == int(spec("output-seal.json")["rows"]["noInputAck"])
-    assert session_rows.REPLAY_ACK_BASE == int(spec("output-seal.json")["rows"]["replayAckBase"])
+    assert NO_INPUT_ACK == int(spec("output-seal.json")["rows"]["noInputAck"])

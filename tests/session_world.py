@@ -29,6 +29,9 @@ from runner_world import ADDRESSES, COMPOSE, SECURELOCK_TREE, TRUSTEDZONE, TRUST
 NODE = to_checksum_address("0x" + "22" * 20)
 OTHER = to_checksum_address("0x" + "44" * 20)
 STATUS = {name: number for number, name in session_rows.OUTPUT_STATUS.items()}
+# The ack of an output row that answers no input (spec/output-seal.json rows.noInputAck), which
+# tests/test_session_rows.py holds to the file.
+NO_INPUT_ACK = 2 ** 64 - 1
 # The CID of the challenge line the session's request names.
 CHALLENGE_CID = cidv1_raw(b"the challenge line")
 

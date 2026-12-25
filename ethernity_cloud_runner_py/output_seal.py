@@ -29,11 +29,6 @@ OUTPUT_FORMAT = 0x01
 OUTPUT_HEADER_BYTES = 34
 # The label of the info (spec proof-tags.json labels), with its 0x00.
 OUTPUT_LABEL = b"ecld-s2-output-seal\x00"
-# The reader's tests of an output row in their order (reader.tests a to l):
-# the start's and the row's are the session's (session.py, session_rows.py),
-# the others read_output_object's.
-OUTPUT_READER_TESTS = ("start", "row", "none", "pointerKind", "pointer", "hex", "form", "orderId", "position",
-                       "lengths", "aead", "checksum")
 # The most bytes of a stored object an output row names: the lower-case hex
 # of an envelope of at most BACK_MAX_BYTES of plaintext (output-seal.json
 # bounds).

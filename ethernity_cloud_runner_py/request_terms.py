@@ -64,8 +64,8 @@ QUOTE_PAGE_DEFAULT = 650
 # minBidWei while no node is counted.
 NO_NODE = 2 ** 256 - 1
 # The fields of IPoxMatching.ParameterSet the runner reads, by position.
-SET_EFFECT_AT, SET_CLAIMS, SET_MESSAGE_MAX_BYTES, SET_FILE_MAX_BYTES = 0, 1, 30, 31
-SET_INPUT_SECONDS, SET_INPUT_BLOCKS = 34, 35
+SET_EFFECT_AT, SET_MESSAGE_MAX_BYTES, SET_FILE_MAX_BYTES = 0, 30, 31
+SET_INPUT_SECONDS = 34
 SET_ALLOWANCE_SECONDS, SET_ALLOWANCE_BLOCKS = 36, 37
 # A request's and an order's states.
 REQUEST_AVAILABLE, REQUEST_BOOKED, REQUEST_CANCELED = 0, 1, 2
@@ -390,14 +390,11 @@ class TermsReads:
     token's, `contract_at(address, abi)` a contract on the same provider,
     `named` the contracts the PoX names (EthernityCloudRunner.verify_protocol)."""
 
-    ZERO = "0x" + "00" * 20
-
     def __init__(self, reads: ChainReads, pox, token, contract_at, named: Dict[str, str]) -> None:
         from .contract.abi import poxAbi
         self.reads = reads
         self.pox = pox
         self.token = token
-        self.named = named
         self.pricing = contract_at(named["pricing"], poxAbi.PRICING_ABI)
         self.reader = contract_at(named["reader"], poxAbi.READER_ABI)
         self.matching = None if int(named["matching"], 16) == 0 else contract_at(named["matching"],

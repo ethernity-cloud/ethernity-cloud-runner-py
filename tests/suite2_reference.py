@@ -19,10 +19,14 @@ are read from pox-smart-contract-litvm spec/ at SPEC_COMMIT
   encapsulate_xwing(public_key, randomness) the same for MLKEM768-X25519, so
   a vector's output object is sealed again from its randomness.
 - open_envelope: an enclave's opening of an ECE2 envelope the runner seals;
-  seal_result: a trustedzone's seal of an order's result to the result key.
+  read_blob: the grammar every reader applies to an opened challenge's text
+  (spec challenge-blob.json); seal_result: a trustedzone's seal of an
+  order's result to the result key.
 """
+import base64
 import hashlib
-from typing import NamedTuple
+import re
+from typing import NamedTuple, Optional, Tuple
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, mlkem, x25519
@@ -31,7 +35,11 @@ from eth_utils import keccak
 
 import mlkem_reference
 from ethernity_cloud_runner_py import suite2_hpke
+from ethernity_cloud_runner_py.challenge_blob import RESULT_KEY_BYTES, RESULT_KEY_KEM
 from litvm_spec import SPEC_COMMIT, spec_or_skip
+
+# The grammar of a two-field blob: the client challenge and the canonical padded base64 of the result key.
+BLOB_FORM = re.compile(r"challenge=([0-9a-f]{64});resultkey=" + RESULT_KEY_KEM + r":([A-Za-z0-9+/=]{1624})")
 
 
 def spec(name):
@@ -146,6 +154,22 @@ def seal_result(plaintext: bytes, result_key: bytes, order_id: int, chain_id: in
     info = b"ecld-s2-result-seal\x00" + chain_id.to_bytes(32, "big") + bytes.fromhex(pox[2:]) + header[:20]
     key, base_nonce = suite2_hpke.key_schedule(0x647A, shared_secret, info)
     return (header + enc + AESGCM(key).encrypt(base_nonce, plaintext, header)).hex()
+
+
+def read_blob(text: str) -> Tuple[str, Optional[bytes]]:
+    """(client challenge, result key) of an opened challenge's text: the 64 digits and the 1,216 bytes of a
+    two-field blob, whose key is the canonical padded base64 of 1,216 bytes; for any other text the whole
+    text and None, a challenge of one field read whole."""
+    match = BLOB_FORM.fullmatch(text)
+    if match is not None:
+        encoded = match.group(2)
+        try:
+            key = base64.b64decode(encoded, validate=True)
+        except ValueError:
+            key = None
+        if key is not None and len(key) == RESULT_KEY_BYTES and base64.b64encode(key).decode("ascii") == encoded:
+            return match.group(1), key
+    return text, None
 
 
 def open_envelope(envelope: bytes, private: HybridPrivateKey, chain_id: int, pox: str, account=None,

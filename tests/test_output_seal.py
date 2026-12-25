@@ -14,8 +14,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from ethernity_cloud_runner_py import proof_tags, session_rows, suite2_hpke
 from ethernity_cloud_runner_py.ipfs import cid_pointer, unixfs_cid
-from ethernity_cloud_runner_py.output_seal import (OUTPUT_HEADER_BYTES, OUTPUT_OBJECT_MAX_BYTES, OUTPUT_READER_TESTS,
-                                                   output_seal_info, read_output_object)
+from ethernity_cloud_runner_py.output_seal import (OUTPUT_HEADER_BYTES, OUTPUT_OBJECT_MAX_BYTES, output_seal_info,
+                                                   read_output_object)
 from ethernity_cloud_runner_py.result_seal import BACK_MAX_BYTES, ResultRefused, open_result
 from ethernity_cloud_runner_py.session import (PROGRAM_ENDED_TEXT, SESSION_ERROR_CODE_NAMES, program_ended,
                                                session_code_name)
@@ -116,7 +116,9 @@ def _edited(envelope: bytes, edit) -> bytes:
     return bytes(changed).hex().encode("ascii")
 
 
-def test_every_reading_of_vectors_readings_accepted_and_refused_in_the_readers_order():
+def _readings():
+    """Each case of vectors.readings, accepted and refused, read by the runner: (case, its stored object, the
+    row's reading, the object's reading or None where the row is not used)."""
     os_, seed, public_key = _fixtures()
     v = os_["vectors"]
     key = proof_tags.proof_key(spec("session-rows.json")["suite2Session"]["challenge"])
@@ -145,22 +147,29 @@ def test_every_reading_of_vectors_readings_accepted_and_refused_in_the_readers_o
     for vector in v["rows"]:
         if vector["name"] not in objects:
             objects[vector["name"]] = _stored_of(vector, public_key, v["pox"]) if vector.get("header") else None
-    cases = v["readings"]["accepted"] + v["readings"]["refused"]
     assert (len(v["readings"]["accepted"]), len(v["readings"]["refused"])) == (8, 14)
-    for case in cases:
+    read_each = []
+    for case in v["readings"]["accepted"] + v["readings"]["refused"]:
         stored = objects[case["name"]]
+        read = session_rows.read_output_row(hexbytes(case["row"]), case["position"], key,
+                                            _order(v, case["chainId"], case["orderId"]))
+        opened = None if read.why is not None else read_output_object(
+            read, stored, case["orderId"], case["position"], case["chainId"], v["pox"], seed)
+        read_each.append((case, stored, read, opened))
+    return read_each
+
+
+def test_every_reading_of_vectors_readings_accepted_and_refused_in_the_readers_order():
+    for case, stored, read, opened in _readings():
         if case["object"] is None:
             assert stored is None, case["name"]
         else:
             assert _sha256(stored) == case["object"]["sha256"], case["name"]
-        order = _order(v, case["chainId"], case["orderId"])
-        read = session_rows.read_output_row(hexbytes(case["row"]), case["position"], key, order)
         if read.why is not None:
             assert {"why": "row", "end": "the row is not used"} == case["expected"], case["name"]
             continue
         expected = case["expected"]
         assert {"ack": str(read.ack), "status": read.status, "code": read.code} == expected["gives"], case["name"]
-        opened = read_output_object(read, stored, case["orderId"], case["position"], case["chainId"], v["pox"], seed)
         assert opened.why == expected["why"], case["name"]
         if expected["end"] == "opens":
             assert len(opened.plaintext) == expected["plaintextBytes"], case["name"]
@@ -182,10 +191,13 @@ def test_an_outputs_object_read_as_result_txt_fails_its_form():
         raise AssertionError("an output's object opened as result.txt")
 
 
-def test_the_readers_tests_are_reader_tests_a_to_l_and_an_object_is_at_most_twice_an_envelope_of_the_bound():
+def test_every_why_the_reader_gives_is_a_name_of_reader_tests_and_an_object_is_at_most_twice_an_envelope():
     os_, _, _ = _fixtures()
-    assert OUTPUT_READER_TESTS == tuple(test["why"] for test in os_["reader"]["tests"])
+    names = {test["why"] for test in os_["reader"]["tests"]}
     assert [test["test"] for test in os_["reader"]["tests"]] == list("abcdefghijkl")
+    # A row the session's reading refuses is the reader's test "row", as the readings state it.
+    whys = {"row" if read.why is not None else opened.why for _, _, read, opened in _readings()} - {None}
+    assert whys and whys <= names, whys - names
     assert BACK_MAX_BYTES == spec("handover.json")["objects"]["backMaxBytes"]
     assert OUTPUT_OBJECT_MAX_BYTES == 2 * (BACK_MAX_BYTES + os_["bounds"]["envelopeOverheadBytes"]) == 16_779_556
     assert os_["headerBytes"] == OUTPUT_HEADER_BYTES

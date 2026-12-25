@@ -32,13 +32,13 @@ import requests
 
 from ethernity_cloud_runner_py import ipfs
 from ethernity_cloud_runner_py import suite2_envelope
-from ethernity_cloud_runner_py.challenge_blob import challenge_line, read_blob
+from ethernity_cloud_runner_py.challenge_blob import challenge_line
 from ethernity_cloud_runner_py.ipfs import unixfs_cid
 from ethernity_cloud_runner_py.suite2_envelope import KIND_CHALLENGE
 from ethernity_cloud_runner_py.suite2_kem import KEM
 
 from request_standin import API, task_runner
-from suite2_reference import open_envelope
+from suite2_reference import open_envelope, read_blob
 from test_ipfs_client import Response
 from test_set_network import TRUSTEDZONE_PRIVATE_KEY, TRUSTEDZONE_PUBLIC_KEY
 

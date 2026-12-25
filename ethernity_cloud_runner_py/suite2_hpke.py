@@ -15,7 +15,6 @@ from typing import Tuple
 KDF_HKDF_SHA384 = 0x0002
 AEAD_AES_256_GCM = 0x0002
 MODE_BASE = 0x00
-NH = 48
 NK = 32
 NN = 12
 NT = 16
