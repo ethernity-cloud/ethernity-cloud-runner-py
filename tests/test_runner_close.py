@@ -34,15 +34,10 @@ from test_set_network import (  # noqa: F401 (chain is the fixture the cases ask
     AMOY, IOTEX, KEY, ORDER, RESOURCES, SECURELOCK, _expected, _run, _runner, _switch, chain, in_session,
 )
 from test_runner_lifetime import (
-    CLOSE, CLOSE_ROW, DO_REQUEST, HELD_AT, OTHER_KEY, SWITCHES, _Hold, _held_run, _open, _read_of, _row, _sends,
+    CLOSE_ROW, HELD_AT, OTHER_KEY, SWITCHES, _Hold, _close_row_sent, _held_run, _open, _read_of, _row, _sends,
 )
 
 REQUEST_TX = "0x" + "ab" * 32
-
-
-def _a_send(contract):
-    """A send of the protocol contract: a session's close row on DO_REQUEST."""
-    return contract.add_metadata_to_request(DO_REQUEST, "etny-si", CLOSE)
 
 # The three calls that change the runner's contract, network or key, by the name their refusal gives them.
 CHANGES = {
@@ -113,7 +108,7 @@ def test_close_waits_for_a_change_building_its_contract_and_retires_what_it_assi
     assert len(built) == 1 and built[0].retired == "The runner was closed with close()"
     assert _closed_and_keyless(runner)
     with pytest.raises(RunEndedError):
-        _a_send(built[0])
+        _close_row_sent(built[0])
     assert _sends(chain) == []
 
 
@@ -144,7 +139,7 @@ def test_close_waits_for_a_set_network_in_its_round_trip_to_the_network_set(chai
     assert built[0].retired == "The runner was closed with close()"
     for contract in (left, built[0]):
         with pytest.raises(RunEndedError):
-            _a_send(contract)
+            _close_row_sent(contract)
     assert _sends(chain) == []
 
 
@@ -267,7 +262,7 @@ def test_retire_takes_the_lock_a_send_holds_while_it_hands_its_transaction_over(
     contract = runner.contract
     hold = _Hold(chain, lambda url, method, params: method == "eth_sendRawTransaction")
     outcome = {}
-    sending = _in_a_thread(lambda: _a_send(contract), outcome, "send")
+    sending = _in_a_thread(lambda: _close_row_sent(contract), outcome, "send")
     try:
         assert hold.reached.wait(10)
         retiring = _in_a_thread(lambda: contract.retire("Retired"), outcome, "retire")
@@ -280,7 +275,7 @@ def test_retire_takes_the_lock_a_send_holds_while_it_hands_its_transaction_over(
     assert waited
     assert outcome == {"send": None, "retire": None}
     with pytest.raises(RunEndedError):
-        _a_send(contract)
+        _close_row_sent(contract)
     assert len(_sends(chain)) == 1
 
 

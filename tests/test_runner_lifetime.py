@@ -49,8 +49,6 @@ from test_set_network import (  # noqa: F401 (chain is the fixture the cases ask
 OTHER_KEY = "0x" + bytes(Account.create().key).hex()
 OTHER = Account.from_key(OTHER_KEY).address
 UNREGISTERED = "a-securelock-the-registry-does-not-hold"
-# The older road's row the cases of a retired contract send (protocolContract.add_metadata_to_request).
-CLOSE = f"v1:close:{ORDER}"
 
 DETACHED = ("The runner was closed with close(): this handle of a session on POLYGON AMOY sends and reads nothing "
             "more. The session's order stays as it is on chain; attach_session(order_id) on a connected runner "
@@ -97,6 +95,13 @@ def _row(network, row):
 
 # The close row of order ORDER.
 CLOSE_ROW = close_row(ORDER)
+
+
+def _close_row_sent(contract):
+    """The close row of order ORDER sent through `contract` by a sends.Sender of the test's clock."""
+    pox = contract.pox_contract
+    return Sender(contract, lambda text: None, clock=Clock()).send(
+        Send("The close row", lambda: pox.functions.addInput(ORDER, CLOSE_ROW), lambda block: True))
 # The refusal of an attach_session of an order whose request names no session.
 NO_SESSION = f"Order {ORDER} is not a session's: its request {DO_REQUEST} names no session."
 
@@ -610,7 +615,7 @@ def test_the_contract_of_a_closed_runner_sends_nothing(chain):
     contract = runner.contract
     runner.close()
     with pytest.raises(RunEndedError) as refusal:
-        contract.add_metadata_to_request(DO_REQUEST, "etny-si", CLOSE)
+        _close_row_sent(contract)
     assert str(refusal.value) == ("The runner was closed with close(), and the protocol contract it held until "
                                   "then sends nothing after that: the transaction was not sent.")
     assert chain.log == [] and chain.wallets == []
@@ -626,15 +631,14 @@ def test_the_contract_a_change_leaves_sends_nothing(chain, switch, reason):
     SWITCHES[switch][0](runner)
     assert runner.contract is not left and runner.contract.retired is None
     run_send = Send("The approval", lambda: left.pox_contract.functions._approveOrder(ORDER), lambda block: True)
-    for send in (lambda: left.add_metadata_to_request(DO_REQUEST, "etny-si", CLOSE),
-                 lambda: Sender(left, lambda text: None, clock=Clock()).send(run_send)):
+    for send in (lambda: _close_row_sent(left), lambda: Sender(left, lambda text: None, clock=Clock()).send(run_send)):
         with pytest.raises(RunEndedError) as refusal:
             send()
         assert str(refusal.value) == (f"{reason}, and the protocol contract it held until then sends nothing "
                                       "after that: the transaction was not sent.")
     assert chain.log == [] and chain.wallets == []
     # The contract the runner holds sends.
-    runner.contract.add_metadata_to_request(DO_REQUEST, "etny-si", CLOSE)
+    _close_row_sent(runner.contract)
     assert len(_sends(chain)) == 1
 
 
@@ -655,7 +659,7 @@ def test_close_retires_the_contract_a_handle_was_made_with_before_a_connect(chai
     mark = len(chain.log)
     del chain.wallets[:]
     with pytest.raises(RunEndedError) as refusal:
-        made_with.add_metadata_to_request(DO_REQUEST, "etny-si", CLOSE)
+        _close_row_sent(made_with)
     assert str(refusal.value) == CLOSED_CONTRACT
     assert chain.log[mark:] == [] and chain.wallets == []
 
@@ -672,7 +676,7 @@ def test_close_retires_the_contract_a_run_began_with_before_a_connect(chain):
         runner.close()
         del chain.wallets[:]
         with pytest.raises(RunEndedError) as refusal:
-            began_with.add_metadata_to_request(DO_REQUEST, "etny-si", CLOSE)
+            _close_row_sent(began_with)
         assert str(refusal.value) == CLOSED_CONTRACT
         assert chain.wallets == []
     finally:
@@ -683,11 +687,13 @@ def test_close_retires_the_contract_a_run_began_with_before_a_connect(chain):
 
 
 def test_a_contract_retired_between_the_signature_and_the_send_does_not_send(chain):
+    """The contract is retired at the read of the pending count, the last request before the send signs."""
     runner = _runner(AMOY)
     contract = runner.contract
-    chain.hooks.append(lambda url, method, params: method == "eth_estimateGas" and contract.retire("Retired"))
+    chain.hooks.append(lambda url, method, params: method == "eth_getTransactionCount" and params[1] == "pending"
+                       and contract.retire("Retired"))
     with pytest.raises(RunEndedError):
-        contract.add_metadata_to_request(DO_REQUEST, "etny-si", CLOSE)
+        _close_row_sent(contract)
     assert _sends(chain) == []
 
 

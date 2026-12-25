@@ -7,10 +7,10 @@ again RPC_CONNECT_RETRIES times in the thread that built the provider: web3
 7.6 keeps the session a provider is built with for that thread and gives
 every other thread a requests.Session of its own, which makes one connection
 try. What is tried again is tried by the runner, between two requests, and
-stops for a run close() has ended: retry_operation, the receipt, order and
-result polls, the attempts of a send and the hand-over of its signed bytes
-(protocolContract._build_sign_send), the reads of read_again, the question
-of rpc_answers and a session handle's reads."""
+stops for a run close() has ended: retry_operation, the order and result
+polls, a send's reads, the hand-over of its signed bytes and its receipt's
+polls (sends.Sender), the reads of read_again, the question of rpc_answers
+and a session handle's reads."""
 import time
 from typing import Any, Callable
 

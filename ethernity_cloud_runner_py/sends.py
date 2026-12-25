@@ -23,12 +23,12 @@ to its end:
    whose base fee the fee is computed at (on a network whose table entry
    says EIP1559) and the pending count are read again at the next poll
    while their read fails, whatever the failure, and nothing is told of it.
-3. A hand-over is not taken where no node received it (every try refused
-   untaken: protocolContract.refused_untaken), where the fee ceiling refuses
-   the fee (FeeCeilingError), or where a node's answer to the first
-   hand-over names its own refusal (SendRefused, told as HANDOVER_REFUSED).
-   Answers that the nonce is
-   used or the transaction known (NOT_REFUSED) are no refusal: the node may
+3. A hand-over is not taken where no node received it (each of the
+   HANDOVER_ATTEMPTS tries of the first, HANDOVER_RETRY_SECONDS apart,
+   refused untaken: refused_untaken), where the fee ceiling refuses the fee
+   (FeeCeilingError), or where a node's answer to the first hand-over names
+   its own refusal (SendRefused, told as HANDOVER_REFUSED). Answers that the
+   nonce is used or the transaction known (NOT_REFUSED) are no refusal: the node may
    have mined these very bytes. A nonce held in the pool by another program
    of the wallet (NONCE_HELD) is passed over: the call is signed at the next
    nonce, NEXT_NONCE_ATTEMPTS times at most. Each answer is matched as a
@@ -61,10 +61,10 @@ import unicodedata
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
 import requests
+from urllib3.exceptions import ConnectTimeoutError, MaxRetryError
 from web3.exceptions import BadResponseFormat, ContractLogicError, Web3RPCError
 
 from .chain_reads import ChainReads, Clock, node_answer, node_error_message, not_held, reverts
-from .contract.operation.protocolContract import HANDOVER_ATTEMPTS, refused_untaken
 from .errors import FeeCeilingError, RunEndedError, provider_message, raw_rpc_error_message
 
 POLL_SECONDS = 5
@@ -73,8 +73,14 @@ RECEIPT_NOTICE_SECONDS = 60
 STILL_SECONDS = 180
 NOTICE_EVERY_SECONDS = 60
 NEXT_NONCE_ATTEMPTS = 20
-# The seconds between two tries of a first hand-over no node took.
+# How many times a first hand-over no node took is tried, the same bytes,
+# and the seconds between two tries.
+HANDOVER_ATTEMPTS = 5
 HANDOVER_RETRY_SECONDS = 1
+# The HTTP statuses with which an RPC answers a request it did not take: 429
+# Too Many Requests (refused_untaken). A 503 Service Unavailable is not one
+# of them: a gateway answers it also for a request it passed on.
+UNTAKEN_STATUSES = (429,)
 # What a node answers, in lower case, to bytes it may have mined: no refusal
 # (geth's and bor's "already known", formerly "known transaction",
 # Nethermind's "AlreadyKnown" and "OldNonce", OpenEthereum's and Parity's).
@@ -86,7 +92,11 @@ NONCE_HELD = ("replacement transaction underpriced", "same nonce in the queue")
 FEE_STEP = (9, 8)
 # The gas of a send: the estimate and a quarter on top, for the state moving before its block.
 GAS_MARGIN = (5, 4)
-# What a hand-over or a read raises when the RPC does not answer it.
+# What a hand-over or a read raises when the RPC does not answer it, or
+# answers what is no JSON-RPC answer: a requests error (no connection, a
+# connection reset, a timeout, an HTTP error status), a body that is not JSON
+# (json.JSONDecodeError, a ValueError), a JSON body with neither a result nor
+# an error (BadResponseFormat).
 UNANSWERED = (requests.exceptions.RequestException, ValueError, BadResponseFormat)
 
 T1 = ("The chain has made no block for {s} s (the newest is {n}). Nothing is sent again; the run goes on with "
@@ -146,6 +156,26 @@ class SendReverted(RuntimeError):
 # the lock under which a nonce is chosen.
 _OPEN: Dict[Tuple[int, str], Set[int]] = {}
 _NONCE_LOCK = threading.Lock()
+
+
+def refused_untaken(error: BaseException) -> bool:
+    """Whether the error of a hand-over shows that no node took the request:
+    an HTTP status of UNTAKEN_STATUSES, or a connection that was never made
+    (urllib3's ConnectTimeoutError and NewConnectionError: a connect timeout,
+    a connection refused, a name that does not resolve), before which
+    nothing was sent. Every other error of UNANSWERED may follow the node's
+    receipt of the request: a timeout or a reset after the request was sent,
+    an HTTP 503, 504 or another status, a body that is no JSON-RPC answer."""
+    if isinstance(error, requests.exceptions.HTTPError):
+        return error.response is not None and error.response.status_code in UNTAKEN_STATUSES
+    if isinstance(error, requests.exceptions.ConnectTimeout):
+        return True
+    if isinstance(error, requests.exceptions.ConnectionError) and error.args:
+        reason = error.args[0]
+        if isinstance(reason, MaxRetryError):
+            reason = reason.reason
+        return isinstance(reason, ConnectTimeoutError)
+    return False
 
 
 def _letter_or_digit(character: str) -> bool:

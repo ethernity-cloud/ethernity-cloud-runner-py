@@ -36,7 +36,6 @@ import ethernity_cloud_runner_py.session as session_module
 from ethernity_cloud_runner_py.contract.abi.keySetAbi import (APPROVALS_ABI, KEY_STORE_ABI, POX_APPROVALS_ABI,
                                                              VALIDATOR_REGISTRY_ABI)
 from chain_standin import Clock
-from ethernity_cloud_runner_py.contract.abi.olderCallsAbi import OLDER_CALLS_ABI
 from ethernity_cloud_runner_py.contract.abi.poxAbi import POX_ABI, REGISTRY_ABI, TOKEN_ABI
 from ethernity_cloud_runner_py.contract.operation.imageRegistryContract import ImageRegistryContract
 from ethernity_cloud_runner_py.contract.operation.protocolContract import protocolContract
@@ -89,7 +88,7 @@ EVERY_SWITCH = pytest.mark.parametrize(
 
 # The functions of the protocol, the token and the image registry, by selector.
 FUNCTIONS = {bytes(function_abi_to_4byte_selector(entry)): entry
-             for abi in (OLDER_CALLS_ABI, POX_ABI, TOKEN_ABI, REGISTRY_ABI, POX_APPROVALS_ABI,
+             for abi in (POX_ABI, TOKEN_ABI, REGISTRY_ABI, POX_APPROVALS_ABI,
                          APPROVALS_ABI, VALIDATOR_REGISTRY_ABI, KEY_STORE_ABI)
              for entry in abi if entry.get("type") == "function"}
 # The images' suite-2 key sets the registry answers, their sessions, the road

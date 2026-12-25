@@ -1,23 +1,15 @@
 import os
 import re
 import threading
-import time
 from typing import Any, Optional
 from eth_account.messages import encode_defunct
-from eth_typing import Address, HexStr
+from eth_typing import Address
 from web3 import Web3
 from web3.contract.contract import Contract
-from web3.contract.contract import ContractFunction
 from web3.middleware import ExtraDataToPOAMiddleware
-from web3.types import TxParams
-from web3.exceptions import BadResponseFormat, Web3RPCError
-import requests
-from urllib3.exceptions import ConnectTimeoutError, MaxRetryError
-from ..abi.olderCallsAbi import OLDER_CALLS_ABI
 from ..abi.poxAbi import POX_ABI, TOKEN_ABI
 from ...enums import network_entry
-from ...errors import (suppress_web3_friendly_prefix, raw_rpc_error_message, raw_rpc_error_code, FeeCeilingError,
-                       RunEndedError)
+from ...errors import FeeCeilingError, RunEndedError
 from ...rpc import rpc_provider
 
 # What a runner is told for a network whose PoX 2.0 contracts it does not
@@ -54,56 +46,6 @@ def deployment(network_name: str, network_type: str, contracts: Optional[dict] =
 # of gwei, where EthernityCloudRunner.set_max_fee_per_gas gave none
 # (protocolContract.fee_ceiling).
 MAX_FEE_PER_GAS_ENV = "ECLD_MAX_FEE_PER_GAS"
-# The wait before the next attempt of a send whose nonce, fee or gas estimate
-# read the RPC did not serve (protocolContract._build_sign_send).
-SEND_READ_RETRY_SECONDS = 1
-# How many times a signed transaction is handed to the node while the RPC
-# does not answer the hand-over, and the seconds between two hand-overs
-# (protocolContract._hand_over).
-HANDOVER_ATTEMPTS = 5
-HANDOVER_RETRY_SECONDS = 2
-# What a hand-over raises when the RPC does not answer it, or answers what is
-# not a JSON-RPC answer: a requests error (no connection, a connection reset,
-# a timeout, an HTTP error status), a body that is not JSON
-# (json.JSONDecodeError, a ValueError), a JSON body with neither a result nor
-# an error (BadResponseFormat).
-UNANSWERED = (requests.exceptions.RequestException, ValueError, BadResponseFormat)
-# The HTTP statuses with which an RPC answers a request it did not take: 429
-# Too Many Requests (refused_untaken). A 503 Service Unavailable is not one
-# of them: a gateway answers it also for a request it passed on.
-UNTAKEN_STATUSES = (429,)
-# What nodes answer to a transaction they hold already, in lower case: geth
-# and bor ("already known", formerly "known transaction"), Nethermind
-# ("AlreadyKnown"), OpenEthereum and Parity, bloxberg's ("Transaction with the
-# same hash was already imported."). Each is matched as a whole phrase
-# (_names_any): "unknown transaction" does not name "known transaction".
-ALREADY_HELD = ("already known", "alreadyknown", "known transaction", "already imported")
-
-
-def _names_any(message: str, phrases: tuple) -> bool:
-    """Whether `message` holds one of `phrases` as a whole phrase: neither
-    preceded nor followed by a letter or a digit."""
-    return any(re.search(rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])", message) for phrase in phrases)
-
-
-def refused_untaken(error: BaseException) -> bool:
-    """Whether the error of a hand-over shows that no node took the request:
-    an HTTP status of UNTAKEN_STATUSES, or a connection that was never made
-    (urllib3's ConnectTimeoutError and NewConnectionError: a connect timeout,
-    a connection refused, a name that does not resolve), before which
-    nothing was sent. Every other error of UNANSWERED may follow the node's
-    receipt of the request: a timeout or a reset after the request was sent,
-    an HTTP 503, 504 or another status, a body that is no JSON-RPC answer."""
-    if isinstance(error, requests.exceptions.HTTPError):
-        return error.response is not None and error.response.status_code in UNTAKEN_STATUSES
-    if isinstance(error, requests.exceptions.ConnectTimeout):
-        return True
-    if isinstance(error, requests.exceptions.ConnectionError) and error.args:
-        reason = error.args[0]
-        if isinstance(reason, MaxRetryError):
-            reason = reason.reason
-        return isinstance(reason, ConnectTimeoutError)
-    return False
 
 
 def _gwei(wei: int) -> str:
@@ -140,10 +82,7 @@ class protocolContract:
         # passed the check is handed over before retire() returns, and one
         # that has not is refused.
         self._send_lock = threading.Lock()
-        # The PoX through the fragments of the release (poxAbi.POX_ABI) and the
-        # call of add_metadata_to_request (olderCallsAbi).
-        self.protocol_contract = self.provider.eth.contract(address=self.protocol_address,
-                                                            abi=POX_ABI + OLDER_CALLS_ABI)
+        self.protocol_contract = self.provider.eth.contract(address=self.protocol_address, abi=POX_ABI)
         self.token_contract = self.provider.eth.contract(address=self.token_address, abi=TOKEN_ABI)
 
     @property
@@ -155,7 +94,7 @@ class protocolContract:
         was closed, moved to another network, given another wallet): every
         transaction asked of the contract after it raises
         errors.RunEndedError with that reason and is not sent
-        (_build_sign_send). A transaction being handed to the node when it is
+        (sends.Sender). A transaction being handed to the node when it is
         called is handed over first: retire() waits for that one request
         (rpc.RPC_REQUEST_MAX_SECONDS at most). The reads go on."""
         with self._send_lock:
@@ -163,9 +102,9 @@ class protocolContract:
                 self.retired = reason
     def _refuse_retired(self, handed_hash: Optional[str] = None) -> None:
         """Raises errors.RunEndedError on a contract retire() ended.
-        `handed_hash` is the hash of a transaction a hand-over of which went
-        unanswered (_hand_over): the error names it as one the node may hold
-        and mine, in its message and its transaction_hash."""
+        `handed_hash` is the hash of a transaction handed to the node before
+        (sends.Sender._hand_over): the error names it as one the node may
+        hold and mine, in its message and its transaction_hash."""
         if self.retired is None:
             return
         stopped = f"{self.retired}, and the protocol contract it held until then sends nothing after that: "
@@ -202,19 +141,6 @@ class protocolContract:
             return gwei * 10**9, f"set by the environment variable {MAX_FEE_PER_GAS_ENV}"
         return (Web3.to_wei(self.network_config.MAX_FEE_PER_GAS, self.network_config.GAS_PRICE_MEASURE),
                 "the network's default")
-    def __transaction_object(self, nonce=None) -> TxParams:
-        """The fee and nonce fields of a transaction. It carries no gas limit:
-        build_transaction then asks the node for the call's estimate, which
-        _build_sign_send sizes (a fixed figure sent an approve out of gas on
-        Sepolia, whose schedule prices a new storage slot several times the
-        local EVM's). The type is the hex string "0x2": build_transaction
-        passes the field to eth_estimateGas as given, and Tenderly's gateway
-        refuses the number 2. On a network whose table entry says EIP1559 a
-        maxFeePerGas above fee_ceiling() raises FeeCeilingError; another
-        network sends at the entry's GAS_PRICE and reads no ceiling."""
-        if nonce is None:
-            nonce = self.provider.eth.get_transaction_count(self.signer.address, "pending")
-        return {"nonce": nonce, "chainId": self.chain_id, "from": self.signer.address, **self.fee_fields()}
 
     def priority_fee(self) -> int:
         """The entry's MAX_PRIORITY_FEE_PER_GAS in wei."""
@@ -224,15 +150,13 @@ class protocolContract:
         """The fee fields of a transaction. On a network whose table entry
         says EIP1559: type "0x2", the priority fee and a maxFeePerGas of
         int(base fee * 1.1) plus the priority fee, at the base fee
-        `base_fee` or, where none is given, the latest block's; a
-        maxFeePerGas above fee_ceiling() raises FeeCeilingError. Elsewhere
-        the entry's GAS_PRICE, and no ceiling is read."""
+        `base_fee`, which the send read (sends.Sender); a maxFeePerGas above
+        fee_ceiling() raises FeeCeilingError. Elsewhere the entry's
+        GAS_PRICE, and neither `base_fee` nor the ceiling is read."""
         if self.network_config.EIP1559 != True:
             return {"gasPrice": self.provider.to_wei(self.network_config.GAS_PRICE,
                                                      self.network_config.GAS_PRICE_MEASURE)}
         ceiling, source = self.fee_ceiling()
-        if base_fee is None:
-            base_fee = self.provider.eth.get_block("latest").baseFeePerGas
         priority_fee = self.priority_fee()
         max_fee_per_gas = int(base_fee * 1.1) + priority_fee
         if max_fee_per_gas > ceiling:
@@ -245,148 +169,6 @@ class protocolContract:
                 f"not called, with the environment variable {MAX_FEE_PER_GAS_ENV} (a whole number of gwei).")
         return {"type": "0x2", "maxFeePerGas": max_fee_per_gas, "maxPriorityFeePerGas": priority_fee}
 
-
-    def _build_sign_send(self, contract_fn: ContractFunction, gas: int) -> HexStr:
-        """
-        Build, sign, and send a transaction with retry logic and special handling
-        for nonce-related Web3RPCError codes (-32000, -32010). A FeeCeilingError
-        is printed like any other failure of an attempt and raised as it is,
-        with no further attempt. A contract retire() ended raises
-        RunEndedError: before an attempt reads the nonce and the fee, and
-        again, under the lock retire() takes, right before each hand-over of
-        the signed transaction to the node. A read the transaction is built
-        from that the RPC does not serve (requests.RequestException: no
-        connection, no answer within rpc.RPC_TIMEOUT, an HTTP error status)
-        ends the attempt, and the next attempt, after SEND_READ_RETRY_SECONDS,
-        reads again. The signed transaction is handed over by _hand_over. A
-        node error answering a hand-over before any went unanswered, and
-        hand-overs every one of which was refused untaken (refused_untaken),
-        say that no node took it: a nonce error above gives another attempt,
-        and any other is raised ("Unable to send transaction: ..." for the
-        refusals). Once a hand-over has gone unanswered otherwise the node may
-        hold the transaction, and _hand_over returns its hash whatever comes
-        after, so that no other transaction is built for the send.
-        """
-        max_attempts = 20
-        current_nonce = None
-
-        for attempt in range(max_attempts):
-            self._refuse_retired()
-            handed_over = False
-            try:
-                options = self.__transaction_object(nonce=current_nonce)
-                # build_transaction fills `gas` with the node's estimate for the
-                # call on the current state; a quarter on top covers the state
-                # moving before the block, and the caller's figure, sized for
-                # the local EVM, stays as the floor.
-                tx = contract_fn.build_transaction(options)
-                tx["gas"] = max(int(tx["gas"] * 1.25), int(gas or 0))
-                signed_tx = self.provider.eth.account.sign_transaction(
-                    tx, private_key=self.signer._private_key
-                )
-                handed_over = True
-                return self._hand_over(signed_tx)
-
-            except Web3RPCError as e:
-                node_message = raw_rpc_error_message(e)
-                error_code = raw_rpc_error_code(e)
-
-                error_str = node_message.lower()
-                if error_code in (-32000, -32010):
-                    if "nonce too low" in error_str:
-                        current_nonce = None  # refetch next time
-                    elif any(
-                        phrase in error_str
-                        for phrase in [
-                            "same nonce in the queue",
-                            "replacement transaction underpriced",
-                            "transaction with same nonce in the queue",
-                        ]
-                    ):
-                        if current_nonce is None:
-                            current_nonce = options.get("nonce", 0) + 1
-                        else:
-                            current_nonce += 1
-                    else:
-                        raise
-                    continue
-                else:
-                    raise
-
-            except Exception as e:
-                print(f"Attempt {attempt + 1}: Exception encountered: {str(e)}")
-                if isinstance(e, (FeeCeilingError, RunEndedError)):
-                    raise
-                if isinstance(e, requests.exceptions.RequestException) and not handed_over:
-                    print(f"Attempt {attempt + 1}: the RPC did not serve a read of the transaction, retrying...")
-                    # A read that timed out has waited its timeout already.
-                    if not isinstance(e, requests.exceptions.Timeout):
-                        time.sleep(SEND_READ_RETRY_SECONDS)
-                    continue
-                raise Exception(f"Unable to send transaction: {str(e)}")
-
-        raise Exception("Max retries exceeded for transaction send")
-
-    def _hand_over(self, signed_tx: Any) -> HexStr:
-        """Hands the signed transaction to the node and returns its hash. A
-        hand-over the RPC does not answer (UNANSWERED: no connection, a
-        connection reset, no answer within rpc.RPC_TIMEOUT, an HTTP error
-        status such as 429, 503 or 504, a body that is no JSON-RPC answer) is
-        made again with the same signed bytes, up to HANDOVER_ATTEMPTS times
-        HANDOVER_RETRY_SECONDS apart: the same bytes are the same transaction,
-        so a node that took an earlier hand-over is not given a second one.
-        The hash is returned when the node takes the transaction and when it
-        answers that it holds it already (ALREADY_HELD). A hand-over whose
-        error shows that no node took it (refused_untaken: an HTTP 429, a
-        connection never made) leaves the transaction the runner's alone;
-        when every hand-over is refused so, the last error is raised. Once a
-        hand-over has gone unanswered in any other way (a timeout or a reset
-        after the request was sent, an HTTP 503 or 504, a body that is no
-        JSON-RPC answer), the node, or another replica behind the RPC, may
-        hold the transaction: the hash is returned whatever the node answers
-        next, and when no later hand-over is answered, and the transaction's
-        receipt decides; no other transaction is built for it. An answer that
-        its nonce is used (geth's and bor's "nonce too low", Nethermind's
-        "OldNonce", OpenEthereum's "Transaction nonce is too low") is that of
-        a node that mined it, and equally of one that mined another
-        transaction at that nonce. A node error answering a hand-over before
-        any went unanswered so is raised. Each hand-over is made under the lock retire() takes,
-        after the retirement check; after a hand-over that went unanswered the
-        RunEndedError of a retired contract names the transaction."""
-        tx_hash = self.provider.to_hex(signed_tx.hash)
-        lost = False
-        for attempt in range(1, HANDOVER_ATTEMPTS + 1):
-            with self._send_lock:
-                self._refuse_retired(tx_hash if lost else None)
-                try:
-                    # Suppress Web3's friendly prefix for this call only
-                    with suppress_web3_friendly_prefix():
-                        return self.provider.to_hex(self.provider.eth.send_raw_transaction(signed_tx.raw_transaction))
-                except UNANSWERED as e:
-                    untaken = refused_untaken(e)
-                    lost = lost or not untaken
-                    if attempt == HANDOVER_ATTEMPTS:
-                        if not lost:
-                            raise
-                        print(f"Hand-over {attempt} of {tx_hash} not answered ({type(e).__name__}: {e}); a "
-                              "hand-over of it went unanswered and the node may hold it, so its receipt decides "
-                              "and no other transaction is built")
-                        return tx_hash
-                    refusal = "refused, not taken" if untaken else "not answered"
-                    print(f"Hand-over {attempt} of {tx_hash} {refusal} ({type(e).__name__}: {e}); handing the "
-                          "same transaction over again...")
-                except Web3RPCError as e:
-                    message = raw_rpc_error_message(e).lower()
-                    if _names_any(message, ALREADY_HELD):
-                        return tx_hash
-                    if lost:
-                        print(f"Hand-over {attempt} of {tx_hash} answered {raw_rpc_error_message(e)!r} after a "
-                              "hand-over that went unanswered; the node may hold the transaction, so its receipt "
-                              "decides and no other transaction is built")
-                        return tx_hash
-                    raise
-            time.sleep(HANDOVER_RETRY_SECONDS)
-
     def get_signer(self) -> Any:
         return self.signer
     def get_contract(self) -> Contract:
@@ -395,14 +177,6 @@ class protocolContract:
         return self.provider
     def get_current_wallet(self) -> Any:
         return self.signer
-    def add_metadata_to_request(self, request_id: int, key: str, value: str) -> HexStr:
-        """Append a metadata row to one of THIS wallet's DO requests (the
-        contract enforces caller == downer). The interactive-session input
-        channel."""
-        contract_fn = self.protocol_contract.functions._addMetadataToRequest(
-            request_id, key, value
-        )
-        return self._build_sign_send(contract_fn, 300000)
 
     def sign_message(self, message: str) -> Any:
         if isinstance(message, bytes):

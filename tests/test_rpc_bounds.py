@@ -24,15 +24,17 @@ from eth_account import Account
 from eth_utils import keccak
 from web3.providers.base import BaseProvider
 
-import ethernity_cloud_runner_py.contract.operation.protocolContract as protocol_module
 import ethernity_cloud_runner_py.rpc as rpc_module
+from chain_standin import Clock
 from ethernity_cloud_runner_py.chain_reads import ChainReads
 from ethernity_cloud_runner_py.contract.operation.imageRegistryContract import ImageRegistryContract
 from ethernity_cloud_runner_py.contract.operation.protocolContract import protocolContract
 from ethernity_cloud_runner_py.enums import ECNetwork
 from ethernity_cloud_runner_py.rpc import RPC_CONNECT_RETRIES, RPC_REQUEST_MAX_SECONDS, RPC_TIMEOUT
 from ethernity_cloud_runner_py.runner import CHAIN_POLL_SECONDS, RUN_END_WAIT_SECONDS, EthernityCloudRunner
+from ethernity_cloud_runner_py.sends import POLL_SECONDS, Send, Sender
 from ethernity_cloud_runner_py.session import SessionError
+from ethernity_cloud_runner_py.session_rows import close_row
 from ethernity_cloud_runner_py.state_registry import StateRegistry
 from session_world import session_world
 from suite2_reference import spec
@@ -43,7 +45,6 @@ from test_set_network import (  # noqa: F401 (chain is the fixture a case asks f
 GIVEN = DEPLOYMENTS[AMOY]
 
 SIGNER = Account.from_key("0x" + "11" * 32)
-TX = "0x" + "ab" * 32
 NOT_ANSWERED = requests.exceptions.ReadTimeout("Read timed out. (read timeout=10)")
 
 
@@ -278,9 +279,9 @@ def test_the_image_registry_read_is_made_again_after_a_read_the_rpc_did_not_answ
     assert flaky.calls == 2
 
 
-def test_a_send_reads_again_after_a_read_the_rpc_did_not_serve(chain, monkeypatch):
-    """The nonce read is answered 429 once; the next attempt reads it again and sends."""
-    monkeypatch.setattr(protocol_module, "SEND_READ_RETRY_SECONDS", 0)
+def test_a_send_reads_again_after_a_read_the_rpc_did_not_serve(chain):
+    """The pending count a send's nonce is chosen from is answered 429 once: the sender reads it again at its
+    next poll and sends the close row of ORDER once."""
     runner = _runner(AMOY)
     refused = []
 
@@ -290,9 +291,11 @@ def test_a_send_reads_again_after_a_read_the_rpc_did_not_serve(chain, monkeypatc
             raise requests.exceptions.HTTPError("429 Client Error: Too Many Requests")
 
     chain.hooks.append(rate_limited)
-    assert runner.contract.add_metadata_to_request(12, "etny-si", f"v1:close:{ORDER}") == TX
-    assert refused == ["eth_getTransactionCount"]
-    assert [entry[4] for entry in chain.log if entry[0] == "send"] == ["_addMetadataToRequest"]
+    pox, clock = runner.contract.pox_contract, Clock()
+    landed = Sender(runner.contract, lambda text: None, clock=clock).send(Send(
+        "The close row", lambda: pox.functions.addInput(ORDER, close_row(ORDER)), lambda block: True))
+    assert landed.receipt is not None and refused == ["eth_getTransactionCount"] and clock.slept == [POLL_SECONDS]
+    assert [entry[4] for entry in chain.log if entry[0] == "send"] == ["addInput"]
 
 
 def _session_world(monkeypatch, **settings):

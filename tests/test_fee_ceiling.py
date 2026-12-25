@@ -1,20 +1,22 @@
 """The fee ceiling of the runner's transactions. On a network whose table
-entry says EIP1559, protocolContract offers for every send a maxFeePerGas of
-int(baseFee * 1.1) plus the entry's priority fee and checks it against the
-ceiling protocolContract.fee_ceiling resolves: the value given to
-EthernityCloudRunner.set_max_fee_per_gas, before or after connect(); else the
-environment variable ECLD_MAX_FEE_PER_GAS when it is set and not empty, read
-at each send; else the entry's MAX_FEE_PER_GAS (500 gwei on Polygon Amoy).
-A fee above the ceiling raises errors.FeeCeilingError before the transaction
-is built, with the base fee, the fee computed, the ceiling and what set it; so
-does a variable that is the ceiling in force and holds no positive whole
-number of gwei, or one of more than 30 digits.
-protocolContract._build_sign_send and sends.Sender, which sends a run's
-transactions and a session's rows, raise a refusal as it is, so a run refused
-at its faucet draw, its token approval, its request, the rejection of an
-order or the cancel of a request ends at once with the refusal as its
-last_error, naming its request where one holds its escrow, and a session's
-input and close row are raised with nothing sent.
+entry says EIP1559, every send of sends.Sender is offered a maxFeePerGas of
+int(baseFee * 1.1) plus the entry's priority fee (protocolContract.fee_fields),
+at the base fee of the latest block it reads after its gas estimate, and the
+fee is checked against the ceiling protocolContract.fee_ceiling resolves: the
+value given to EthernityCloudRunner.set_max_fee_per_gas, before or after
+connect(); else the environment variable ECLD_MAX_FEE_PER_GAS when it is set
+and not empty, read at each send; else the entry's MAX_FEE_PER_GAS (500 gwei
+on Polygon Amoy). A fee above the ceiling raises errors.FeeCeilingError before
+the transaction is signed, with the base fee, the fee computed, the ceiling
+and what set it; so does a variable that is the ceiling in force and holds no
+positive whole number of gwei, or one of more than 30 digits. A send that is
+pending is handed over again, the same bytes, while the ceiling refuses the
+fee of a newer base fee.
+sends.Sender, which sends a run's transactions and a session's rows, raises a
+refusal as it is, so a run refused at its faucet draw, its token approval,
+its request, the rejection of an order or the cancel of a request ends at
+once with the refusal as its last_error, naming its request where one holds
+its escrow, and a session's input and close row are raised with nothing sent.
 The approval of an order is tried again after a refusal, under the ceiling in
 force at each try. A network without EIP1559 sends at its fixed gas price and
 reads none of the three. No chain: the contracts are real protocolContract
@@ -29,6 +31,7 @@ from pathlib import Path
 import pytest
 import rlp
 from eth_account import Account
+from eth_utils import keccak
 from requests.exceptions import Timeout
 from web3 import Web3
 from web3.providers.base import BaseProvider
@@ -37,7 +40,6 @@ import test_request_flow as flow
 from chain_standin import Clock
 from ethernity_cloud_runner_py import errors as errors_module
 from ethernity_cloud_runner_py import runner as runner_module
-from ethernity_cloud_runner_py.contract.operation import protocolContract as protocol_module
 from ethernity_cloud_runner_py.contract.operation.protocolContract import protocolContract
 from ethernity_cloud_runner_py.enums import ECNetwork
 from ethernity_cloud_runner_py.errors import FeeCeilingError
@@ -56,13 +58,13 @@ BLOXBERG_TESTNET = ("BLOXBERG", "TESTNET")
 # The network most cases send on, with the PoX and the token of a deployment of the test's own.
 FEE_NETWORK = POLYGON_AMOY
 GIVEN = {"pox": Web3.to_checksum_address("0x" + "b1" * 20), "token": Web3.to_checksum_address("0x" + "c1" * 20)}
-# What the stand-in chain answers a send's requests with: the wallet's pending nonce, the gas estimate and the
-# hash of the transaction it is sent.
+# What the stand-in chain answers a send's requests with: the wallet's count, the gas estimate and the hash it
+# answers a raw transaction with.
 NONCE = 7
 ESTIMATE = 50_000
 TX = "0x" + "ab" * 32
-# A session's input row: the send of protocolContract most cases make.
-ROW = (7, "etny-si", "v1:0:9:cid:digest")
+# A session's input row, addInput of order 7: the call most cases send through sends.Sender.
+ROW = (7, b"a session's input row")
 # (EIP1559, MAX_FEE_PER_GAS, MAX_PRIORITY_FEE_PER_GAS) of every entry of ECNetwork.
 FEE_TABLE = {
     ("BLOXBERG", "TESTNET"): (False, 0, 0),
@@ -77,11 +79,13 @@ FEE_TABLE = {
 }
 # The highest base fee, in wei, whose maxFeePerGas is within Polygon Amoy's default: that fee is the ceiling.
 HIGHEST_ADMITTED = 425_454_545_455
-# What a send asks the chain, in order, when the ceiling refuses it and when it goes out; the second is also
-# what one asks whose raw transaction the chain does not take. A network without EIP1559 reads no block.
-REFUSED_SEND = ["eth_getTransactionCount", "eth_getBlockByNumber"]
-SEND = REFUSED_SEND + ["eth_estimateGas", "eth_sendRawTransaction"]
-LEGACY_SEND = ["eth_getTransactionCount", "eth_estimateGas", "eth_sendRawTransaction"]
+# What a send of sends.Sender asks the chain, in order, when the ceiling refuses it and when it goes out: the
+# head, at which its gas is estimated; the estimate; the latest block, whose base fee its fee is computed at;
+# then the pending count, the hand-over and the receipt. A network without EIP1559 reads no block for its fee.
+REFUSED_SEND = ["eth_getBlockByNumber", "eth_estimateGas", "eth_getBlockByNumber"]
+SEND = REFUSED_SEND + ["eth_getTransactionCount", "eth_sendRawTransaction", "eth_getTransactionReceipt"]
+LEGACY_SEND = ["eth_getBlockByNumber", "eth_estimateGas", "eth_getTransactionCount", "eth_sendRawTransaction",
+               "eth_getTransactionReceipt"]
 # What set the ceiling, as a refusal names it.
 THE_DEFAULT = "the network's default"
 THE_SETTER = "set with set_max_fee_per_gas"
@@ -102,12 +106,14 @@ def no_ceiling_in_the_environment(monkeypatch):
 
 
 class _Chain(BaseProvider):
-    """A provider answering the requests of a send on the chain `chain_id`: the wallet's pending nonce (NONCE),
-    the latest block, whose base fee is the next of `base_fees` (wei) and the last of them from then on, the
-    gas estimate (ESTIMATE), the raw transaction, which it keeps in `sent` and answers with TX, or which it
-    does not take while one of `send_failures` is left: the next of them, raised when it is an exception, the
-    JSON-RPC answer when it is a dict, and a mined receipt of any hash. `requests` lists the methods asked, in
-    order, without the eth_chainId web3 asks of its own accord around a call."""
+    """A provider answering the requests of a send of sends.Sender on the chain `chain_id`: the wallet's count,
+    NONCE, pending and at a block; the latest block, whose base fee is the first of `base_fees` (wei) until the
+    first hand-over and the next of them after each, the last of them from then on, and which holds none on a
+    chain given none; the gas estimate (ESTIMATE); the raw transaction, which it keeps in `sent` and answers
+    with TX, or which it does not take while one of `send_failures` is left: the next of them, raised when it
+    is an exception, the JSON-RPC answer when it is a dict; and a mined receipt of a transaction it keeps.
+    `handed` lists the bytes of every hand-over and `requests` the methods asked, in order, without the
+    eth_chainId web3 asks of its own accord around a call."""
 
     def __init__(self, chain_id, *base_fees, send_failures=()):
         super().__init__()
@@ -116,6 +122,7 @@ class _Chain(BaseProvider):
         self.send_failures = list(send_failures)
         self.requests = []
         self.sent = []
+        self.handed = []
 
     def is_connected(self, show_traceback=False):
         return True
@@ -127,19 +134,27 @@ class _Chain(BaseProvider):
         if method == "eth_getTransactionCount":
             return self._answer(hex(NONCE))
         if method == "eth_getBlockByNumber":
-            base_fee = self.base_fees.pop(0) if len(self.base_fees) > 1 else self.base_fees[0]
-            return self._answer({"number": "0x1", "timestamp": "0x1", "baseFeePerGas": hex(base_fee)})
+            block = {"number": "0x1", "timestamp": "0x1"}
+            if self.base_fees:
+                block["baseFeePerGas"] = hex(self.base_fees[0])
+            return self._answer(block)
         if method == "eth_estimateGas":
             return self._answer(hex(ESTIMATE))
         if method == "eth_getTransactionReceipt":
-            return self._answer({"transactionHash": params[0], "status": "0x1", "blockNumber": "0x1", "logs": []})
+            kept = params[0] in [_hash(raw) for raw in self.sent]
+            return self._answer({"transactionHash": params[0], "status": "0x1", "blockNumber": "0x1", "logs": []}
+                                if kept else None)
         if method == "eth_sendRawTransaction":
+            raw = bytes.fromhex(params[0][2:])
+            self.handed.append(raw)
+            if len(self.base_fees) > 1:
+                self.base_fees.pop(0)
             if self.send_failures:
                 failure = self.send_failures.pop(0)
                 if isinstance(failure, dict):
                     return failure
                 raise failure
-            self.sent.append(bytes.fromhex(params[0][2:]))
+            self.sent.append(raw)
             return self._answer(TX)
         raise AssertionError(f"unexpected request {method}")
 
@@ -166,6 +181,18 @@ def _contract(chain, network=FEE_NETWORK):
         _BUILT[network] = protocolContract(SIGNER, *network, contracts=_given(network))
     _BUILT[network].provider.provider = chain
     return copy.copy(_BUILT[network])
+
+
+def _send(contract):
+    """ROW sent through `contract` by a sends.Sender of the test's clock: what landed."""
+    pox = contract.pox_contract
+    return Sender(contract, lambda text: None, clock=Clock()).send(
+        Send("The input row of session 7", lambda: pox.functions.addInput(*ROW), lambda block: True))
+
+
+def _hash(raw):
+    """The hash of a signed transaction."""
+    return "0x" + keccak(raw).hex()
 
 
 def _connect(monkeypatch, runner, chain):
@@ -240,27 +267,25 @@ def test_the_table_names_the_fee_ceiling_of_every_network():
 # ---- the network's default ----
 
 def test_a_base_fee_of_425_gwei_is_sent_at_the_polygon_amoy_default():
-    chain = _Chain(80002,425 * GWEI)
-    assert _contract(chain).add_metadata_to_request(*ROW) == TX
+    chain = _Chain(80002, 425 * GWEI)
+    landed = _send(_contract(chain))
     assert chain.requests == SEND
     [raw] = chain.sent
-    assert raw[0] == 2
+    assert raw[0] == 2 and landed.transaction_hash == _hash(raw)
     chain_id, nonce, priority_fee, max_fee = (int.from_bytes(field, "big") for field in rlp.decode(raw[1:])[:4])
     assert (chain_id, nonce) == (80002, NONCE)
     assert max_fee == int(425e9 * 1.1) + int(32e9) == 499_500_000_000
     assert priority_fee == 32 * GWEI
 
 
-def test_a_base_fee_of_426_gwei_is_refused_at_the_polygon_amoy_default(capsys):
-    chain = _Chain(80002,426 * GWEI)
+def test_a_base_fee_of_426_gwei_is_refused_at_the_polygon_amoy_default():
+    chain = _Chain(80002, 426 * GWEI)
     with pytest.raises(FeeCeilingError) as refused:
-        _contract(chain).add_metadata_to_request(*ROW)
+        _send(_contract(chain))
     assert str(refused.value) == REFUSED_AT_426 == _refusal("426", "500.6", "500", THE_DEFAULT)
-    # The nonce and the latest block are read: no gas is estimated, nothing is signed or sent.
+    # The head, the gas estimate and the latest block are read: nothing is signed or sent.
     assert chain.requests == REFUSED_SEND
-    assert chain.sent == []
-    # The refusal is printed once, as the failure of an attempt is.
-    assert capsys.readouterr().out == f"Attempt 1: Exception encountered: {REFUSED_AT_426}\n"
+    assert chain.handed == []
 
 
 def test_the_readme_gives_the_text_of_that_refusal():
@@ -270,16 +295,16 @@ def test_the_readme_gives_the_text_of_that_refusal():
 
 def test_a_fee_at_the_ceiling_is_sent_and_one_a_wei_above_it_is_refused():
     assert _fee(HIGHEST_ADMITTED) == 500 * GWEI
-    at_the_ceiling = _Chain(80002,HIGHEST_ADMITTED)
-    assert _contract(at_the_ceiling).add_metadata_to_request(*ROW) == TX
+    at_the_ceiling = _Chain(80002, HIGHEST_ADMITTED)
+    _send(_contract(at_the_ceiling))
     assert _max_fee(at_the_ceiling.sent[0]) == 500 * GWEI
     assert _fee(HIGHEST_ADMITTED + 1) == 500 * GWEI + 1
-    above = _Chain(80002,HIGHEST_ADMITTED + 1)
+    above = _Chain(80002, HIGHEST_ADMITTED + 1)
     with pytest.raises(FeeCeilingError) as refused:
-        _contract(above).add_metadata_to_request(*ROW)
+        _send(_contract(above))
     # The amounts are printed to the wei.
     assert str(refused.value) == _refusal("425.454545456", "500.000000001", "500", THE_DEFAULT)
-    assert above.sent == []
+    assert above.handed == []
 
 
 @pytest.mark.parametrize("network, chain_id, priority_fee, sent_at, refused_at, refusal", [
@@ -292,10 +317,10 @@ def test_the_default_of_every_other_eip1559_network_is_its_table_entry(network, 
                                                                        refused_at, refusal):
     chain = _Chain(chain_id, sent_at * GWEI, refused_at * GWEI)
     contract = _contract(chain, network)
-    assert contract.add_metadata_to_request(*ROW) == TX
+    _send(contract)
     assert _max_fee(chain.sent[0]) == _fee(sent_at * GWEI, priority_fee * GWEI)
     with pytest.raises(FeeCeilingError) as refused:
-        contract.add_metadata_to_request(*ROW)
+        _send(contract)
     assert str(refused.value) == refusal
     assert len(chain.sent) == 1
 
@@ -303,31 +328,31 @@ def test_the_default_of_every_other_eip1559_network_is_its_table_entry(network, 
 # ---- EthernityCloudRunner.set_max_fee_per_gas ----
 
 def test_a_ceiling_set_before_connect_is_the_ceiling_of_the_contract_connect_builds(monkeypatch):
-    chain = _Chain(80002,430 * GWEI, 520 * GWEI)
+    chain = _Chain(80002, 430 * GWEI, 520 * GWEI)
     runner = EthernityCloudRunner(*FEE_NETWORK, contracts=GIVEN)
     runner.set_max_fee_per_gas(600)
     _connect(monkeypatch, runner, chain)
     # A fee of 505 gwei, above the network's 500.
-    assert runner.contract.add_metadata_to_request(*ROW) == TX
+    _send(runner.contract)
     assert _max_fee(chain.sent[0]) == _fee(430 * GWEI) == 505 * GWEI
     with pytest.raises(FeeCeilingError) as refused:
-        runner.contract.add_metadata_to_request(*ROW)
+        _send(runner.contract)
     assert str(refused.value) == _refusal("520", "604", "600", THE_SETTER)
     assert len(chain.sent) == 1
 
 
 def test_a_ceiling_set_after_connect_is_the_ceiling_of_the_next_send(monkeypatch):
-    chain = _Chain(80002,430 * GWEI)
+    chain = _Chain(80002, 430 * GWEI)
     runner = _connect(monkeypatch, EthernityCloudRunner(*FEE_NETWORK, contracts=GIVEN), chain)
     with pytest.raises(FeeCeilingError) as refused:
-        runner.contract.add_metadata_to_request(*ROW)
+        _send(runner.contract)
     assert str(refused.value) == _refusal("430", "505", "500", THE_DEFAULT)
     runner.set_max_fee_per_gas(600)
-    assert runner.contract.add_metadata_to_request(*ROW) == TX
+    _send(runner.contract)
     assert _max_fee(chain.sent[0]) == 505 * GWEI
     runner.set_max_fee_per_gas(300)
     with pytest.raises(FeeCeilingError) as refused:
-        runner.contract.add_metadata_to_request(*ROW)
+        _send(runner.contract)
     assert str(refused.value) == _refusal("430", "505", "300", THE_SETTER)
     assert len(chain.sent) == 1
 
@@ -338,56 +363,57 @@ def test_the_setter_refuses_what_is_no_positive_whole_number_of_gwei(value):
     with pytest.raises(ValueError) as before_connect:
         EthernityCloudRunner(*FEE_NETWORK, contracts=GIVEN).set_max_fee_per_gas(value)
     assert str(before_connect.value) == message
-    chain = _Chain(80002,430 * GWEI)
+    chain = _Chain(80002, 430 * GWEI)
     runner = _holding(chain)
     runner.set_max_fee_per_gas(600)
     with pytest.raises(ValueError) as after_connect:
         runner.set_max_fee_per_gas(value)
     assert str(after_connect.value) == message
     # The ceiling given before stands: a fee of 505 gwei, above the network's 500, is sent.
-    assert runner.contract.add_metadata_to_request(*ROW) == TX
+    _send(runner.contract)
+    assert _max_fee(chain.sent[0]) == 505 * GWEI
 
 
 # ---- the environment variable ----
 
 def test_the_environment_variable_is_the_ceiling_where_the_setter_gave_none(monkeypatch):
     monkeypatch.setenv(VARIABLE, "600")
-    chain = _Chain(80002,430 * GWEI, 520 * GWEI)
+    chain = _Chain(80002, 430 * GWEI, 520 * GWEI)
     contract = _contract(chain)
-    assert contract.add_metadata_to_request(*ROW) == TX
+    _send(contract)
     assert _max_fee(chain.sent[0]) == 505 * GWEI
     with pytest.raises(FeeCeilingError) as refused:
-        contract.add_metadata_to_request(*ROW)
+        _send(contract)
     assert str(refused.value) == _refusal("520", "604", "600", THE_VARIABLE)
     assert len(chain.sent) == 1
 
 
 def test_the_environment_variable_is_read_at_each_send(monkeypatch):
-    chain = _Chain(80002,430 * GWEI)
+    chain = _Chain(80002, 430 * GWEI)
     contract = _contract(chain)
     with pytest.raises(FeeCeilingError) as refused:
-        contract.add_metadata_to_request(*ROW)
+        _send(contract)
     assert str(refused.value) == _refusal("430", "505", "500", THE_DEFAULT)
     monkeypatch.setenv(VARIABLE, "600")
-    assert contract.add_metadata_to_request(*ROW) == TX
+    _send(contract)
     monkeypatch.setenv(VARIABLE, "504")
     with pytest.raises(FeeCeilingError) as refused:
-        contract.add_metadata_to_request(*ROW)
+        _send(contract)
     assert str(refused.value) == _refusal("430", "505", "504", THE_VARIABLE)
     monkeypatch.delenv(VARIABLE)
     with pytest.raises(FeeCeilingError) as refused:
-        contract.add_metadata_to_request(*ROW)
+        _send(contract)
     assert str(refused.value) == _refusal("430", "505", "500", THE_DEFAULT)
     assert len(chain.sent) == 1
 
 
 def test_an_empty_environment_variable_leaves_the_networks_default(monkeypatch):
     monkeypatch.setenv(VARIABLE, "")
-    chain = _Chain(80002,425 * GWEI, 426 * GWEI)
+    chain = _Chain(80002, 425 * GWEI, 426 * GWEI)
     contract = _contract(chain)
-    assert contract.add_metadata_to_request(*ROW) == TX
+    _send(contract)
     with pytest.raises(FeeCeilingError) as refused:
-        contract.add_metadata_to_request(*ROW)
+        _send(contract)
     assert str(refused.value) == REFUSED_AT_426
 
 
@@ -396,59 +422,60 @@ def test_an_empty_environment_variable_leaves_the_networks_default(monkeypatch):
 def test_a_variable_that_holds_no_positive_whole_number_of_gwei_refuses_the_send(monkeypatch, value):
     monkeypatch.setenv(VARIABLE, value)
     # A base fee the network's default admits.
-    chain = _Chain(80002,100 * GWEI)
+    chain = _Chain(80002, 100 * GWEI)
     with pytest.raises(FeeCeilingError) as refused:
-        _contract(chain).add_metadata_to_request(*ROW)
+        _send(_contract(chain))
     assert str(refused.value) == _unusable(value)
-    # The latest block is not read.
-    assert chain.requests == ["eth_getTransactionCount"]
-    assert chain.sent == []
+    # The head, the gas estimate and the latest block are read: nothing is signed or sent.
+    assert chain.requests == REFUSED_SEND
+    assert chain.handed == []
 
 
 @pytest.mark.parametrize("digits", [31, 5000])
 def test_a_variable_of_more_than_30_digits_refuses_the_send(monkeypatch, digits):
     # A number of 30 digits is the ceiling: a fee of 1,100,032 gwei, above the network's 500, is sent.
     monkeypatch.setenv(VARIABLE, "9" * 30)
-    taken = _Chain(80002,10 ** 6 * GWEI)
-    assert _contract(taken).add_metadata_to_request(*ROW) == TX
+    taken = _Chain(80002, 10 ** 6 * GWEI)
+    _send(_contract(taken))
     assert _max_fee(taken.sent[0]) == _fee(10 ** 6 * GWEI)
     # A longer one, at a base fee the network's default admits.
     value = "9" * digits
     monkeypatch.setenv(VARIABLE, value)
-    chain = _Chain(80002,100 * GWEI)
+    chain = _Chain(80002, 100 * GWEI)
     with pytest.raises(FeeCeilingError) as refused:
-        _contract(chain).add_metadata_to_request(*ROW)
+        _send(_contract(chain))
     assert str(refused.value) == _unusable(value)
-    # The latest block is not read.
-    assert chain.requests == ["eth_getTransactionCount"]
-    assert chain.sent == []
+    # The head, the gas estimate and the latest block are read: nothing is signed or sent.
+    assert chain.requests == REFUSED_SEND
+    assert chain.handed == []
 
 
 def test_a_runner_connects_under_a_variable_that_holds_no_ceiling_and_its_first_send_is_refused(monkeypatch):
     monkeypatch.setenv(VARIABLE, "abc")
-    chain = _Chain(80002,100 * GWEI)
+    chain = _Chain(80002, 100 * GWEI)
     runner = _connect(monkeypatch, EthernityCloudRunner(*FEE_NETWORK, contracts=GIVEN), chain)
     assert chain.requests == []
     with pytest.raises(FeeCeilingError) as refused:
-        runner.contract.add_metadata_to_request(*ROW)
+        _send(runner.contract)
     assert str(refused.value) == _unusable("abc")
-    assert chain.sent == []
+    assert chain.handed == []
 
 
 def test_the_variables_max_fee_per_gas_max_priority_fee_per_gas_and_gas_limit_are_not_read(monkeypatch):
     for name in ("MAX_FEE_PER_GAS", "MAX_PRIORITY_FEE_PER_GAS", "GAS_LIMIT"):
         monkeypatch.setenv(name, "1")
-    chain = _Chain(80002,425 * GWEI, 426 * GWEI)
+    chain = _Chain(80002, 425 * GWEI, 426 * GWEI)
     contract = _contract(chain)
-    assert contract.add_metadata_to_request(*ROW) == TX
+    _send(contract)
     [raw] = chain.sent
-    # The network's priority fee, the fee of a base fee of 425 gwei and the gas floor of a session's row.
+    # The network's priority fee, the fee of a base fee of 425 gwei and the gas of the send: its estimate and a
+    # quarter on top.
     priority_fee, max_fee, gas = (int.from_bytes(field, "big") for field in rlp.decode(raw[1:])[2:5])
-    assert (priority_fee, max_fee, gas) == (32 * GWEI, 499_500_000_000, 300_000)
+    assert (priority_fee, max_fee, gas) == (32 * GWEI, 499_500_000_000, ESTIMATE * 5 // 4)
     # A MAX_FEE_PER_GAS above the network's 500 gwei is no ceiling either.
     monkeypatch.setenv("MAX_FEE_PER_GAS", "1000")
     with pytest.raises(FeeCeilingError) as refused:
-        contract.add_metadata_to_request(*ROW)
+        _send(contract)
     assert str(refused.value) == REFUSED_AT_426
     assert len(chain.sent) == 1
 
@@ -458,49 +485,49 @@ def test_the_variables_max_fee_per_gas_max_priority_fee_per_gas_and_gas_limit_ar
 def test_the_setters_ceiling_is_taken_ahead_of_the_environment_variable(monkeypatch):
     monkeypatch.setenv(VARIABLE, "600")
     # A fee of 560 gwei: within the variable's 600, above the setter's 550.
-    chain = _Chain(80002,480 * GWEI)
+    chain = _Chain(80002, 480 * GWEI)
     runner = EthernityCloudRunner(*FEE_NETWORK, contracts=GIVEN)
     runner.set_max_fee_per_gas(550)
     _connect(monkeypatch, runner, chain)
     with pytest.raises(FeeCeilingError) as refused:
-        runner.contract.add_metadata_to_request(*ROW)
+        _send(runner.contract)
     assert str(refused.value) == _refusal("480", "560", "550", THE_SETTER)
     # Above the variable's 300, within the setter's 700.
     monkeypatch.setenv(VARIABLE, "300")
     runner.set_max_fee_per_gas(700)
-    assert runner.contract.add_metadata_to_request(*ROW) == TX
+    _send(runner.contract)
     assert _max_fee(chain.sent[0]) == 560 * GWEI
 
 
 def test_the_environment_variable_is_taken_ahead_of_the_networks_default(monkeypatch):
     # A fee of 308.1 gwei, within the network's 500.
-    chain = _Chain(80002,251 * GWEI)
+    chain = _Chain(80002, 251 * GWEI)
     contract = _contract(chain)
     monkeypatch.setenv(VARIABLE, "308")
     with pytest.raises(FeeCeilingError) as refused:
-        contract.add_metadata_to_request(*ROW)
+        _send(contract)
     assert str(refused.value) == _refusal("251", "308.1", "308", THE_VARIABLE)
     monkeypatch.setenv(VARIABLE, "309")
-    assert contract.add_metadata_to_request(*ROW) == TX
+    _send(contract)
     assert _max_fee(chain.sent[0]) == 308_100_000_000
 
 
 def test_a_variable_that_holds_no_ceiling_is_not_read_where_the_setter_gave_one(monkeypatch):
     monkeypatch.setenv(VARIABLE, "abc")
-    chain = _Chain(80002,430 * GWEI)
+    chain = _Chain(80002, 430 * GWEI)
     runner = EthernityCloudRunner(*FEE_NETWORK, contracts=GIVEN)
     runner.set_max_fee_per_gas(600)
     _connect(monkeypatch, runner, chain)
-    assert runner.contract.add_metadata_to_request(*ROW) == TX
+    _send(runner.contract)
     assert _max_fee(chain.sent[0]) == 505 * GWEI
 
 
 def test_a_ceiling_above_every_amount_of_wei_a_transaction_holds_refuses_nothing():
     # 10**80 gwei is more than the 2**256 - 1 wei a fee field holds.
-    chain = _Chain(80002,10 ** 6 * GWEI)
+    chain = _Chain(80002, 10 ** 6 * GWEI)
     runner = _holding(chain)
     runner.set_max_fee_per_gas(10 ** 80)
-    assert runner.contract.add_metadata_to_request(*ROW) == TX
+    _send(runner.contract)
     assert [_max_fee(raw) for raw in chain.sent] == [_fee(10 ** 6 * GWEI)]
 
 
@@ -508,7 +535,7 @@ def test_a_ceiling_above_every_amount_of_wei_a_transaction_holds_refuses_nothing
 
 def test_a_network_without_eip1559_sends_the_same_transaction_whatever_the_setter_and_the_variable(monkeypatch):
     plain = _Chain(8995)
-    assert _contract(plain, BLOXBERG_TESTNET).add_metadata_to_request(*ROW) == TX
+    _send(_contract(plain, BLOXBERG_TESTNET))
     nonce, gas_price = (int.from_bytes(field, "big") for field in rlp.decode(plain.sent[0])[:2])
     assert (nonce, gas_price) == (NONCE, 2_000_000)
     # With a ceiling from the setter and one in the variable.
@@ -517,11 +544,11 @@ def test_a_network_without_eip1559_sends_the_same_transaction_whatever_the_sette
     runner = EthernityCloudRunner(*BLOXBERG_TESTNET)
     runner.set_max_fee_per_gas(1)
     _connect(monkeypatch, runner, ruled)
-    assert runner.contract.add_metadata_to_request(*ROW) == TX
+    _send(runner.contract)
     # With a variable that holds no ceiling.
     monkeypatch.setenv(VARIABLE, "abc")
     unusable = _Chain(8995)
-    assert _contract(unusable, BLOXBERG_TESTNET).add_metadata_to_request(*ROW) == TX
+    _send(_contract(unusable, BLOXBERG_TESTNET))
     assert ruled.sent == unusable.sent == plain.sent
     assert ruled.requests == unusable.requests == plain.requests == LEGACY_SEND
 
@@ -531,12 +558,12 @@ def test_a_network_without_eip1559_sends_at_a_gas_price_above_the_setters_and_th
     monkeypatch.setattr(ECNetwork.BLOXBERG.TESTNET, "GAS_PRICE", 3 * GWEI)
     monkeypatch.setenv(VARIABLE, "1")
     by_variable = _Chain(8995)
-    assert _contract(by_variable, BLOXBERG_TESTNET).add_metadata_to_request(*ROW) == TX
+    _send(_contract(by_variable, BLOXBERG_TESTNET))
     by_setter = _Chain(8995)
     runner = EthernityCloudRunner(*BLOXBERG_TESTNET)
     runner.set_max_fee_per_gas(2)
     _connect(monkeypatch, runner, by_setter)
-    assert runner.contract.add_metadata_to_request(*ROW) == TX
+    _send(runner.contract)
     for chain in (by_variable, by_setter):
         nonce, gas_price = (int.from_bytes(field, "big") for field in rlp.decode(chain.sent[0])[:2])
         assert (nonce, gas_price) == (NONCE, 3 * GWEI)
@@ -560,19 +587,19 @@ def test_the_refusal_states_the_base_fee_the_fee_computed_the_ceiling_and_what_s
                                                                                       ceiling, source):
     if variable is not None:
         monkeypatch.setenv(VARIABLE, variable)
-    chain = _Chain(80002,600_250_000_000)
+    chain = _Chain(80002, 600_250_000_000)
     runner = _holding(chain)
     if setter is not None:
         runner.set_max_fee_per_gas(setter)
     with pytest.raises(FeeCeilingError) as refused:
-        runner.contract.add_metadata_to_request(*ROW)
+        _send(runner.contract)
     assert str(refused.value) == (
         "The network's base fee is 600.25 gwei; the maxFeePerGas computed for the transaction, 692.275 gwei (the "
         f"base fee plus 10 %, plus the priority fee of 32 gwei), is above the fee ceiling of {ceiling} gwei "
         f"({source}), so the transaction was not sent. To send at this fee, raise the ceiling with "
         "EthernityCloudRunner.set_max_fee_per_gas(gwei) or, where that was not called, with the environment "
         "variable ECLD_MAX_FEE_PER_GAS (a whole number of gwei).")
-    assert chain.sent == []
+    assert chain.handed == []
 
 
 # The calls a run's sends make (sends.Sender), by the purpose they serve.
@@ -602,15 +629,15 @@ def test_every_send_of_a_run_is_checked_against_the_ceiling_before_it_is_signed(
     assert "eth_sendRawTransaction" not in refused_at.requests and refused_at.sent == []
 
 
-def test_a_send_whose_hand_over_timed_out_hands_the_same_transaction_over_again(monkeypatch):
-    """The answer to the hand-over did not come within the read timeout: the node may hold the transaction,
-    so the same signed bytes go to it again, and no other transaction is built at the base fee of 426 gwei the
-    chain has meanwhile."""
-    monkeypatch.setattr(protocol_module, "HANDOVER_RETRY_SECONDS", 0)
-    chain = _Chain(80002,100 * GWEI, 426 * GWEI, send_failures=[Timeout("read timed out")])
-    assert _contract(chain).add_metadata_to_request(*ROW) == TX
-    assert chain.requests == SEND + ["eth_sendRawTransaction"]
+def test_a_send_whose_hand_over_timed_out_hands_the_same_transaction_over_again():
+    """The answer to the first hand-over did not come within the read timeout: the node may hold the
+    transaction. While the send is pending the chain's base fee is 426 gwei, whose fee the ceiling refuses: the
+    same signed bytes go to the node again, and no transaction is signed at that base fee."""
+    chain = _Chain(80002, 100 * GWEI, 426 * GWEI, send_failures=[Timeout("read timed out")])
+    landed = _send(_contract(chain))
+    assert len(chain.handed) == 2 and chain.handed[0] == chain.handed[1]
     assert len(chain.sent) == 1 and _max_fee(chain.sent[0]) == _fee(100 * GWEI)
+    assert landed.transaction_hash == _hash(chain.sent[0])
 
 
 # ---- a run: the faucet draw, the token's approval, the request, the order and the cancel ----
