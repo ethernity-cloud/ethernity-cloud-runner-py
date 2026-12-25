@@ -309,11 +309,11 @@ def _log(address, topics, data):
 
 
 def in_session(chain, wallet=WALLET, network=AMOY):
-    """The chain answers for order ORDER as a session of `wallet` running on `network`: its request DO_REQUEST
-    of one hour, a session's (getDORequestImages), its strings logged in its block 1 naming SESSION_CHALLENGE
-    and the trustedzone of `network`; the session started in block 1 by TASK_WALLET with an attestation that
-    verifies under START_PEM, the trustedzone's newest certified build, and the tag of SESSION_KEYS's proof
-    key; no row of either direction, 16 rows bought."""
+    """The chain answers for order ORDER as a session of `wallet` running on `network`, approved at time 1: its
+    request DO_REQUEST of one hour, a session's (getDORequestImages), its strings logged in its block 1 naming
+    SESSION_CHALLENGE and the trustedzone of `network`; the session started in block 1 by TASK_WALLET with an
+    attestation that verifies under START_PEM, the trustedzone's newest certified build, and the tag of
+    SESSION_KEYS's proof key; no row of either direction, 16 rows bought."""
     entry, pox = _entry(network), _deployment(network)[0]
     order = OrderOf(entry.CHAIN_ID, pox, ORDER, TASK_WALLET)
     attestation = (START_KEY.sign(start_statement_bytes(ORDER, TASK_WALLET), ec.ECDSA(hashes.SHA256()))
@@ -328,6 +328,7 @@ def in_session(chain, wallet=WALLET, network=AMOY):
     chain.answers.update({
         "_getOrder": [wallet, NODE, DO_REQUEST, DP_REQUEST, 1],
         "getOrderStatus": [1],
+        "orderApprovedAt": [1],
         "getDORequestStamp": [1, 1, 1, 1, 3600, 1, 0, 1, b"\x00" * 22, 1],
         "orderDeclared": [0, 0, 900],
         "getDORequestImages": [0, 0, b"\x00" * 32, True, "0x" + "00" * 20],
