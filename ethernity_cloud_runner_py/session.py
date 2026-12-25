@@ -78,6 +78,9 @@ SESSION_BYTES = 1073741824
 NO_INPUT_STORAGE = ("No IPFS API of the caller's own is set: a session's inputs are added to a Kubo RPC API the "
                     "caller names with set_storage_ipfs(url, token), and no payload intake serves a network of this "
                     "release. Nothing was sent.")
+# What a send of a handle whose order waits for its approval raises
+# (attach_session with approve=False): nothing was sent.
+WAITS_FOR_APPROVAL = "Order {order} waits for its approval: nothing was sent. attach_session({order}) approves it."
 # What is told of a session's order where a whole hour or more of it is left
 # before its close row is sent, and of the hours it buys: a spot order is
 # paid for the hours it was placed for unless it is terminated.
@@ -748,7 +751,9 @@ class EthernityCloudSession:
         answers its handle, {"order_id", "position"}: the order and the
         position of its input row. It waits for this handle's sends before
         it, for the session's start (to its start deadline) and for a read
-        that holds every row of the session (_ready); then it refuses with a
+        that holds every row of the session (_ready, which first refuses a
+        send of a handle whose order waits for its approval with
+        WAITS_FOR_APPROVAL); then it refuses with a
         SessionError, sending nothing: an order terminated (terminated) or a
         session that takes no input (closed); from SEND_CUTOFF_SECONDS before
         the order's end on, by the read's block time; at MAX_SESSION_MESSAGES
@@ -774,9 +779,13 @@ class EthernityCloudSession:
     def _ready(self) -> State:
         """The state of a read at which the session is started and every row
         of it is held, read every CHAIN_POLL_SECONDS of the runner's clock. A
-        start that fails its test, an order terminated before its start and
-        one with no start at its start deadline end the wait with a
-        SessionError."""
+        handle that holds no approval time (attach_session's with
+        approve=False of an order that waited for its approval) reads the
+        order's approval first (_approval). A start that fails its test, an
+        order terminated before its start and one with no start at its start
+        deadline end the wait with a SessionError."""
+        if not self.approved_at:
+            self._approval()
         reads = 0
         while True:
             if reads:
@@ -793,6 +802,25 @@ class EthernityCloudSession:
             if state is not None and self.start is None and state.timestamp >= self.start_deadline:
                 raise SessionError(f"Order {self.order_id} has no start at its start deadline "
                                    f"{self.start_deadline}: no input is sent.")
+
+    def _approval(self) -> None:
+        """The order's orderApprovedAt and its start time-out (orderDeclared),
+        read at one block, the head read first, and made again while a read
+        fails: once the order is approved they are the handle's approval
+        time and start deadline; while it is not, SessionError
+        (WAITS_FOR_APPROVAL) and nothing is sent."""
+        functions = self._pox.functions
+
+        def read() -> tuple:
+            block = self._reads.head().number
+            return (int(self._reads.call_at(block, functions.orderApprovedAt(self.order_id))),
+                    self._reads.call_at(block, functions.orderDeclared(self.order_id)))
+
+        approved_at, declared = self.runner._polled(read)
+        if not approved_at:
+            raise SessionError(WAITS_FOR_APPROVAL.format(order=self.order_id))
+        self.approved_at = approved_at
+        self.start_deadline = approved_at + int(declared[2]) + 1
 
     def _terms_reads(self):
         """The reads of the terms through the handle's contract

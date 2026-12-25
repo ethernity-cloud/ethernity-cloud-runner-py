@@ -31,6 +31,7 @@ from ethernity_cloud_runner_py.ipfs import cidv1_raw
 from ethernity_cloud_runner_py.request_strings import raw_cid_digest
 from ethernity_cloud_runner_py.result_keys import (SIGNS_DIFFERENTLY, FileKeyStore, KeyRing, KeyStoreError,
                                                    RequestKeys, default_directory, new_request_keys)
+from ethernity_cloud_runner_py.runner import EthernityCloudRunner
 from ethernity_cloud_runner_py.suite2_kem import KEM, XWING_PUBLIC_KEY_BYTES
 
 import test_request_flow as flow
@@ -294,6 +295,22 @@ def test_the_entry_the_other_runner_writes_and_an_exported_one_are_read(tmp_path
     assert _ring(tmp_path / "elsewhere").find(e["cid"]) == keys
     with pytest.raises(KeyStoreError):
         ring.export(CID)
+
+
+def test_export_result_key_gives_the_not_sealed_text_a_store_gives_back_as_the_keys(tmp_path):
+    runner = EthernityCloudRunner("BLOXBERG", "TESTNET")
+    runner.set_private_key("0x" + "11" * 32)
+    runner.set_key_store(FileKeyStore(str(tmp_path / "kept")))
+    keys = new_request_keys()
+    runner.key_ring.keep(CID, keys)
+    exported = runner.export_result_key(CID)
+    assert entry_seal.entry_sealed(exported) is False
+    elsewhere = FileKeyStore(str(tmp_path / "elsewhere"))
+    elsewhere.put(CID, exported + "\n")
+    runner.set_key_store(elsewhere)
+    assert runner.key_ring.find(CID) == keys
+    with pytest.raises(KeyStoreError):
+        runner.export_result_key(OTHER)
 
 
 def test_a_kept_entry_that_does_not_come_back_is_refused(tmp_path):

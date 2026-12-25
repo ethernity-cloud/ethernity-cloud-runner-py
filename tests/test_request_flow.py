@@ -16,12 +16,13 @@ import ethernity_cloud_runner_py.ipfs as ipfs_module
 import ethernity_cloud_runner_py.runner as runner_module
 from chain_standin import node_place, parameter_set
 from ethernity_cloud_runner_py import request_terms
+from ethernity_cloud_runner_py.enums import ECNetwork
 from ethernity_cloud_runner_py.ipfs import unixfs_cid
 from ethernity_cloud_runner_py.key_sets import KeySet
 from ethernity_cloud_runner_py.request_terms import TermsRefused
 from ethernity_cloud_runner_py.runner import NO_STORAGE
 from request_standin import TRUSTEDZONE_PUBLIC_KEY, Kubo
-from runner_world import POX, SECURELOCK, WALLET, world
+from runner_world import POX, SECURELOCK, TOKEN, WALLET, world
 
 ETHER = 10 ** 18
 NODE = Web3.to_checksum_address("0x" + "22" * 20)
@@ -232,6 +233,80 @@ def test_a_wallet_the_faucet_leaves_below_the_escrow_is_refused_with_both_figure
     state = _run(w)
     assert "holds 0 wei inside the PoX and 1 wei of tETNY" in state["last_error"]
     assert _sends(w) == ["faucet"]
+
+
+def _escrow(w):
+    """The escrow of a request of RESOURCES on the world's PoX: the bid of 5 tokens a CU-hour at 100 GFLOPS for
+    an hour, its fees, and the chain fee."""
+    return 5_850_000_000_000_000_000 + w.pox.chain_fee
+
+
+def test_a_balance_inside_the_pox_that_pays_the_whole_escrow_approves_nothing_and_pulls_nothing(monkeypatch):
+    w = _world(monkeypatch, allowance=7)
+    w.pox.ledger[WALLET.lower()] = _escrow(w) + 3
+    w.chain.mine()
+    assert _run(w)["status"] == "SUCCESS"
+    assert w.pox.requests[0]["escrow"] == _escrow(w) and w.pox.requests[0]["taken"] == _escrow(w)
+    assert _sends(w) == ["addDORequestV2", "_approveOrder"]
+    assert w.chain.model(TOKEN).balances[WALLET.lower()] == 10 ** 22
+    assert w.chain.model(TOKEN).allowances[(WALLET.lower(), POX.lower())] == 7
+    assert w.chain.model(POX).ledger[WALLET.lower()] == 3
+
+
+def test_an_allowance_at_or_above_the_pull_and_below_the_escrow_is_not_approved_and_its_rest_stands(monkeypatch):
+    """The balance inside the PoX pays 2 tokens of the escrow; the allowance covers the rest and 5 wei."""
+    w = _world(monkeypatch)
+    w.pox.ledger[WALLET.lower()] = 2 * ETHER
+    pulled = _escrow(w) - 2 * ETHER
+    w.token.allowances[(WALLET.lower(), POX.lower())] = pulled + 5
+    w.chain.mine()
+    assert pulled + 5 < _escrow(w)
+    assert _run(w)["status"] == "SUCCESS"
+    assert _sends(w) == ["addDORequestV2", "_approveOrder"]
+    assert w.chain.model(TOKEN).allowances[(WALLET.lower(), POX.lower())] == 5
+    assert w.chain.model(TOKEN).balances[WALLET.lower()] == 10 ** 22 - pulled
+
+
+@pytest.mark.parametrize("tokens, drawn", [(150, False), (50, True)], ids=["150 tokens", "50 tokens"])
+def test_on_an_entry_whose_faucet_gives_only_below_a_balance_a_wallet_at_or_above_it_draws_none(monkeypatch,
+                                                                                                tokens, drawn):
+    """The entry's faucet gives only while the wallet holds less than 100 tokens; the escrow at a bid of 200
+    tokens a CU-hour is above both balances."""
+    monkeypatch.setattr(ECNetwork.BLOXBERG.TESTNET, "TOKEN_FAUCET_BELOW", 100, raising=False)
+    w = _world(monkeypatch, balance=tokens * ETHER)
+    resources = dict(RESOURCES, max_price_per_cu_hour_wei=200 * ETHER)
+    state = _run(w, resources)
+    escrow = 234 * ETHER + w.pox.chain_fee
+    if drawn:
+        assert state["status"] == "SUCCESS" and _sends(w)[:3] == ["faucet", "approve", "addDORequestV2"]
+        assert w.pox.requests[0]["escrow"] == escrow
+    else:
+        assert state["status"] == "ERROR" and _sends(w) == [] and w.pox.requests == []
+        assert state["last_error"] == (
+            f"the escrow is {escrow} wei, and the wallet {WALLET} holds 0 wei inside the PoX and {tokens * ETHER} "
+            f"wei of tETNY: a transfer of {escrow - tokens * ETHER} wei of tETNY or more covers it. Nothing was "
+            "sent.")
+
+
+def test_an_add_reverted_three_times_with_the_funds_moved_between_ends_with_the_third_error(monkeypatch):
+    """Another run of the wallet uses the allowance at each hand-over of the add: each add is mined reverted
+    and the allowance moved, so the cover and the add are made again, ADD_ATTEMPTS times and no fourth."""
+    w = _world(monkeypatch)
+
+    def another_run(transaction_hash, handed):
+        # The wallet's transactions alternate the approval and the add: an add is the second, fourth, ...
+        if handed == 0 and len(dict.fromkeys(w.chain.sent)) % 2 == 0:
+            w.chain.model(TOKEN).allowances[(WALLET.lower(), POX.lower())] = 0
+
+    w.chain.send_hooks.append(another_run)
+    state = _run(w)
+    assert runner_module.ADD_ATTEMPTS == 3
+    assert state["status"] == "ERROR" and w.pox.requests == []
+    assert _sends(w) == ["approve", "addDORequestV2"] * 3
+    third = list(dict.fromkeys(w.chain.sent))[5]
+    assert int(w.chain.receipts[third]["status"], 16) == 0
+    assert state["last_error"] == (f"The request: transaction {third} was mined and reverted (execution reverted: "
+                                   "token transfer failed).")
 
 
 def test_an_allowance_another_run_used_between_the_approval_and_the_add_is_approved_anew(monkeypatch):

@@ -4,8 +4,10 @@ named; its request read from its strings in their block, a session's by
 getDORequestImages; the trustedzone build its start verifies under, the
 newest first and then the name's list from its first, whose key set its
 inputs are sealed to; its handles the order's input rows; an OPEN order
-approved, one too near its end rejected and its request cancelled; the
-sessions the wallet's listed requests name. The chain is the stand-in
+approved, one too near its end rejected and its request cancelled, or, with
+approve=False, taken up unapproved, its handle sending nothing until the
+order is approved; keys not held refused with the call that serves the
+order; the sessions the wallet's listed requests name. The chain is the stand-in
 (session_world.py), its registry and key store key-set.json's."""
 import json
 
@@ -15,7 +17,8 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from ethernity_cloud_runner_py.chain_reads import ReadReverted
 from ethernity_cloud_runner_py.result_keys import FileKeyStore
-from ethernity_cloud_runner_py.runner import NoNodeError, RequestError
+from ethernity_cloud_runner_py.runner import NOT_APPROVED, RECOVER, NoNodeError, RequestError
+from ethernity_cloud_runner_py.session import WAITS_FOR_APPROVAL, SessionError
 from runner_world import COMPOSE, SECURELOCK_TREE, TRUSTEDZONE, TRUSTEDZONE_TREE, WALLET
 from session_world import CHALLENGE_CID, gate, input_rows, session_world
 from suite2_reference import hexbytes, spec
@@ -136,6 +139,68 @@ def test_an_open_order_is_approved_and_one_too_near_its_end_is_rejected_and_its_
     assert str(refused.value) == (f"Order {near.order_id} ends too near to run: it is rejected, and request 0 was "
                                   "cancelled; its escrow is in your balance inside the PoX.")
     assert near.pox.orders[near.order_id]["outcome"] == 4 and near.pox.requests[0]["status"] == 2
+
+
+def test_attach_session_without_approving_takes_an_open_order_up_and_its_handle_sends_once_it_is_approved(
+        monkeypatch, tmp_path):
+    w = _attaching(monkeypatch, tmp_path, status=0)
+    session = w.runner.attach_session(w.order_id, approve=False)
+    order = w.pox.orders[w.order_id]
+    assert (order["status"], order["approved_at"], w.pox.requests[0]["status"]) == (0, 0, 1)
+    assert w.chain.sent == [] and session in w.runner._sessions
+    assert NOT_APPROVED.format(order=w.order_id) in w.logged.texts().split("\n")
+    assert NOT_APPROVED.format(order=w.order_id) == (
+        f"Order {w.order_id} waits for its approval and was not approved: its handle sends nothing until the order "
+        f"is approved, which attach_session({w.order_id}) does.")
+    status = session.get_status()
+    assert (status["order_id"], status["running"], status["session_status"]) == (w.order_id, False, 0)
+    with pytest.raises(SessionError) as waiting:
+        session.send_input("before the approval")
+    assert str(waiting.value) == WAITS_FOR_APPROVAL.format(order=w.order_id) == (
+        f"Order {w.order_id} waits for its approval: nothing was sent. attach_session({w.order_id}) approves it.")
+    assert w.chain.sent == [] and w.kubo.added == []
+    order.update(status=1, approved_at=w.chain.blocks[-1]["timestamp"])
+    w.start()
+    w.mine()
+    handle = session.send_input("after the approval")
+    assert handle == {"order_id": w.order_id, "position": 0}
+    assert session.approved_at == order["approved_at"] and session.start_deadline == order["approved_at"] + 901
+
+
+def test_attach_session_with_its_default_approves_an_open_order(monkeypatch, tmp_path):
+    w = _attaching(monkeypatch, tmp_path, status=0)
+    w.runner.attach_session(w.order_id, approve=True)
+    assert w.pox.orders[w.order_id]["status"] == 1
+    assert NOT_APPROVED.format(order=w.order_id) not in w.logged.texts()
+
+
+@pytest.mark.parametrize("stands", ["open", "processing", "ended"])
+def test_keys_not_held_names_the_call_that_serves_the_session_order(monkeypatch, tmp_path, stands):
+    w = _attaching(monkeypatch, tmp_path, status=0 if stands == "open" else 1, keys=False)
+    if stands == "ended":
+        w.terminate()
+        w.result(b"v3:the stored result")
+        w.mine()
+    with pytest.raises(RequestError) as refused:
+        w.runner.attach_session(w.order_id)
+    ends = {"open": ", or cancel_request(0)", "processing": f", or terminate_order({w.order_id})", "ended": ""}
+    assert str(refused.value) == (f"The keys of request 0 are not in {w.runner.key_store.location()}: its result "
+                                  f"could not be opened. Attach where they are{ends[stands]}.")
+    assert w.chain.sent == [] and w.runner._sessions == []
+
+
+def test_list_sessions_names_a_sessions_request_once_its_order_is_approved_and_runs(monkeypatch, tmp_path):
+    """An OPEN order of a session's request: list_requests names it with its order's status 0, and
+    list_sessions does not; once the order is approved, list_sessions names it, as RECOVER says."""
+    w = _attaching(monkeypatch, tmp_path, status=0)
+    [entry] = w.runner.list_requests()
+    assert (entry["do_request_id"], entry["order_id"], entry["order_status"], entry["session"]) == (
+        0, w.order_id, 0, True)
+    assert w.runner.list_sessions() == []
+    assert "list_sessions() names the order once it is approved and runs" in RECOVER
+    w.pox.orders[w.order_id].update(status=1, approved_at=w.chain.blocks[-1]["timestamp"])
+    w.mine()
+    assert [e["order_id"] for e in w.runner.list_sessions()] == [w.order_id]
 
 
 def test_list_sessions_names_the_wallets_session_requests_whose_order_is_processing(monkeypatch, tmp_path):

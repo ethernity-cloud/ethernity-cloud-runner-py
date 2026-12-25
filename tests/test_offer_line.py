@@ -6,7 +6,8 @@ wait begins and at every tenth line after, for an offer that covers the
 request's resources within its ceiling, its ask holding the GFLOPS a node
 holds an offer to (request_terms.need_gflops, spec matching.md section 4),
 and where none does, under no ceiling. A read that fails changes nothing of
-the wait."""
+the wait. attach_task of a request the runner did not add, and of one it
+added before a set_network moved it, reads no offers."""
 import logging
 import re
 
@@ -18,9 +19,9 @@ import test_request_flow as flow
 from chain_standin import rpc_error
 from ethernity_cloud_runner_py import request_terms
 from ethernity_cloud_runner_py.runner import (NO_OFFER, NO_OFFER_WITHIN, OFFER_WINDOW, OFFERS_AT, OFFERS_EVERY,
-                                              OFFERS_NEWEST, OFFERS_READ)
+                                              OFFERS_NEWEST, OFFERS_READ, EthernityCloudRunner, NoNodeError)
 from litvm_spec import SPEC_COMMIT, spec_bytes
-from runner_world import ADDRESSES
+from runner_world import ADDRESSES, KEY
 
 READER = ADDRESSES["reader"].lower()
 CHEAPEST_OFFER = "0x" + keccak(
@@ -139,6 +140,53 @@ def test_the_offers_are_read_when_the_wait_begins_and_at_every_tenth_line(monkey
     assert len(set(blocks[:OFFERS_EVERY - 1])) == 1 and blocks[OFFERS_EVERY - 1] > blocks[0]
     assert len(set(blocks[OFFERS_EVERY - 1:2 * OFFERS_EVERY - 1])) == 1 and blocks[-1] > blocks[OFFERS_EVERY - 1]
     assert len(w.offer_reads) == 2 * len(set(blocks)) == 6
+
+
+def _left_open(monkeypatch):
+    """A run that added request 0 and ended before a node took it: the request stays AVAILABLE, its keys in
+    the key store and its files served by the caller's API; `offer_reads` count the reader's cheapestOffer
+    calls from then on."""
+    w = flow._world(monkeypatch, place=False)
+    waits = [lambda since=None: False, w.runner.check_order_for_task]
+    w.runner.check_order_for_task = lambda since=None: waits.pop(0)(since)
+    assert flow._run(w)["status"] == "ERROR" and w.pox.requests[0]["status"] == 0
+    for cid, content in w.kubo.files().items():
+        w.kubo.serve(cid, content)
+    w.offer_reads = []
+
+    def reader(method, tx):
+        data = tx.get("data") or tx.get("input") or ""
+        if method == "eth_call" and tx["to"].lower() == READER and data.startswith(CHEAPEST_OFFER):
+            w.offer_reads.append(data)
+
+    w.chain.call_hooks.append(reader)
+    return w
+
+
+def test_attach_task_of_an_available_request_another_runner_added_waits_and_reads_no_offers(monkeypatch):
+    w = _left_open(monkeypatch)
+    runner = EthernityCloudRunner("BLOXBERG", "TESTNET")
+    runner._clock = w.clock
+    runner.set_private_key(KEY)
+    runner.set_storage_ipfs("http://kubo.invalid:5001/api/v0", "writer-token")
+    runner.connect()
+    runner.set_order_wait(60)
+    with pytest.raises(NoNodeError):
+        runner.attach_task(request_id=0)
+    assert w.offer_reads == [] and w.pox.requests[0]["status"] == 2
+
+
+def test_attach_task_of_a_request_this_runner_added_before_a_set_network_reads_no_offers(monkeypatch):
+    """The ask of the request a runner added does not outlive its move: a request of the same number on the
+    network set is not one it added."""
+    w = _left_open(monkeypatch)
+    assert w.runner._offer_ask is not None and w.runner._offer_ask[0] == 0
+    w.runner.set_network("BLOXBERG", "TESTNET")
+    assert w.runner._offer_ask is None
+    w.runner.set_order_wait(60)
+    with pytest.raises(NoNodeError):
+        w.runner.attach_task(request_id=0)
+    assert w.offer_reads == [] and w.pox.requests[0]["status"] == 2
 
 
 def test_only_the_newest_offers_are_read_in_windows_and_the_line_says_so(monkeypatch, caplog):

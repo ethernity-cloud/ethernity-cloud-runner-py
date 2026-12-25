@@ -181,6 +181,21 @@ def test_an_entry_cached_under_another_chain_id_is_not_read(w):
         [_key(AMOY, chain=CHAINS[BLOXBERG]), _key(AMOY, chain="polygon_amoy"), _key(AMOY)])
 
 
+def test_with_the_cache_off_no_entry_is_read_and_esr_read_runs_its_task_and_on_again_it_serves(w):
+    runner = _runner(w, AMOY)
+    assert _read(runner) == ({"network": "amoy"}, False, True)
+    assert _read(runner) == ({"network": "amoy"}, True, True)
+    runner.disable_state_cache()
+    assert runner.state_cache is None
+    assert _read(runner) == ({"network": "amoy"}, False, True)
+    assert _read(runner) == ({"network": "amoy"}, False, True)
+    assert runner.state_cache is None and w.tasks == [AMOY] * 3
+    runner.enable_state_cache()
+    assert _read(runner) == ({"network": "amoy"}, False, True)
+    assert _read(runner) == ({"network": "amoy"}, True, True)
+    assert w.tasks == [AMOY] * 4
+
+
 def test_the_versions_decide_only_where_a_cid_is_missing(w):
     runner = _runner(w, AMOY)
     cache = runner.enable_state_cache()

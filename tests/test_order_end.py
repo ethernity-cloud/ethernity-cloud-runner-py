@@ -19,8 +19,10 @@ from ethernity_cloud_runner_py.enums import ECEvent, ECNetwork, ECStatus
 from ethernity_cloud_runner_py.ipfs import unixfs_cid
 from ethernity_cloud_runner_py.request_strings import image_string
 from ethernity_cloud_runner_py.result_keys import new_request_keys
-from ethernity_cloud_runner_py.runner import (CANCEL_AFTER_SECONDS, EXPIRY_OFF, FILE_NOT_SERVED, KEYS_NOT_HELD,
-                                              VALIDATORS_JUDGE, VERDICT_HELD, NoNodeError, RequestError)
+from ethernity_cloud_runner_py.chain_reads import ReadReverted
+from ethernity_cloud_runner_py.runner import (CANCEL_AFTER_SECONDS, EXPIRY_OFF, FILE_NOT_SERVED, KEYS_CANCEL,
+                                              KEYS_NOT_HELD, VALIDATORS_JUDGE, VERDICT_HELD, NoNodeError,
+                                              RequestError)
 from result_standin import stored_of
 from runner_world import ADDRESSES, POX, WALLET
 
@@ -238,6 +240,18 @@ def test_settlement_reads_the_readers_settlement_and_the_poxs_verdict(monkeypatc
         "outcome": 1, "outcome_name": "validated", "verdict_word": 0x10, "judged_at": 1234}
 
 
+def test_settlement_of_an_id_the_pox_does_not_hold_ends_at_the_poxs_revert(monkeypatch):
+    """The reader's settlementOf answers zeros for an order it does not hold; the read of the order before it
+    reverts."""
+    w, _, _ = _order(monkeypatch)
+    assert w.reader.settlementOf(None, 5) == [0, 0, 0, 0, 0, 0]
+    with pytest.raises(ReadReverted) as refused:
+        w.runner.settlement(5)
+    assert str(refused.value) == (f"The contract reverts the read at block {refused.value.block}: The order id does "
+                                  "not exist. Nothing was sent.")
+    assert _sent(w) == []
+
+
 def test_the_ledger_balance_is_withdrawn_in_part_or_whole_and_never_above_it(monkeypatch):
     w, _, _ = _order(monkeypatch)
     w.pox.ledger[WALLET.lower()] = 100
@@ -326,8 +340,36 @@ def test_attach_task_without_the_keys_of_its_request_approves_nothing(monkeypatc
     w, _, _, request_id, order_id = _attachable(monkeypatch, kept=False)
     with pytest.raises(RequestError) as refused:
         w.runner.attach_task(order_id)
-    assert str(refused.value) == KEYS_NOT_HELD.format(id=request_id, location=w.runner.key_store.location())
+    assert str(refused.value) == KEYS_NOT_HELD.format(id=request_id, location=w.runner.key_store.location(),
+                                                      instead=KEYS_CANCEL.format(id=request_id))
+    assert str(refused.value).endswith(f"Attach where they are, or cancel_request({request_id}).")
     assert _sent(w) == [] and w.pox.orders[order_id]["status"] == 0
+
+
+@pytest.mark.parametrize("stands, ends", [
+    ("available", "Attach where they are, or cancel_request({request}).", ),
+    ("processing", "Attach where they are, or terminate_order({order}).", ),
+    ("ended", "Attach where they are.", )])
+def test_keys_not_held_names_the_call_that_serves_the_order(monkeypatch, stands, ends):
+    """A request AVAILABLE (attach_task(request_id=...), before a node placed an order), an order that runs and
+    one that has ended (attach_task(order_id)): the sentence names what serves it, by the status read at the
+    call's head."""
+    w, _, _, request_id, order_id = _attachable(monkeypatch, kept=False, approved=stands != "available")
+    if stands == "available":
+        w.pox.orders[order_id].update(status=3, outcome=4)
+        w.pox.requests[request_id]["status"] = 0
+    elif stands == "ended":
+        w.pox.orders[order_id]["status"] = 2
+    w.chain.mine()
+    with pytest.raises(RequestError) as refused:
+        if stands == "available":
+            w.runner.attach_task(request_id=request_id)
+        else:
+            w.runner.attach_task(order_id)
+    assert str(refused.value) == (f"The keys of request {request_id} are not in {w.runner.key_store.location()}: "
+                                  "its result could not be opened. " + ends.format(request=request_id,
+                                                                                    order=order_id))
+    assert _sent(w) == []
 
 
 def test_attach_task_with_a_file_nobody_serves_approves_nothing(monkeypatch):

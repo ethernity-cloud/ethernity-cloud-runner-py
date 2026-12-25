@@ -86,8 +86,18 @@ OUTPUT_COVER = ("Order {order}: the result counts {counted} output rows with the
 SAVES_STAND = ("The order's session holds rows on the chain: its saves stand, and the task is not sent again.")
 LARGE_FILES_KEPT = ("The order's files are above the bound the validators check, so a fault of their delivery is "
                     "the requester's: the task is not sent again.")
+# What attach_task and attach_session tell of a request whose keys the key
+# store does not give: `instead` names the call that serves its order, read
+# at the call's head (_keys_not_held): KEYS_CANCEL for a request AVAILABLE or
+# whose order is OPEN, KEYS_TERMINATE for an order that runs, nothing for an
+# order that has ended or a request canceled.
 KEYS_NOT_HELD = ("The keys of request {id} are not in {location}: its result could not be opened. Attach where "
-                 "they are, or cancel_request({id}).")
+                 "they are{instead}.")
+KEYS_CANCEL = ", or cancel_request({id})"
+KEYS_TERMINATE = ", or terminate_order({order})"
+# What attach_session(order_id, approve=False) tells of an OPEN order.
+NOT_APPROVED = ("Order {order} waits for its approval and was not approved: its handle sends nothing until the "
+                "order is approved, which attach_session({order}) does.")
 FILE_NOT_SERVED = ("The file {cid} of request {id} is served by no endpoint (the caller's IPFS API, the network's "
                    "gateway, the public one): nothing is approved. cancel_request({id}) returns its escrow.")
 TERMINATED = ("Order {order} is terminated: its result counts the hours served, at least one once it started, "
@@ -248,7 +258,9 @@ RUN_ENDED = ("The runner was closed with close() while this run or session submi
 # the escrow comes back.
 RECOVER = ("on a connected runner of the same network and wallet, runner.cancel_request(id) returns "
            "the escrow while no order of the request runs; once a node has placed an order on it, "
-           "list_sessions() names the order and attach_session(order_id) gives a handle that closes it.")
+           "list_requests() names the request with its order and the order's status, "
+           "attach_session(order_id) approves the order and gives a handle that closes it, and list_sessions() "
+           "names the order once it is approved and runs.")
 RUN_ENDED_REQUEST = " Its DO request {request_id} was sent in transaction {request_hash} and holds its escrow: " + RECOVER
 RUN_ENDED_REQUEST_SENT = (" Its DO request was sent in transaction {request_hash}: once mined, the request holds its "
                           "escrow and its id is the _rowNumber of the transaction's _addDORequestEV event; " + RECOVER)
@@ -395,7 +407,8 @@ class EthernityCloudRunner:
         self.request_from_id: Optional[int] = None
         # (request id, ask, ceiling) of the request this runner added last,
         # what the wait for a node asks the PoX's reader of offers
-        # (request_terms.offer_ask, _offers_note); None before an add.
+        # (request_terms.offer_ask, _offers_note); None before an add and
+        # after a move of the network or the wallet (_drop_order).
         self._offer_ask: Optional[Tuple[int, tuple, int]] = None
         self.order: Optional[Any] = None
         self.order_id: int = -1
@@ -732,12 +745,14 @@ class EthernityCloudRunner:
     def _drop_order(self) -> None:
         """Forgets the order in hand: its ids and hashes (reset), its
         request's keys and challenge, the count of requests read before its
-        add, and its node."""
+        add, the ask of the request the runner added (_offer_ask), and its
+        node."""
         self.reset()
         self.request_keys = None
         self.challenge_ipfs_hash = ""
         self.challenge_line = ""
         self.request_from_id = None
+        self._offer_ask = None
         self.node_address = ""
     def _protocol_contract(self, network_name: str, network_type: str, signer: Account,
                            contracts: Optional[Dict[str, str]]) -> protocolContract:
@@ -818,9 +833,14 @@ class EthernityCloudRunner:
         if self.contract is not None:
             self.contract.max_fee_per_gas = gwei
     def set_log_level(self, level: str) -> None:
-        """Set the logging level."""
+        """The level of the runner's logger: `level`, one of ECLog's names
+        (ERROR, WARNING, INFO, DEBUG, in any case; KeyError for another),
+        sets logging's level of the same name, so a record below it does not
+        pass. The logger is one for the process, and each new runner sets it
+        to ERROR."""
         self.log_level = ECLog[level.upper()]
-        self.logger.setLevel(self.log_level.value)  # Assuming ECLog has int values compatible with logging levels
+        # ECLog names the level; its numbers are no level of logging's.
+        self.logger.setLevel(getattr(logging, self.log_level.name))
     def is_unsafe(self) -> bool:
         """Whether this is an -unsafe network (a type ending in _UNSAFE): the
         chain and contracts of the network it is named after, with the
@@ -1965,8 +1985,7 @@ class EthernityCloudRunner:
         challenge = challenge_of(strings[0])
         keys = self._found_keys(challenge)
         if keys is None:
-            raise RequestError(KEYS_NOT_HELD.format(id=request_id, location=self.key_store.location()), request_id,
-                               order_id)
+            raise self._keys_not_held(reads, head.number, request_id, order_id)
         self.verify_protocol()
         gateway = getattr(self.network_config, "IPFS_GATEWAY", None) or ETHERNITY_GATEWAY
         files = [challenge] + [str(text).split(":")[1] for text in strings[1:3]
@@ -2000,6 +2019,36 @@ class EthernityCloudRunner:
             if not self.approve_task():
                 return None
         return self.get_result_from_order(self.order_id, keys, request)
+
+    def _keys_not_held(self, reads: ChainReads, block: int, request_id: int,
+                       order_id: Optional[int]) -> RequestError:
+        """The RequestError of request `request_id` (of order `order_id`, None
+        where the call was given the request) whose keys the key store does
+        not give: KEYS_NOT_HELD, naming the call that serves its order by the
+        status read at `block`: cancel_request for a request AVAILABLE or
+        whose order is OPEN, terminate_order for an order PROCESSING, none
+        for an order that has ended or a request canceled."""
+        pox = self.contract.pox_contract
+
+        def instead() -> str:
+            order = order_id
+            if order is None:
+                status = int(reads.call_at(block, pox.functions.getDORequestStamp(request_id))[9])
+                if status == request_terms.REQUEST_AVAILABLE:
+                    return KEYS_CANCEL.format(id=request_id)
+                if status != request_terms.REQUEST_BOOKED:
+                    return ""
+                order = int(reads.call_at(block, pox.functions.orderOfDORequest(request_id))[1])
+            status = int(reads.call_at(block, pox.functions.getOrderStatus(order)))
+            if status == request_terms.ORDER_OPEN:
+                return KEYS_CANCEL.format(id=request_id)
+            if status == request_terms.ORDER_PROCESSING:
+                return KEYS_TERMINATE.format(order=order)
+            return ""
+
+        told = self._polled(instead, reads)
+        return RequestError(KEYS_NOT_HELD.format(id=request_id, location=self.key_store.location(), instead=told),
+                            request_id, order_id)
 
     def _too_late(self, reads: ChainReads, order_id: int) -> bool:
         """Whether OPEN order `order_id`'s end, orderPlacedAt plus its
@@ -2060,17 +2109,21 @@ class EthernityCloudRunner:
         then those a verdict that pays would give, 1 validated, 2
         invalidated, 3 expired, 4 rejected, 5 reclaimed) and the PoX's
         verdictOf (verdict_word, the low 24 bits of the verdict's word, and
-        judged_at, its time; 0 and 0 for none). Nothing is sent.
-        chain_reads.ReadReverted, the contract's reason, where a read of the
-        order reverts with one."""
+        judged_at, its time; 0 and 0 for none). The order is read first at
+        that block (_getOrder), so that an id the PoX does not hold, for
+        which the reader answers zeros, ends the call with
+        chain_reads.ReadReverted, the PoX's reason; so does a read of the
+        order that reverts with one. Nothing is sent."""
         if self.contract is None:
             raise RuntimeError(NOT_CONNECTED.format(call="settlement()"))
         terms, reads = self._terms_reads(), self._chain()
+        pox = self.contract.pox_contract
 
         def read() -> tuple:
             head = reads.head().number
+            reads.call_at(head, pox.functions._getOrder(order_id))
             return (reads.call_at(head, terms.reader.functions.settlementOf(order_id)),
-                    reads.call_at(head, self.contract.pox_contract.functions.verdictOf(order_id)))
+                    reads.call_at(head, pox.functions.verdictOf(order_id)))
 
         (hours, work, fees, chain_paid, refund, outcome), (word, judged_at) = self._polled(read, reads)
         return {"order_id": order_id, "hours_billed": int(hours), "work_wei": int(work), "fees_wei": int(fees),
@@ -3283,7 +3336,7 @@ class EthernityCloudRunner:
                     raise
             return session
 
-    def attach_session(self, order_id: int) -> "EthernityCloudSession":
+    def attach_session(self, order_id: int, approve: bool = True) -> "EthernityCloudSession":
         """The handle of a session order of this wallet, made in this process
         or another, from the chain alone. Read at one block, the head read
         first, each read of the id ended by the PoX's revert
@@ -3293,9 +3346,15 @@ class EthernityCloudRunner:
         (ValueError for a request that names no session). Field 1 of the
         image string is the securelock image's hash, field 2 the
         trustedzone's name, field 4 the challenge's CID; the keys are the key
-        ring's under that CID, else RequestError (KEYS_NOT_HELD). An OPEN
-        order is approved as attach_task approves one, or, where its end lies
-        too near to run, rejected and its request cancelled (NoNodeError).
+        ring's under that CID, else RequestError (KEYS_NOT_HELD, naming the
+        call that serves the order). With `approve` an OPEN order is approved
+        as attach_task approves one, or, where its end lies too near to run,
+        rejected and its request cancelled (NoNodeError). With `approve`
+        False an OPEN order is neither approved nor rejected and its request
+        is not cancelled: NOT_APPROVED is told, and the handle is made as for
+        an order of any other status; it sends nothing while the order waits
+        for its approval (session.WAITS_FOR_APPROVAL), and serves as any
+        other handle once the order is approved.
         The handle holds no certificate and no key set: its start is verified
         under the builds of the trustedzone's name (_trustedzone_builds), and
         the key set of the build it verifies under is read before its first
@@ -3345,7 +3404,7 @@ class EthernityCloudRunner:
                 # flag set.
                 self.running = True
                 try:
-                    session = self._attached_session(int(order_id))
+                    session = self._attached_session(int(order_id), bool(approve))
                     self._hold_session(run, session)
                 except BaseException:
                     # The flag stays set for the handles the runner holds,
@@ -3355,7 +3414,7 @@ class EthernityCloudRunner:
                     raise
             return session
 
-    def _attached_session(self, order_id: int) -> "EthernityCloudSession":
+    def _attached_session(self, order_id: int, approve: bool) -> "EthernityCloudSession":
         """attach_session's work in the run it holds."""
         from .session import EthernityCloudSession
         pox, reads = self.contract.pox_contract, self._chain()
@@ -3379,13 +3438,14 @@ class EthernityCloudRunner:
         challenge = challenge_of(strings[0])
         keys = self._found_keys(challenge)
         if keys is None:
-            raise RequestError(KEYS_NOT_HELD.format(id=request_id, location=self.key_store.location()), request_id,
-                               order_id)
+            raise self._keys_not_held(reads, head.number, request_id, order_id)
         self.verify_protocol()
         self.do_request, self.order_id, self.request_keys, self.challenge_ipfs_hash = (request_id, order_id, keys,
                                                                                        challenge)
         status = int(self._polled(lambda: reads.call_at(head.number, pox.functions.getOrderStatus(order_id)), reads))
-        if status == request_terms.ORDER_OPEN:
+        if status == request_terms.ORDER_OPEN and not approve:
+            self.logger.warning(NOT_APPROVED.format(order=order_id))
+        elif status == request_terms.ORDER_OPEN:
             if self._too_late(reads, order_id):
                 self._reject(order_id)
                 self._cancel_available(request_id)
