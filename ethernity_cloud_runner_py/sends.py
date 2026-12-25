@@ -45,8 +45,9 @@ to its end:
    fails, or that a replica answers for a block it does not hold, decides
    nothing.
 5. The wait has no end of its own: after RECEIPT_NOTICE_SECONDS without a
-   receipt T2 is told, and while the newest block's number has not moved for
-   STILL_SECONDS of the steady clock T1, each once a minute. Where the
+   receipt NO_RECEIPT is told, and while the newest block's number has not
+   moved for STILL_SECONDS of the steady clock CHAIN_STILL, each once a
+   minute. Where the
    network's fees follow EIP-1559 and the newest base fee is above the open
    send's maxFeePerGas, the call is signed again at the same nonce at the
    fee of that base fee, at least 12.5 % above the last, within the ceiling;
@@ -99,9 +100,10 @@ GAS_MARGIN = (5, 4)
 # an error (BadResponseFormat).
 UNANSWERED = (requests.exceptions.RequestException, ValueError, BadResponseFormat)
 
-T1 = ("The chain has made no block for {s} s (the newest is {n}). Nothing is sent again; the run goes on with "
-      "the next block.")
-T2 = "{what}: transaction {hash} has no receipt after {s} s; it is waited for and not sent a second time."
+# What is told while the chain makes no block, and of a send with no receipt.
+CHAIN_STILL = ("The chain has made no block for {s} s (the newest is {n}). Nothing is sent again; the run goes on "
+               "with the next block.")
+NO_RECEIPT = "{what}: transaction {hash} has no receipt after {s} s; it is waited for and not sent a second time."
 # What is told of a node's error answer to a send's estimate and to its first hand-over.
 ESTIMATE_ANSWERED = "{what}: the node answered its gas estimate with an error ({message}); nothing was sent."
 HANDOVER_REFUSED = "{what}: the node refused the transaction ({message}); nothing was sent."
@@ -468,11 +470,11 @@ class Sender:
                 newest, moved_at = head.number, now
             if now - opened.handed_at >= RECEIPT_NOTICE_SECONDS and (
                     told_waiting is None or now - told_waiting >= NOTICE_EVERY_SECONDS):
-                self.told(T2.format(what=send.what, hash=opened.signed[-1][0], s=int(now - opened.handed_at)))
+                self.told(NO_RECEIPT.format(what=send.what, hash=opened.signed[-1][0], s=int(now - opened.handed_at)))
                 told_waiting = now
             if newest is not None and now - moved_at >= STILL_SECONDS and (
                     told_still is None or now - told_still >= NOTICE_EVERY_SECONDS):
-                self.told(T1.format(s=int(now - moved_at), n=newest))
+                self.told(CHAIN_STILL.format(s=int(now - moved_at), n=newest))
                 told_still = now
             if head is not None:
                 lost = self._judge(send, opened, head)

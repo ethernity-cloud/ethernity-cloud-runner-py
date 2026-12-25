@@ -269,7 +269,7 @@ def test_the_open_requests_of_the_wallet_are_told_before_another_add(monkeypatch
     w.runner.set_log_level("WARNING")
     w.runner.set_order_wait(60)
     _run(w)
-    assert any(request_terms.T3.format(id=0, e=w.pox.requests[0]["escrow"]) == m for m in caplog.messages)
+    assert any(request_terms.STILL_OPEN.format(id=0, e=w.pox.requests[0]["escrow"]) == m for m in caplog.messages)
 
 
 # ---- the wait and the approval ----

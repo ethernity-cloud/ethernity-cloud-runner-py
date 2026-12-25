@@ -37,8 +37,9 @@ CHECK = ["VERSION", "erc20Address", "suitesAdmitted"] + list(NAMED)
 
 class _Rpc(BaseProvider):
     """The bloxberg testnet's RPC: the head HEAD, and each read of the PoX answered from `answers` by the
-    function's name (an exception is raised), else as the cut's PoX answers it; `reads` keeps (function,
-    block) of each read and `methods` every method asked, but eth_chainId."""
+    function's name (an exception is raised), else as the PoX of the bloxberg testnet's PoX 2.0 deployment of
+    2026-12-22 answers it; `reads` keeps (function, block) of each read and `methods` every method asked, but
+    eth_chainId."""
 
     def __init__(self, answers):
         super().__init__()
@@ -90,7 +91,7 @@ def _runner(monkeypatch, **answers):
     return runner, rpc
 
 
-def test_the_cuts_pox_passes_and_its_contracts_are_kept(monkeypatch):
+def test_the_pox_of_the_deployment_of_2026_12_22_passes_and_its_contracts_are_kept(monkeypatch):
     runner, rpc = _runner(monkeypatch)
     named = runner.verify_protocol()
     assert named == runner.release_contracts == {

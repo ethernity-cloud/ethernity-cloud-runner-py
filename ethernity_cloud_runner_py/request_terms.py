@@ -78,8 +78,8 @@ LARGE_FILE = ("This file is larger than 100 MB (104,857,600 bytes). Its checksum
               "operator delivers. If a checksum error shows, the task is paid as run and the operator is not "
               "charged.")
 PAID_ENDS = "A task of this dApp whose program began and that ends under code 20 or 62 is paid."
-T3 = ("Request {id} of this wallet is still open with an escrow of {e} wei: attach_task or cancel_request. This run "
-      "adds another one.")
+STILL_OPEN = ("Request {id} of this wallet is still open with an escrow of {e} wei: attach_task or cancel_request. "
+              "This run adds another one.")
 
 
 class TermsRefused(ValueError):

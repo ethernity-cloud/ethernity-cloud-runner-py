@@ -979,8 +979,8 @@ class Pox:
 
 
 class Pricing:
-    """The pricing's params(): the cut's figures by default (gflopsMax 6,400, maxOrderHours 168,
-    gflopsMaxDefault 400)."""
+    """The pricing's params(): by default the figures of the bloxberg testnet's PoX 2.0 deployment of
+    2026-12-22 (gflopsMax 6,400, maxOrderHours 168, gflopsMaxDefault 400)."""
 
     def __init__(self):
         self.values = [2 * 10 ** 17, 10 ** 18, 8000, 0, 0, 0, 1, 1, 100, 6400, 3600, 168, 24, 0, 3600, 20, 24,

@@ -165,7 +165,7 @@ OUTCOME_REJECTED = 4
 ADD_ATTEMPTS = 3
 CANCEL_ATTEMPTS = 3
 # The chain time back from the head in which the wallet's open requests are
-# told before an add (request_terms.T3).
+# told before an add (request_terms.STILL_OPEN).
 OPEN_REQUESTS_SECONDS = 7200
 # The hours list_requests looks back past the longest order where it is given
 # none: a day.
@@ -1000,7 +1000,7 @@ class EthernityCloudRunner:
         the matching's mark of the image, a pinned node's standing, the price
         of quote() and the parameter sets. What is read is told: the image's
         records, the bid where none was given, and each request of this
-        wallet of the last two hours that is still open (request_terms.T3).
+        wallet of the last two hours that is still open (request_terms.STILL_OPEN).
         Refused before anything is sent (request_terms.TermsRefused, or
         RuntimeError where the network serves requests by claims): settings
         the add would revert on, an EPC above its bound, a marked image
@@ -1051,7 +1051,7 @@ class EthernityCloudRunner:
         self._tell_open_requests(reads, head)
 
     def _tell_open_requests(self, reads: request_terms.TermsReads, head) -> None:
-        """request_terms.T3 for each request of this wallet added in the last
+        """request_terms.STILL_OPEN for each request of this wallet added in the last
         OPEN_REQUESTS_SECONDS of chain time that is AVAILABLE or whose order
         is OPEN and that no runner of this process holds; a read that fails
         tells nothing."""
@@ -1061,7 +1061,7 @@ class EthernityCloudRunner:
                                          GET_LOGS_MAX_BLOCKS)
             held = {request_id for key, request_id in _HELD_REQUESTS if key == self._requests_key()}
             for request_id, escrow in reads.open_requests(head.number, self.signer.address, ids, held):
-                self.logger.warning(request_terms.T3.format(id=request_id, e=escrow))
+                self.logger.warning(request_terms.STILL_OPEN.format(id=request_id, e=escrow))
         except Exception as error:
             self.logger.debug(f"The open requests of this wallet were not read ({provider_message(error)})")
 
@@ -1216,9 +1216,7 @@ class EthernityCloudRunner:
         result["value"] = parsed["legacy"]
         result["result_type"] = parsed["type"]
         result["result_data"] = parsed["data"]
-        # get_state() advertises the payload under "result", so a caller
-        # reading get_result()["result"] got None on a task that succeeded --
-        # a silent false negative. Alias of result_data; both stay populated.
+        # The parsed data under "result" as well: the value of result_data.
         result["result"] = parsed["data"]
         result["result_esr"] = parsed["esr"]
         result["result_raw"] = parsed["raw"]
@@ -2712,7 +2710,7 @@ class EthernityCloudRunner:
         """Run the task.
 
         trustedzone_enclave: the trustedzone the securelock was built against,
-        e.g. etny-nodenithy-testnet for a nodenithy dApp. Default: the
+        e.g. etny-nodenithy-testnet-pox20 for a nodenithy dApp. Default: the
         network's (TRUSTEDZONE_IMAGE). A securelock published without a CAS
         runs on the -unsafe network (BLOXBERG TESTNET_UNSAFE, LITVM
         LITEFORGE_UNSAFE, ETHEREUM SEPOLIA_UNSAFE, POLYGON AMOY_UNSAFE) against
@@ -3124,11 +3122,8 @@ class EthernityCloudRunner:
             self.resources = resources
             self.status = ECStatus.RUNNING
             with self._submission() as run:
-                # get_enclave_details() and the submission steps below bail
-                # out early unless is_running() holds; without this the
-                # registry lookup returns False and surfaces as "Unable to
-                # find enclave in registry" even when the enclave is
-                # published.
+                # get_enclave_details() and the waits of the submission below
+                # go on only while is_running() holds.
                 self.running = True
                 try:
                     self.securelock_enclave = securelock_enclave

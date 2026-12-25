@@ -177,7 +177,7 @@ def test_without_a_bid_the_bid_is_the_quotes_price_and_the_headroom_rounded_down
 
 # ---- the escrow and the ledger ----
 
-def test_the_escrow_of_the_cuts_figures():
+def test_the_escrow_at_the_figures_of_the_deployment_of_2026_12_22():
     """A bid of 5 tETNY for one hour, the template's fee 10, the securelock's 0: 23.4 tETNY and the chain fee
     with no ceiling (400 GFLOPS), 5.85 tETNY and the chain fee with a ceiling of 100."""
     chain = 3 * 10 ** 15
@@ -313,7 +313,7 @@ def test_the_open_requests_are_those_available_or_whose_order_is_open_but_those_
     w.chain.mine()
     found = _reads(w).open_requests(w.chain.head, WALLET, [0, 1, 2, 3], held={0})
     assert found == [(1, 0)]
-    assert request_terms.T3.format(id=1, e=0) == (
+    assert request_terms.STILL_OPEN.format(id=1, e=0) == (
         "Request 1 of this wallet is still open with an escrow of 0 wei: attach_task or cancel_request. This run "
         "adds another one.")
 

@@ -17,7 +17,7 @@ from ethernity_cloud_runner_py.enums import ECNetwork
 from ethernity_cloud_runner_py.errors import RunEndedError
 from ethernity_cloud_runner_py.ipfs import cidv1_raw
 from ethernity_cloud_runner_py.request_strings import image_string
-from ethernity_cloud_runner_py.sends import T1, T2, Send, SendRefused, SendReverted, Sender
+from ethernity_cloud_runner_py.sends import CHAIN_STILL, NO_RECEIPT, Send, SendRefused, SendReverted, Sender
 
 KEY = "0x" + "11" * 32
 WALLET = Account.from_key(KEY).address
@@ -91,7 +91,7 @@ def test_a_hand_over_answered_by_a_time_out_and_then_by_nonce_too_low_while_the_
     assert _requests(world) == 1
 
 
-def test_a_chain_that_makes_no_block_for_an_hour_tells_t1_and_t2_and_sends_once():
+def test_a_chain_that_makes_no_block_for_an_hour_tells_chain_still_and_no_receipt_and_sends_once():
     world = _world()
     world.chain.every = None
     start = world.clock.now
@@ -108,8 +108,8 @@ def test_a_chain_that_makes_no_block_for_an_hour_tells_t1_and_t2_and_sends_once(
     assert _requests(world) == 1
     waiting = [text for text in world.told if text.startswith("The request: transaction")]
     still = [text for text in world.told if text.startswith("The chain has made no block")]
-    assert waiting[0] == T2.format(what="The request", hash=_ours(world)[0], s=60)
-    assert still[0] == T1.format(s=180, n=1)
+    assert waiting[0] == NO_RECEIPT.format(what="The request", hash=_ours(world)[0], s=60)
+    assert still[0] == CHAIN_STILL.format(s=180, n=1)
     assert 55 <= len(waiting) <= 61
     assert 50 <= len(still) <= 58
 
