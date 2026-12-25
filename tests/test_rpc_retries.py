@@ -42,8 +42,8 @@ from chain_standin import Clock, state_commit
 from ethernity_cloud_runner_py.chain_reads import ReadReverted
 from ethernity_cloud_runner_py.contract.operation.protocolContract import protocolContract
 from ethernity_cloud_runner_py.ipfs import cidv1_raw
-from ethernity_cloud_runner_py.errors import RunEndedError
-from ethernity_cloud_runner_py.sends import Send, Sender, SendRefused
+from ethernity_cloud_runner_py.errors import FeeCeilingError, RunEndedError
+from ethernity_cloud_runner_py.sends import HANDOVER_REFUSED, POLL_SECONDS, Send, Sender, SendRefused
 from ethernity_cloud_runner_py.session import EthernityCloudSession
 
 from test_set_network import (  # noqa: F401 (chain is the fixture the cases ask for)
@@ -110,16 +110,20 @@ class _Node(BaseProvider):
     of an HTTP 429 and "null" answers null, a replica that has not seen the transaction. A receipt is a mined
     one for a transaction in the pool while `mines` holds, and null otherwise; where `receipts` is "null" or
     "503" every receipt is answered null or raises the requests error of an HTTP 503, a replica behind the one
-    that mined it. `handed` lists the raw bytes of every hand-over and `reads` every method asked but the
-    hand-overs."""
+    that mined it. The latest block carries the base fee `base_fee`. `answers` gives, by method, the answers
+    of the first requests of a read, in order: None serves it, a dict is the node's error answer and "429"
+    raises the requests error of an HTTP 429. `handed` lists the raw bytes of every hand-over and `reads`
+    every method asked but the hand-overs."""
 
     def __init__(self, chain_id, handovers, held=GETH_HELD, nonce_used=NONCE_USED["geth"], gettx="ok", mines=True,
-                 receipts="mined"):
+                 receipts="mined", base_fee=20 * GWEI, answers=None):
         super().__init__()
         self.chain_id = chain_id
         self.handovers = list(handovers)
         self.held, self.nonce_used, self.gettx, self.mines = held, nonce_used, gettx, mines
         self.receipts = receipts
+        self.base_fee = base_fee
+        self.answers = {method: list(given) for method, given in (answers or {}).items()}
         self.pool, self.mined, self.handed, self.reads = {}, set(), [], []
         self.stolen = 0
 
@@ -134,10 +138,16 @@ class _Node(BaseProvider):
             self.reads.append(method)
         if method == "eth_chainId":
             return self._answer(hex(self.chain_id))
+        given = self.answers.get(method)
+        answer = given.pop(0) if given else None
+        if answer == "429":
+            raise _http_error(429)
+        if isinstance(answer, dict):
+            return {"jsonrpc": "2.0", "id": 1, "error": answer}
         if method == "eth_getTransactionCount":
             return self._answer(hex(self.count()))
         if method == "eth_getBlockByNumber":
-            return self._answer({"number": "0x1", "timestamp": "0x1", "baseFeePerGas": hex(20 * GWEI)})
+            return self._answer({"number": "0x1", "timestamp": "0x1", "baseFeePerGas": hex(self.base_fee)})
         if method == "eth_estimateGas":
             return self._answer(hex(50_000))
         if method == "eth_getTransactionByHash":
@@ -375,6 +385,95 @@ def test_a_first_hand_over_answered_that_the_node_holds_the_transaction_is_no_re
     landed = _sender(contract).send(_purpose(contract))
     assert landed.transaction_hash == _taken(node)
     assert len(set(node.handed)) == 1
+
+
+@pytest.mark.parametrize("message", ["xalready known", "nonce too lowest", "replacement transaction underpriced2",
+                                     "\N{LATIN SMALL LETTER E WITH ACUTE}already known",
+                                     "already known\N{LATIN SMALL LETTER E WITH ACUTE}",
+                                     "nonce too low\N{ARABIC-INDIC DIGIT FIVE}"], ids=ascii)
+def test_a_phrase_with_a_letter_or_a_digit_of_any_script_directly_beside_it_is_the_nodes_refusal(message):
+    """A phrase of NOT_REFUSED or NONCE_HELD with a letter or a digit directly before or after it names nothing:
+    the first hand-over's answer is the node's refusal, told, and the bytes were handed over once."""
+    node = _Node(80002, [{"code": -32000, "message": message}] * 20)
+    contract = _contract(node)
+    told = []
+    with pytest.raises(SendRefused) as refused:
+        Sender(contract, told.append, lambda: False, Clock()).send(_purpose(contract))
+    assert refused.value.reason == message
+    assert told == [HANDOVER_REFUSED.format(what="The approval", message=message)]
+    assert len(node.handed) == 1 and node.pool == {}
+
+
+@pytest.mark.parametrize("message", ["xalready known; already known", "nonce too low: next nonce 5, tx nonce 3",
+                                     "OldNonce", "Transaction nonce is too low. Try incrementing the nonce."])
+def test_a_first_hand_over_answered_that_its_nonce_is_used_or_with_a_whole_phrase_elsewhere_is_no_refusal(message):
+    """The phrase stands whole at one of its places, or the answer is a node's that the nonce is used: the
+    node may have mined these very bytes, which go to it again until it takes them, and the send lands with
+    one transaction."""
+    node = _Node(80002, [{"code": -32000, "message": message}])
+    contract = _contract(node)
+    told = []
+    landed = Sender(contract, told.append, lambda: False, Clock()).send(_purpose(contract))
+    assert landed.transaction_hash == _taken(node)
+    assert len(set(node.handed)) == 1 and told == []
+
+
+# ---- the reads of a send made again ----
+
+NODE_ERROR = {"code": -32000, "message": "the node is out of its request quota"}
+
+
+def _sent_with(node, fee_cap=None):
+    """A send of the approval over `node`, of the fee cap `fee_cap` where given: (what landed, what was told,
+    the clock)."""
+    contract = _contract(node)
+    told, clock = [], Clock()
+    landed = Sender(contract, told.append, lambda: False, clock).send(_purpose(contract)._replace(fee_cap=fee_cap))
+    return landed, told, clock
+
+
+@pytest.mark.parametrize("answers", [
+    {"eth_getBlockByNumber": [NODE_ERROR]},
+    {"eth_getBlockByNumber": [None, NODE_ERROR]},
+    {"eth_getTransactionCount": ["429"]},
+    {"eth_getTransactionCount": [NODE_ERROR]},
+], ids=["the head", "the fee's block", "the pending count answered 429", "the pending count"])
+def test_a_read_of_a_send_that_fails_once_is_made_again_and_the_send_lands_with_nothing_told(answers):
+    """The head the estimate is made at, the latest block whose base fee the fee is computed at and the
+    wallet's pending count: each read that fails is made again at the next poll."""
+    node = _Node(80002, [], answers=answers)
+    landed, told, clock = _sent_with(node)
+    assert landed.transaction_hash == _taken(node) and len(node.handed) == 1
+    assert told == [] and clock.slept == [POLL_SECONDS]
+    assert node.reads.count("eth_getBlockByNumber") == 2 + ("eth_getBlockByNumber" in answers)
+    assert node.reads.count("eth_getTransactionCount") == 1 + ("eth_getTransactionCount" in answers)
+
+
+def test_the_head_read_of_a_send_of_a_fee_cap_that_fails_once_is_made_again():
+    """A send of a fee cap reads the head for its base fee once more, after its fee is computed."""
+    node = _Node(80002, [], answers={"eth_getBlockByNumber": [None, None, NODE_ERROR]})
+    landed, told, clock = _sent_with(node, fee_cap=100 * GWEI)
+    assert landed.transaction_hash == _taken(node) and len(node.handed) == 1
+    assert told == [] and clock.slept == [POLL_SECONDS]
+    assert node.reads.count("eth_getBlockByNumber") == 4
+
+
+def test_a_count_read_that_fails_after_a_nonce_was_passed_over_is_made_again():
+    """Another transaction holds the nonce in the pool (NONCE_HELD), and the count read for the next nonce
+    fails once: it is made again, and the send is signed at the next nonce."""
+    node = _Node(80002, [{"code": -32000, "message": "replacement transaction underpriced"}],
+                 answers={"eth_getTransactionCount": [None, NODE_ERROR]})
+    landed, told, _ = _sent_with(node)
+    assert _nonce_of(node.pool[landed.transaction_hash]) == NONCE + 1 and len(node.pool) == 1
+    assert node.reads.count("eth_getTransactionCount") == 3 and told == []
+
+
+def test_a_fee_above_the_ceiling_is_refused_at_once_and_no_read_is_made_again():
+    node = _Node(80002, [], base_fee=426 * GWEI)
+    contract, clock = _contract(node), Clock()
+    with pytest.raises(FeeCeilingError):
+        Sender(contract, lambda text: None, lambda: False, clock).send(_purpose(contract))
+    assert node.reads.count("eth_getBlockByNumber") == 2 and node.handed == [] and clock.slept == []
 
 
 def test_a_send_whose_hand_overs_are_answered_503_hands_the_same_transaction_over_until_it_is_taken():

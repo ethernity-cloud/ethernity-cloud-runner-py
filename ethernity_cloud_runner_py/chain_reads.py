@@ -13,23 +13,28 @@
 - What was read stays: a count or an order's status below one already read
   is a replica behind and is dropped (Highest).
 - Time is the chain's: the timestamp of B.
-- A node's error answer to a call or to a block, other than one of a block
-  not held and other than a revert, is NodeError, which names the read and
-  the node's message. A call that reverts raises web3's ContractLogicError
-  with the block it was read at (`read_block`); it is the contract's answer
-  (ReadReverted, ChainReads.reverted) where it carries a reason and its
-  block is not below the highest head the reads read.
+- A node's error answer is told from a revert by the node's own message and
+  data, as web3 carries them (node_answer): an answer whose message or data
+  names a revert, or whose data is revert data, is the contract's (reverts);
+  every other answer of a node, but one of a block not held, is NodeError,
+  which names the read and the node's message (node_error_message). A call
+  that reverts raises web3's error as it is, with the block it was read at
+  (`read_block`); it is the contract's answer (ReadReverted,
+  ChainReads.reverted) where it carries a reason and its block is not below
+  the highest head the reads read.
 
 request_of is the effect of an add: whether the request of a wallet that
 names a challenge stands on chain at B.
 """
+import re
 import time
-from typing import Any, Callable, NamedTuple, Optional
+from typing import Any, Callable, NamedTuple, Optional, Tuple
 
 from eth_abi import decode as abi_decode
-from web3.exceptions import BadFunctionCallOutput, BlockNotFound, ContractLogicError, TransactionNotFound, Web3RPCError
+from web3.exceptions import (BadFunctionCallOutput, BlockNotFound, ContractCustomError, ContractLogicError,
+                             ContractPanicError, OffchainLookup, TransactionNotFound, Web3RPCError)
 
-from .errors import provider_message, raw_rpc_error_message
+from .errors import NodeError, provider_message
 
 # The texts of an RPC's answer for a block a replica does not hold, in lower
 # case: geth's and bor's "header not found", Nethermind's and others'.
@@ -40,6 +45,16 @@ AT_BLOCK_RETRY_SECONDS = 2
 CHALLENGE_FIELD = 4
 # The selector of Error(string), the revert data of a call that reverts with a reason.
 ERROR_STRING_SELECTOR = "0x08c379a0"
+# What web3 7.6 writes into a ContractLogicError it raises of a node's error
+# answer to an eth_call or an eth_estimateGas: before the node's message where
+# the answer's data is an object, and as the data where the answer holds none
+# (web3/_utils/error_formatters_utils.py, raise_contract_logic_error_on_revert).
+WEB3_REVERTED_PREFIX = "execution reverted: "
+WEB3_NO_DATA = "no data"
+# Revert data: 0x and four bytes or more of hex digits, and nothing else (a
+# selector and its arguments, as a custom error, a Panic and Error(string)
+# are encoded).
+REVERT_DATA = re.compile(r"0x(?:[0-9a-fA-F]{2}){4,}")
 
 
 class NotHeld(Exception):
@@ -47,15 +62,76 @@ class NotHeld(Exception):
     answer, no log or more than one where one is named."""
 
 
-class NodeError(Exception):
-    """A node's error answer to a read, other than one of a block not held
-    and other than a revert: `read`, the read (a contract's function with
-    its arguments, or the block asked), and `message`, the node's."""
+def node_answer(error: BaseException) -> Optional[Tuple[Any, Any]]:
+    """(message, data) of the JSON-RPC error object a node answered, as web3
+    7.6 carries it. Of a Web3RPCError, those of its rpc_response's `error`
+    where that object holds a whole-number code. Of a ContractCustomError, a
+    ContractPanicError and an OffchainLookup, the data alone (None for the
+    message): web3 keeps no other part of the answer. Of any other
+    ContractLogicError, its message and its data, WEB3_REVERTED_PREFIX taken
+    off the message where the data is an object and WEB3_NO_DATA read as no
+    data. Where the data is an object the answer is a relay's (a browser
+    wallet's "Internal JSON-RPC error."): the relayed object's message and
+    data where it holds a whole-number code too, and None where it holds none
+    (no node answered). None for every other error."""
+    if isinstance(error, Web3RPCError):
+        answer = (getattr(error, "rpc_response", None) or {}).get("error")
+        if not isinstance(answer, dict) or type(answer.get("code")) is not int:
+            return None
+        message, data = answer.get("message"), answer.get("data")
+    elif isinstance(error, (ContractCustomError, ContractPanicError, OffchainLookup)):
+        message, data = None, error.data
+    elif isinstance(error, ContractLogicError):
+        message, data = error.message, None if error.data == WEB3_NO_DATA else error.data
+        if isinstance(data, dict) and isinstance(message, str) and message.startswith(WEB3_REVERTED_PREFIX):
+            message = message[len(WEB3_REVERTED_PREFIX):]
+    else:
+        return None
+    if isinstance(data, dict):
+        if type(data.get("code")) is not int:
+            return None
+        message, data = data.get("message"), data.get("data")
+    return message, data
 
-    def __init__(self, read: str, message: str) -> None:
-        super().__init__(f"The read of {read} met the node's error ({message})")
-        self.read = read
-        self.message = message
+
+def names_revert(answer: Tuple[Any, Any]) -> bool:
+    """Whether a node's answer (message, data) names a revert: its message
+    or its data, a text, holds "revert" in any case (geth's "execution
+    reverted", OpenEthereum's data "Reverted 0x..."), or its data is revert
+    data (REVERT_DATA)."""
+    message, data = answer
+    if any(isinstance(text, str) and "revert" in text.lower() for text in (message, data)):
+        return True
+    return isinstance(data, str) and REVERT_DATA.fullmatch(data) is not None
+
+
+def node_error_message(error: BaseException) -> Optional[str]:
+    """The node's message of a node's error answer that is no revert and not
+    of a block a replica does not hold: the `message` of a NodeError, else
+    the message of node_answer, or the data's text where the answer holds no
+    message. None for a block not held (not_held), for an error that carries
+    no node's answer and for an answer that names a revert."""
+    if isinstance(error, NodeError):
+        return error.message
+    if not_held(error):
+        return None
+    answer = node_answer(error)
+    if answer is None or names_revert(answer):
+        return None
+    message, data = answer
+    if not message and isinstance(data, str):
+        return data
+    return message or ""
+
+
+def reverts(error: BaseException) -> bool:
+    """Whether `error` is a call the contract reverts: a node's answer
+    (node_answer), not of a block a replica does not hold, that names a
+    revert (names_revert)."""
+    if not_held(error):
+        return False
+    answer = node_answer(error)
+    return answer is not None and names_revert(answer)
 
 
 class ReadReverted(Exception):
@@ -145,15 +221,16 @@ class ChainReads:
 
     def block(self, tag: Any = "latest") -> Block:
         """The block `tag` names (a number, "latest" or "finalized");
-        NotHeld where the replica does not hold it, NodeError for another
-        error the node answers."""
+        NotHeld where the replica does not hold it, NodeError for a node's
+        error answer (node_error_message); every other error as it is."""
         try:
             block = self.w3.eth.get_block(tag)
         except Exception as error:
             if not_held(error):
                 raise NotHeld(provider_message(error)) from error
-            if isinstance(error, Web3RPCError):
-                raise NodeError(f"the block {tag}", raw_rpc_error_message(error)) from error
+            message = node_error_message(error)
+            if message is not None:
+                raise NodeError(f"the block {tag}", message) from error
             raise
         if block is None:
             raise NotHeld(f"no block {tag}")
@@ -191,11 +268,15 @@ class ChainReads:
 
     def call_at(self, block: int, function) -> Any:
         """The call of a contract function at `block` (at); NodeError, naming
-        the call, for an error the node answers that is no revert."""
+        the call, for a node's error answer (node_error_message); every
+        other error as it is, a revert with its `read_block`."""
         try:
             return self.at(block, lambda number: function.call(block_identifier=number))
-        except Web3RPCError as error:
-            raise NodeError(read_name(function), raw_rpc_error_message(error)) from error
+        except Exception as error:
+            message = node_error_message(error)
+            if message is None:
+                raise
+            raise NodeError(read_name(function), message) from error
 
     def reverted(self, error: BaseException) -> Optional[ReadReverted]:
         """ReadReverted of `error` where it is a call that reverts with the

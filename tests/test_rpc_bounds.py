@@ -57,6 +57,7 @@ def test_every_provider_sends_each_request_once_with_the_rpc_timeout_through_the
     for contract in _contracts():
         provider = contract.provider.provider
         assert provider.exception_retry_configuration is None
+        assert provider.global_ccip_read_enabled is False
         assert provider.cache_allowed_requests is True and provider.cacheable_requests == {"eth_chainId"}
         assert dict(provider.get_request_kwargs())["timeout"] == RPC_TIMEOUT == (5, 10)
         session = provider._request_session_manager.cache_and_return_session(provider.endpoint_uri)

@@ -37,30 +37,53 @@ def _web3_lines(caplog):
     return [r for r in caplog.records if r.levelno >= logging.INFO and r.getMessage().startswith(WEB3_LINE)]
 
 
-def _once(answered, method, selector=None):
-    """A call hook that answers the first `method` (of the function `selector`, where given) with MESSAGE."""
+def _once(answered, method, selector=None, answer=None):
+    """A call hook that answers the first `method` (of the function `selector`, where given) with `answer`,
+    by default MESSAGE under a code and no data."""
 
     def hook(asked, tx):
         data = tx.get("data") or tx.get("input") or ""
         if asked == method and not answered and (selector is None or data.startswith(selector)):
             answered.append(asked)
-            return rpc_error(MESSAGE)
+            return answer or rpc_error(MESSAGE)
         return None
 
     return hook
 
 
-def test_a_read_of_the_wait_that_meets_an_rpc_error_is_told_by_the_runner_and_asked_again(monkeypatch, caplog):
+ORDER_OF_REQUEST = "0x" + keccak(text="orderOfDORequest(uint256)")[:4].hex()
+
+
+@pytest.mark.parametrize("answer", [rpc_error(MESSAGE), rpc_error(MESSAGE, 3), rpc_error(MESSAGE, -32000, None)],
+                         ids=["a code and a message", "under code 3", "data null"])
+def test_a_read_of_the_wait_that_meets_an_rpc_error_is_told_by_the_runner_and_asked_again(monkeypatch, caplog,
+                                                                                          answer):
+    """web3 raises the second and the third answer as a ContractLogicError: the node's own message and data
+    tell it from a revert."""
     w = _world(monkeypatch, caplog)
     answered = []
-    selector = "0x" + keccak(text="orderOfDORequest(uint256)")[:4].hex()
-    w.chain.call_hooks.append(_once(answered, "eth_call", selector))
+    w.chain.call_hooks.append(_once(answered, "eth_call", ORDER_OF_REQUEST, answer))
     state = flow._run(w)
     assert state["status"] == "SUCCESS" and answered == ["eth_call"]
     assert _web3_lines(caplog) == []
     told = (f"The read of orderOfDORequest({w.runner.do_request}) met the node's error ({MESSAGE}); it is made "
             f"again in {CHAIN_POLL_SECONDS} s.")
     assert told in caplog.messages
+
+
+@pytest.mark.parametrize("answer", [rpc_error("Internal JSON-RPC error.", -32603, {"message": "Failed to fetch"}),
+                                    rpc_error(MESSAGE, -32000, {"reason": "busy"})],
+                         ids=["a relay whose data holds no code", "a data object without a code"])
+def test_a_read_of_the_wait_answered_with_no_nodes_answer_is_made_again_and_told_at_debug(monkeypatch, caplog,
+                                                                                          answer):
+    w = _world(monkeypatch, caplog)
+    caplog.set_level(logging.DEBUG, logger="ethernity_cloud_runner_py.runner")
+    answered = []
+    w.chain.call_hooks.append(_once(answered, "eth_call", ORDER_OF_REQUEST, answer))
+    state = flow._run(w)
+    assert state["status"] == "SUCCESS" and answered == ["eth_call"]
+    assert [m for m in caplog.messages if m.startswith("A read of the wait failed (")]
+    assert not [m for m in caplog.messages if "met the node's error" in m]
 
 
 def test_a_gas_estimate_that_meets_an_rpc_error_is_told_by_the_runner(monkeypatch, caplog):

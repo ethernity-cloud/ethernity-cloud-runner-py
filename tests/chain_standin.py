@@ -48,9 +48,16 @@ def signature_of(fragment):
     return f"{fragment['name']}({','.join(type_of(p) for p in fragment['inputs'])})"
 
 
-def rpc_error(message, code=-32000):
-    """A node's JSON-RPC error answer that is no revert."""
-    return {"jsonrpc": "2.0", "id": 1, "error": {"code": code, "message": message}}
+# The `data` of an rpc_error that holds none.
+NO_DATA = object()
+
+
+def rpc_error(message, code=-32000, data=NO_DATA):
+    """A node's JSON-RPC error answer: its code, its message and, where given, its data (None: "data": null)."""
+    error = {"code": code, "message": message}
+    if data is not NO_DATA:
+        error["data"] = data
+    return {"jsonrpc": "2.0", "id": 1, "error": error}
 
 
 class Clock:
@@ -143,6 +150,9 @@ class Chain:
         # Each is called with the method and the transaction of an eth_call or an eth_estimateGas before it is
         # answered: what it raises the node raises, and an answer it returns (rpc_error) is the node's.
         self.call_hooks = []
+        # Each is called with the method and the params of every request but eth_chainId before it is answered:
+        # what it raises the node raises, and an answer it returns (rpc_error) is the node's.
+        self.request_hooks = []
         self.sent = []
         # Each is called with the transaction's hash and the count of its hand-overs before it is taken; it
         # raises what the node raises or returns a JSON-RPC error, and None takes it.
@@ -344,6 +354,10 @@ class StandInProvider(BaseProvider):
         chain = self.chain
         if method == "eth_chainId":
             return self._answer(hex(chain.chain_id))
+        for hook in list(chain.request_hooks):
+            answer = hook(method, params)
+            if answer is not None:
+                return answer
         index = chain.route(method)
         replica = chain.replicas[index]
         chain.served.append((method, index))

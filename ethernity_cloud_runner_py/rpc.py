@@ -75,10 +75,15 @@ def rpc_provider(url: str, request_kwargs=None) -> Web3.HTTPProvider:
     asks eth_chainId before every eth_call, eth_estimateGas and transaction it
     validates; the chain id of an RPC does not change, so the provider keeps
     the first answer in each thread (CACHED_REQUESTS) and asks every other
-    request, web3_clientVersion among them, each time."""
-    return Web3.HTTPProvider(url, request_kwargs=request_kwargs or {"timeout": RPC_TIMEOUT}, session=rpc_session(),
-                             exception_retry_configuration=None, cache_allowed_requests=True,
-                             cacheable_requests=CACHED_REQUESTS)
+    request, web3_clientVersion among them, each time. web3's off-chain
+    look-up of a call (EIP-3668) is off (global_ccip_read_enabled False): an
+    eth_call answered with an OffchainLookup's revert data raises web3's
+    OffchainLookup, and a provider call asks its RPC alone."""
+    provider = Web3.HTTPProvider(url, request_kwargs=request_kwargs or {"timeout": RPC_TIMEOUT},
+                                 session=rpc_session(), exception_retry_configuration=None,
+                                 cache_allowed_requests=True, cacheable_requests=CACHED_REQUESTS)
+    provider.global_ccip_read_enabled = False
+    return provider
 
 
 def read_again(read: Callable[[], Any], ended: Callable[[], bool] = lambda: False) -> Any:

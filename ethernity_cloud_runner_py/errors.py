@@ -53,6 +53,7 @@ __all__ = [
     "raw_rpc_error_message",
     "provider_message",
     "ECWeb3RPCError",
+    "NodeError",
     "FeeCeilingError",
     "RunEndedError",
     "suppress_web3_friendly_prefix",
@@ -73,12 +74,28 @@ def raw_rpc_error_message(e: Web3RPCError) -> str:
     except Exception:
         return getattr(e, "message", "") or str(e)
 
+
+class NodeError(Exception):
+    """A node's error answer to a read, other than one of a block not held
+    and other than a revert (chain_reads.node_error_message): `read`, the
+    read (a contract's function with its arguments, or `the block <tag>`),
+    and `message`, the node's. chain_reads raises it and names it."""
+
+    def __init__(self, read: str, message: str) -> None:
+        super().__init__(f"The read of {read} met the node's error ({message})")
+        self.read = read
+        self.message = message
+
+
 def provider_message(e: BaseException) -> str:
-    """The message a failed RPC call is reported with: the node's raw
-    error.message for a Web3RPCError, the revert message for a
-    ContractLogicError (its str() is the tuple of that message and the revert
-    data), str(e) for every other exception (a requests timeout or connection
-    failure, a response the ABI cannot decode)."""
+    """The message a failed RPC call is reported with: the node's message
+    for a NodeError, the node's raw error.message for a Web3RPCError, the
+    revert message for a ContractLogicError (its str() is the tuple of that
+    message and the revert data), str(e) for every other exception (a
+    requests timeout or connection failure, a response the ABI cannot
+    decode)."""
+    if isinstance(e, NodeError):
+        return e.message
     if isinstance(e, Web3RPCError):
         return raw_rpc_error_message(e)
     if isinstance(e, ContractLogicError) and e.message:

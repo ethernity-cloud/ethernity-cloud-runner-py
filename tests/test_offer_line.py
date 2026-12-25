@@ -15,6 +15,7 @@ import requests
 from eth_utils import keccak
 
 import test_request_flow as flow
+from chain_standin import rpc_error
 from ethernity_cloud_runner_py import request_terms
 from ethernity_cloud_runner_py.runner import (NO_OFFER, NO_OFFER_WITHIN, OFFER_WINDOW, OFFERS_AT, OFFERS_EVERY,
                                               OFFERS_NEWEST, OFFERS_READ)
@@ -36,11 +37,12 @@ def keys(monkeypatch, tmp_path):
     monkeypatch.setenv("ETHERNITY_CLOUD_HELD_DIR", str(tmp_path / "held"))
 
 
-def _waited(monkeypatch, caplog, offers=(), resources=flow.RESOURCES, minutes=11, failing=False,
+def _waited(monkeypatch, caplog, offers=(), resources=flow.RESOURCES, minutes=11, failing=False, answered=None,
             level=logging.INFO):
     """The lines of a run's wait of `minutes` for a node, beside `offers` (resources, AVAILABLE), and the
-    world, whose `offer_reads` count the reader's cheapestOffer calls; each of them fails where `failing`. The
-    runner's log is held from `level` up."""
+    world, whose `offer_reads` count the reader's cheapestOffer calls; each of them fails where `failing`,
+    and is answered `answered` where given (a node's JSON-RPC error answer). The runner's log is held from
+    `level` up."""
     w = flow._world(monkeypatch, place=False)
     for offer in offers:
         w.pox.offer(offer)
@@ -53,6 +55,7 @@ def _waited(monkeypatch, caplog, offers=(), resources=flow.RESOURCES, minutes=11
             w.offer_reads.append(data)
             if failing:
                 raise requests.exceptions.HTTPError("503 Server Error: Service Unavailable for url: RPC")
+            return answered
 
     w.chain.call_hooks.append(reader)
     w.runner.set_order_wait(minutes * 60)
@@ -118,6 +121,15 @@ def test_a_read_of_the_reader_that_fails_changes_nothing_of_the_wait(monkeypatch
     w, lines = _waited(monkeypatch, caplog, offers=[COVERING[:6] + (126,)], failing=True, level=logging.DEBUG)
     assert all(line.group(3) == "" for line in lines) and len(w.offer_reads) == 2
     assert [m for m in caplog.messages if m.startswith(f"The offers of request {w.runner.do_request} were not read")]
+
+
+def test_a_read_of_the_reader_that_meets_a_nodes_error_is_told_with_the_nodes_message(monkeypatch, caplog):
+    message = "the node is out of its request quota"
+    w, lines = _waited(monkeypatch, caplog, offers=[COVERING[:6] + (126,)], answered=rpc_error(message),
+                       level=logging.DEBUG)
+    assert all(line.group(3) == "" for line in lines) and len(w.offer_reads) == 2
+    told = f"The offers of request {w.runner.do_request} were not read ({message})"
+    assert caplog.messages.count(told) == 2
 
 
 def test_the_offers_are_read_when_the_wait_begins_and_at_every_tenth_line(monkeypatch, caplog):

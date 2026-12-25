@@ -7,16 +7,22 @@ its request's id), False where it does not, and chain_reads.NotHeld, or any
 other error of a read, where the reads decide nothing. Sender.send takes it
 to its end:
 
-1. The gas is estimated at the head B. An estimate that reverts is refused
-   only where the call reverts at B too (SendRefused with the revert's
-   reason); an estimate a replica behind answered says nothing, and it is
-   made again at the next poll. Another error the node answers to the
-   estimate is told (ESTIMATE_ANSWERED) and raised: nothing is sent.
+1. The gas is estimated at the head B, read before it. An estimate that
+   reverts (chain_reads.reverts) is refused only where the call reverts at B
+   too (SendRefused with the revert's reason). A node's error answer to the
+   estimate (chain_reads.node_error_message) is told (ESTIMATE_ANSWERED) and
+   raised: nothing is sent. An estimate or a replay that no node answered,
+   that a replica answered for a block it does not hold or that carries no
+   node's answer, and a replay that does not revert, say nothing: the
+   estimate is made again at the next poll.
 2. The nonce is chosen under a lock of the process for each chain and
    account: the larger of the wallet's pending count and one past the
    highest nonce of a send open there, so the runners of one program on one
    wallet take two nonces. The transaction is signed, and its hash and
-   bytes kept, before they are handed over.
+   bytes kept, before they are handed over. The head B, the latest block
+   whose base fee the fee is computed at (on a network whose table entry
+   says EIP1559) and the pending count are read again at the next poll
+   while their read fails, whatever the failure, and nothing is told of it.
 3. A hand-over is not taken where no node received it (every try refused
    untaken: protocolContract.refused_untaken), where the fee ceiling refuses
    the fee (FeeCeilingError), or where a node's answer to the first
@@ -50,14 +56,14 @@ to its end:
    cap and is never signed again above it; a send that is not sent again
    (Send.again False) ends lost with SendRefused.
 """
-import re
 import threading
+import unicodedata
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
 import requests
 from web3.exceptions import BadResponseFormat, ContractLogicError, Web3RPCError
 
-from .chain_reads import ChainReads, Clock, NotHeld
+from .chain_reads import ChainReads, Clock, node_answer, node_error_message, not_held, reverts
 from .contract.operation.protocolContract import HANDOVER_ATTEMPTS, refused_untaken
 from .errors import FeeCeilingError, RunEndedError, provider_message, raw_rpc_error_message
 
@@ -67,6 +73,8 @@ RECEIPT_NOTICE_SECONDS = 60
 STILL_SECONDS = 180
 NOTICE_EVERY_SECONDS = 60
 NEXT_NONCE_ATTEMPTS = 20
+# The seconds between two tries of a first hand-over no node took.
+HANDOVER_RETRY_SECONDS = 1
 # What a node answers, in lower case, to bytes it may have mined: no refusal
 # (geth's and bor's "already known", formerly "known transaction",
 # Nethermind's "AlreadyKnown" and "OldNonce", OpenEthereum's and Parity's).
@@ -140,11 +148,40 @@ _OPEN: Dict[Tuple[int, str], Set[int]] = {}
 _NONCE_LOCK = threading.Lock()
 
 
+def _letter_or_digit(character: str) -> bool:
+    """Whether `character` is a letter or a digit of any script: Unicode's
+    general categories L and N."""
+    return character != "" and unicodedata.category(character)[0] in "LN"
+
+
+def _stands_whole(message: str, phrase: str) -> bool:
+    """Whether `phrase` stands whole in `message` at one of its places: the
+    character directly before it and the character directly after it is no
+    letter and no digit (_letter_or_digit), or the text begins or ends
+    there. The characters are code points."""
+    at = message.find(phrase)
+    while at != -1:
+        end = at + len(phrase)
+        if not _letter_or_digit(message[at - 1:at]) and not _letter_or_digit(message[end:end + 1]):
+            return True
+        at = message.find(phrase, at + 1)
+    return False
+
+
 def _names(message: str, texts: tuple) -> bool:
     """Whether the lower-cased `message` holds one of `texts` as a whole
-    phrase: neither preceded nor followed by a letter or a digit, so
-    "unknown transaction" does not name "known transaction"."""
-    return any(re.search(rf"(?<![a-z0-9]){re.escape(text)}(?![a-z0-9])", message) for text in texts)
+    phrase (_stands_whole), so "unknown transaction" does not name "known
+    transaction"."""
+    return any(_stands_whole(message, text) for text in texts)
+
+
+def _no_answer(error: BaseException) -> bool:
+    """Whether `error` says nothing of the call: no answer of the RPC
+    (UNANSWERED), the answer of a replica that does not hold the block
+    (chain_reads.not_held), or web3's error of an answer that carries no
+    node's answer (chain_reads.node_answer)."""
+    return isinstance(error, UNANSWERED) or not_held(error) or (
+        isinstance(error, (Web3RPCError, ContractLogicError)) and node_answer(error) is None)
 
 
 class _Open:
@@ -200,37 +237,65 @@ class Sender:
             sent = f" Transaction {transaction_hash} was handed over and may be mined." if transaction_hash else ""
             raise RunEndedError("The run has ended: nothing more is sent." + sent, transaction_hash=transaction_hash)
 
-    def _estimate(self, send: Send, function) -> int:
-        """The gas of `function`: its estimate and GAS_MARGIN on top. An
-        estimate that reverts where the call reverts at the head too is
-        SendRefused; one whose call does not is made again at the next
-        poll. Another error the node answers to the estimate is told
-        (ESTIMATE_ANSWERED) and raised as it is: nothing is sent."""
+    def _read_again(self, read: Callable[[], Any]) -> Any:
+        """`read()`, made again every POLL_SECONDS while it fails, whatever
+        the failure, and while the run lives (errors.RunEndedError once it
+        has ended)."""
         while True:
             self._ensure_running()
             try:
-                head = self.reads.head().number
-                estimate = function.estimate_gas({"from": self.account})
-                return estimate * GAS_MARGIN[0] // GAS_MARGIN[1]
-            except ContractLogicError as estimated:
-                try:
-                    function.call({"from": self.account}, block_identifier=head)
-                except ContractLogicError as reverted:
-                    raise SendRefused(send.what, provider_message(reverted)) from estimated
-                except Exception:
-                    pass
-            except Web3RPCError as answered:
-                self.told(ESTIMATE_ANSWERED.format(what=send.what, message=raw_rpc_error_message(answered)))
-                raise
-            except (NotHeld,) + UNANSWERED:
+                return read()
+            except Exception:
                 pass
             self.clock.sleep(POLL_SECONDS)
 
+    def _estimate(self, send: Send, function) -> int:
+        """The gas of `function`: its estimate and GAS_MARGIN on top, at the
+        head read before it (_read_again). A node's error answer to the
+        estimate (chain_reads.node_error_message) is told (ESTIMATE_ANSWERED)
+        and raised as it is: nothing is sent. An estimate that reverts
+        (chain_reads.reverts) is replayed at that head, and the send is
+        SendRefused, with the replay's reason, only where the replay reverts
+        too. An estimate or a replay that says nothing of the call
+        (_no_answer), a replay that meets a node's error, and a replay that
+        answers are made again at the next poll; any other error of the
+        estimate is raised as it is."""
+        while True:
+            head = self._read_again(lambda: self.reads.head().number)
+            try:
+                estimate = function.estimate_gas({"from": self.account})
+                return estimate * GAS_MARGIN[0] // GAS_MARGIN[1]
+            except Exception as estimated:
+                answered = node_error_message(estimated)
+                if answered is not None:
+                    self.told(ESTIMATE_ANSWERED.format(what=send.what, message=answered))
+                    raise
+                if reverts(estimated):
+                    try:
+                        function.call({"from": self.account}, block_identifier=head)
+                    except Exception as replayed:
+                        if reverts(replayed):
+                            raise SendRefused(send.what, provider_message(replayed)) from estimated
+                elif not _no_answer(estimated):
+                    raise
+            self.clock.sleep(POLL_SECONDS)
+
+    def _fee_fields(self) -> dict:
+        """The send's fee fields (protocolContract.fee_fields): on a network
+        whose table entry says EIP1559, at the base fee of the latest block,
+        read again at the next poll while its read fails (_read_again). A
+        block that holds no base fee ends the send."""
+        if self.contract.network_config.EIP1559 != True:
+            return self.contract.fee_fields()
+        latest = self._read_again(lambda: self.w3.eth.get_block("latest"))
+        return self.contract.fee_fields(latest.baseFeePerGas)
+
     def _choose_nonce(self, least: int = 0) -> int:
-        """The largest of the pending count, `least` and one past the highest
+        """The largest of the pending count, read again at the next poll
+        while its read fails (_read_again), `least` and one past the highest
         nonce of a send open in this process on the chain and the account,
         kept open."""
-        pending = self.w3.eth.get_transaction_count(self.account, "pending")
+        pending = self._read_again(lambda: self.w3.eth.get_transaction_count(self.account, "pending"))
         with _NONCE_LOCK:
             held = _OPEN.setdefault(self._key, set())
             nonce = max([pending, least] + [n + 1 for n in held])
@@ -256,7 +321,7 @@ class Sender:
         self.contract._refuse_retired()
         function = send.build()
         gas = self._estimate(send, function)
-        fee = self._capped(send, self.contract.fee_fields())
+        fee = self._capped(send, self._fee_fields())
         least = 0
         for _ in range(NEXT_NONCE_ATTEMPTS):
             self._ensure_running()
@@ -277,7 +342,8 @@ class Sender:
         """The fee fields `fee` under the send's fee_cap: a gasPrice above it
         SendRefused; a maxFeePerGas lowered to it, the priority fee at most
         it, waited for every POLL_SECONDS while the newest base fee is above
-        the cap."""
+        the cap, and while no base fee is read (a read of the head that
+        fails, whatever the failure)."""
         cap = send.fee_cap
         if cap is None:
             return fee
@@ -290,7 +356,7 @@ class Sender:
             self._ensure_running()
             try:
                 base_fee = self.reads.head().base_fee
-            except (NotHeld,) + UNANSWERED:
+            except Exception:
                 base_fee = None
             if base_fee is not None and base_fee <= cap:
                 return dict(fee, maxFeePerGas=min(fee["maxFeePerGas"], cap),
@@ -325,7 +391,7 @@ class Sender:
                     raise SendRefused(send.what, raw_rpc_error_message(error)) from error
             if not first:
                 return True
-            self.clock.sleep(1)
+            self.clock.sleep(HANDOVER_RETRY_SECONDS)
         raise SendRefused(send.what, f"no node received it ({provider_message(untaken)})") from untaken
 
     # ---- settling ----
@@ -341,12 +407,13 @@ class Sender:
         return None
 
     def _reason(self, send: Send, receipt: dict) -> str:
-        """The reason a mined send reverted, read by replaying its call at its block."""
+        """The reason a mined send reverted, read by replaying its call at its
+        block: the replay's reason where it reverts (chain_reads.reverts)."""
         try:
             send.build().call({"from": self.account}, block_identifier=int(receipt["blockNumber"]))
-        except ContractLogicError as reverted:
-            return provider_message(reverted)
         except Exception as error:
+            if reverts(error):
+                return provider_message(error)
             return f"its reason was not read: {provider_message(error)}"
         return "the replayed call does not revert"
 
