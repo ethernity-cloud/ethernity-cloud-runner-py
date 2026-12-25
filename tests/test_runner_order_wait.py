@@ -16,7 +16,6 @@ from runner_world import POX
 @pytest.fixture(autouse=True)
 def keys(monkeypatch, tmp_path):
     monkeypatch.setenv("ETHERNITY_CLOUD_KEY_DIR", str(tmp_path / "keys"))
-    monkeypatch.setenv("ETHERNITY_CLOUD_HELD_DIR", str(tmp_path / "held"))
 
 
 def _sent(w, name):

@@ -1,5 +1,6 @@
 """EthernityCloudRunner: the storage client its uploads and reads go through,
-and the refusal of a run whose storage is no IPFS API of the caller's own.
+the client of the payload intake, which takes no file, and the refusal of a
+run whose storage is no IPFS API of the caller's own.
 
 The runner is constructed without a key or a connection; nothing here reaches
 a chain or a storage endpoint."""
@@ -9,7 +10,7 @@ import pytest
 
 from ethernity_cloud_runner_py import ipfs
 from ethernity_cloud_runner_py.enums import ECNetwork
-from ethernity_cloud_runner_py.ipfs import IPFSClient, PUBLIC_INTAKE
+from ethernity_cloud_runner_py.ipfs import INTAKE_TAKES_NO_FILE, IPFSClient, PUBLIC_INTAKE, StorageRefused
 from ethernity_cloud_runner_py.runner import NO_STORAGE, EthernityCloudRunner
 
 RESOURCES = {"taskPrice": 1, "cpu": 1, "memory": 1, "storage": 1,
@@ -28,14 +29,27 @@ def test_intake_is_built_on_first_use():
     assert runner.storage() is client
 
 
-def test_default_storage_queues_uploads_for_the_intake(monkeypatch):
-    def refuse(*args, **kwargs):
-        raise AssertionError("no request is made before the DO request exists")
-
-    monkeypatch.setattr(ipfs.requests, "post", refuse)
+def test_the_default_storage_takes_no_file_and_makes_no_request(monkeypatch):
+    asked = []
+    for method in ("post", "get"):
+        monkeypatch.setattr(ipfs.requests, method, lambda url, *arguments, **keywords: asked.append(url))
     runner = EthernityCloudRunner()
-    cid = runner.storage().upload_to_ipfs(b"challenge")
-    assert runner.storage().pending == {None: {cid: b"challenge"}}
+    with pytest.raises(StorageRefused) as refused:
+        runner.storage().upload_to_ipfs(b"challenge")
+    assert refused.value.reason == INTAKE_TAKES_NO_FILE and asked == []
+    assert not hasattr(runner.storage(), "pending")
+
+
+def test_set_storage_ipfs_answers_none_and_makes_no_request(monkeypatch):
+    asked = []
+    for method in ("post", "get"):
+        monkeypatch.setattr(ipfs.requests, method, lambda url, *arguments, **keywords: asked.append(url))
+    runner = EthernityCloudRunner()
+    assert runner.set_storage_ipfs("http://kubo.invalid:5001/api/v0", "writer-token") is None
+    assert asked == []
+    client = runner.storage()
+    assert (client.api_url, client.headers, client.intake_url) == (
+        "http://kubo.invalid:5001/api/v0", {"authorization": "writer-token"}, "")
 
 
 def test_set_network_rebuilds_the_intake_network_key():

@@ -1,4 +1,5 @@
-"""IPFSClient: its construction, the add's answer handling, the intake queue.
+"""IPFSClient: its construction, the add's answer handling, and a client of
+the payload intake, which takes no file.
 
 requests is replaced by a recorder, but in the cases of a slow line, whose
 storage is a socket of the test's own on a port the system gives."""
@@ -12,7 +13,8 @@ import urllib3.connection
 
 from chain_standin import Clock
 from ethernity_cloud_runner_py import ipfs
-from ethernity_cloud_runner_py.ipfs import IPFSClient, RAW_BLOCK_PARAMS, StorageRefused, cidv1_raw, unixfs_cid
+from ethernity_cloud_runner_py.ipfs import (INTAKE_TAKES_NO_FILE, IPFSClient, RAW_BLOCK_PARAMS, StorageRefused,
+                                            cidv1_raw, unixfs_cid)
 
 
 class Response:
@@ -239,15 +241,14 @@ def test_a_storage_that_takes_no_byte_for_the_bound_ends_the_add(slow_line):
     assert time.monotonic() - started < 6.0
 
 
-def test_intake_client_queues_the_bytes_without_a_request(monkeypatch):
+def test_an_intake_client_takes_no_file_and_makes_no_request(monkeypatch):
     calls = post_answering(monkeypatch)
     client = IPFSClient("https://ipfs.ethernity.cloud/api/v0",
                         intake_url="https://ipfs.ethernity.cloud", network="bloxberg_testnet")
-    cid = client.upload_to_ipfs(b"payload")
-    assert cid == cidv1_raw(b"payload")
-    # Queued under the operation None, the one an upload names when it names none.
-    assert client.pending == {None: {cid: b"payload"}}
-    assert calls == []
+    with pytest.raises(StorageRefused) as refused:
+        client.upload_to_ipfs(b"payload")
+    assert refused.value.reason == INTAKE_TAKES_NO_FILE
+    assert calls == [] and not hasattr(client, "pending")
 
 
 def test_adds_use_kubos_default_chunk_size():
@@ -281,11 +282,10 @@ def test_more_blocks_than_a_node_links_make_a_second_level():
     assert unixfs_cid(pattern(184330), block_size=1024) == "bafybeids2yxkrcqqq6cpa7lgs6hv5xpsfn2bctwvljcrq73hhhzhszxkvy"
 
 
-def test_the_intake_queues_an_artefact_of_any_size_under_its_cid(monkeypatch):
+def test_an_intake_client_refuses_a_file_of_any_size_before_any_request(monkeypatch):
     calls = post_answering(monkeypatch)
     client = IPFSClient("https://ipfs.ethernity.cloud/api/v0",
                         intake_url="https://ipfs.ethernity.cloud", network="bloxberg_testnet")
-    content = pattern(648000)
-    assert client.upload_to_ipfs(content) == "bafybeicnawjqvxvtindqftaj5acjkqb6lh5sove2uqkdrzjkwooypl56zu"
-    assert client.pending == {None: {"bafybeicnawjqvxvtindqftaj5acjkqb6lh5sove2uqkdrzjkwooypl56zu": content}}
-    assert calls == []
+    with pytest.raises(StorageRefused) as refused:
+        client.upload_to_ipfs(pattern(648000))
+    assert refused.value.reason == INTAKE_TAKES_NO_FILE and calls == []

@@ -22,7 +22,6 @@ request's challenge CID names. A challenge, a payload and an input name order
 0; a session input names its order.
 """
 
-import hashlib
 import struct
 from typing import NamedTuple, Optional
 
@@ -125,19 +124,3 @@ class SealOf(NamedTuple):
         return seal(self.kind, plaintext, self.key_set.public_key, self.key_set.key_version, self.chain_id,
                     self.pox, self.order_id, self.account if bound else None,
                     self.challenge_digest if bound else None, kem)
-
-    def reuse_prefix(self, plaintext: bytes) -> str:
-        """The first fields of held_key: the kind, the plaintext's SHA-256,
-        the key's SHA-256, the account, the chain id and the PoX; a held
-        artefact whose key begins so was sealed for the same enclave key,
-        account, chain and PoX, for the challenge held with it."""
-        return "|".join([str(self.kind), hashlib.sha256(plaintext).hexdigest(),
-                         hashlib.sha256(self.key_set.public_key).hexdigest(), (self.account or "").lower(),
-                         str(self.chain_id), self.pox.lower()]) + "|"
-
-    def held_key(self, plaintext: bytes) -> str:
-        """The held cache's key of `plaintext` sealed as this states
-        (suite2-envelope.json binding.heldCache): reuse_prefix, then the
-        challenge digest and the order."""
-        digest = (self.challenge_digest or b"").hex()
-        return f"{self.reuse_prefix(plaintext)}{digest}|{self.order_id}"

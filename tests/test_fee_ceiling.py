@@ -655,7 +655,6 @@ def _paying_world(monkeypatch, base_fee=426 * GWEI, **kwargs):
 @pytest.fixture
 def keys(monkeypatch, tmp_path):
     monkeypatch.setenv("ETHERNITY_CLOUD_KEY_DIR", str(tmp_path / "keys"))
-    monkeypatch.setenv("ETHERNITY_CLOUD_HELD_DIR", str(tmp_path / "held"))
 
 
 @pytest.mark.parametrize("funds", [{"balance": 0}, {"allowance": 0}, {"allowance": 10 ** 22}],

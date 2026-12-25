@@ -23,7 +23,6 @@ from runner_world import POX, world
 @pytest.fixture(autouse=True)
 def folders(monkeypatch, tmp_path):
     monkeypatch.setenv("ETHERNITY_CLOUD_KEY_DIR", str(tmp_path / "keys"))
-    monkeypatch.setenv("ETHERNITY_CLOUD_HELD_DIR", str(tmp_path / "held"))
 
 
 def _selector(signature):

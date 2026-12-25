@@ -7,8 +7,7 @@ payload, the empty payload and the session input from the encapsulation the
 vector carries, through GivenKem), the info and the key schedule of a bound
 payload, the line, its CID and the challenge's digest, the seal of the bodies
 the file gives by their length alone, the refusals of the seal's arguments,
-the held cache's key, and the suite and session the prefixes of the runner's
-strings name."""
+and the suite and session the prefixes of the runner's strings name."""
 import hashlib
 import re
 
@@ -18,11 +17,10 @@ from cryptography.exceptions import InvalidTag
 from ethernity_cloud_runner_py import suite2_envelope, suite2_hpke, suite2_kem
 from ethernity_cloud_runner_py.challenge_blob import challenge_line
 from ethernity_cloud_runner_py.ipfs import cidv1_raw
-from ethernity_cloud_runner_py.key_sets import KeySet
 from ethernity_cloud_runner_py.request_strings import (image_string, input_string, payload_string, raw_cid_digest,
                                                        suite_of)
 from ethernity_cloud_runner_py.suite2_envelope import (KIND_CHALLENGE, KIND_INPUT, KIND_PAYLOAD, KIND_SESSION_INPUT,
-                                                       SealOf, seal, seal_info)
+                                                       seal, seal_info)
 
 from suite2_reference import (GivenKem, encapsulate_hybrid, hexbytes, hybrid_decapsulate, hybrid_key_pair,
                               labelled_bytes, open_envelope, spec)
@@ -169,20 +167,6 @@ def test_the_seals_arguments_of_another_form_are_refused():
         with pytest.raises(ValueError):
             seal(kind, plaintext, public_key, 1, 31337, pox, order_id, *(bound or (None, None)))
     assert len(seal(KIND_CHALLENGE, b"x" * 4096, public_key, 1, 31337, pox)) == HEADER + ENC + 4096 + 16
-
-
-def test_the_held_cache_key_holds_the_kind_the_key_the_account_the_chain_the_pox_the_challenge_and_the_order():
-    _, public_key, _ = trustedzone()
-    base = SealOf(KIND_PAYLOAD, KeySet(1, public_key), 31337, "0x" + "5f" * 20, 0, "0x" + "b8" * 20, b"\x01" * 32)
-    key = base.held_key(b"code")
-    others = [base._replace(kind=KIND_INPUT), base._replace(key_set=KeySet(1, public_key[:-1] + b"\x00")),
-              base._replace(account="0x" + "b9" * 20), base._replace(chain_id=31338),
-              base._replace(pox="0x" + "60" * 20), base._replace(challenge_digest=b"\x02" * 32),
-              base._replace(kind=KIND_SESSION_INPUT, order_id=7)]
-    assert len({key} | {other.held_key(b"code") for other in others}) == len(others) + 1
-    assert base.held_key(b"other code") != key
-    assert key.startswith(base.reuse_prefix(b"code"))
-    assert base._replace(challenge_digest=b"\x02" * 32).held_key(b"code").startswith(base.reuse_prefix(b"code"))
 
 
 def test_the_prefixes_of_the_files_vectors_name_their_suite_and_session():

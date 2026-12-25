@@ -390,7 +390,6 @@ def test_request_keys_are_drawn_fresh_in_their_forms():
 
 def test_a_run_whose_wallet_signs_differently_sends_no_request_until_the_seal_none_is_chosen(monkeypatch, tmp_path):
     monkeypatch.setenv("ETHERNITY_CLOUD_KEY_DIR", str(tmp_path / "keys"))
-    monkeypatch.setenv("ETHERNITY_CLOUD_HELD_DIR", str(tmp_path / "held"))
     w = flow._world(monkeypatch)
     nonces = itertools.count(2 ** 200)
     signer = w.runner.signer

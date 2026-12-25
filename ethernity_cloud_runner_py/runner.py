@@ -52,9 +52,7 @@ from .enums import (
     network_entry,
     task_status_name,
 )
-import hashlib
-
-from .ipfs import ETHERNITY_GATEWAY, IPFSClient, PUBLIC_INTAKE, StorageLimitError, cidv1_raw
+from .ipfs import ETHERNITY_GATEWAY, IPFSClient, PUBLIC_INTAKE, cidv1_raw
 from .utils import normalize_node_address
 import logging
 LAST_BLOCKS = 20
@@ -415,10 +413,6 @@ class EthernityCloudRunner:
         # are still referenced: close() retires each of them, and
         # set_max_fee_per_gas sets the ceiling of each.
         self._contracts = weakref.WeakSet()
-        # The operation a task's files are sealed under while create_task
-        # makes them (_seal_artefact holds them to the bound of a file); None
-        # outside a task's creation.
-        self._task_blobs: Optional[object] = None
         # Whether the task in hand's sealed payload or input is above the
         # bound of a file the validators check (_seal_artefact).
         self._large_files = False
@@ -478,8 +472,8 @@ class EthernityCloudRunner:
                 contract = self._protocol_contract(name, kind, self.signer, contracts)
                 if not rpc_answers(contract.get_provider()):
                     raise ConnectionError("Failed to connect to Web3 provider.")
-            # An intake client posts under its network key, so one built for
-            # the network left is built again for this one.
+            # A client of the intake holds the intake's key of its network,
+            # so one built for the network left is built again for this one.
             ipfs_client = self.ipfs_client
             if ipfs_client is not None and ipfs_client.intake_url:
                 ipfs_client = self._intake_client(ipfs_client.intake_url, f"{name.lower()}_{kind.lower()}")
@@ -921,29 +915,16 @@ class EthernityCloudRunner:
         request, with the digest of the request's challenge CID."""
         return SealOf(kind, self.trustedzone_key_set, self.network_config.CHAIN_ID,
                       self.contract.get_protocol_address(), 0, self.signer.address, challenge_digest)
-    def _request_challenge(self, payload: bytes, input_data: Optional[bytes] = None) -> tuple:
-        """(keys, CID, line) of the challenge of the request being made. A
-        payload the held cache holds for this enclave key, account, chain and
-        PoX was sealed for the challenge held with it, and so was an input,
-        asked for after the payload; that challenge is taken where the key
-        store holds its keys, so the request names the held object.
-        Otherwise the runner draws a request's keys
-        (result_keys.new_request_keys), seals the blob of the client
-        challenge and the result key as a challenge (kind 0x01) to the
-        trustedzone's key set and makes its stored line, whose CID is that
-        of one raw block; the keys are kept under the CID (key_ring.keep:
-        sealed, flushed, read back and compared) before anything else of the
-        request is sealed, and a wallet that signs the text of the result
-        keys differently twice sends no request
+    def _request_challenge(self) -> tuple:
+        """(keys, CID, line) of the challenge of the request being made: the
+        runner draws a request's keys (result_keys.new_request_keys), seals
+        the blob of the client challenge and the result key as a challenge
+        (kind 0x01) to the trustedzone's key set and makes its stored line,
+        whose CID is that of one raw block; the keys are kept under the CID
+        (key_ring.keep: sealed, flushed, read back and compared) before
+        anything else of the request is sealed, and a wallet that signs the
+        text of the result keys differently twice sends no request
         (result_keys.SIGNS_DIFFERENTLY)."""
-        held_cache = self.storage().held_cache
-        asked = [(KIND_PAYLOAD, payload)] + ([(KIND_INPUT, input_data)] if input_data else [])
-        for kind, plaintext in asked:
-            held = held_cache.held_challenge(self._request_seal(kind, None).reuse_prefix(plaintext))
-            if held is not None:
-                keys = self._found_keys(held["cid"])
-                if keys is not None:
-                    return keys, held["cid"], held["line"]
         keys = new_request_keys()
         _, result_key = KEM.result_key_pair(keys.result_key_seed)
         key_set = self.trustedzone_key_set
@@ -954,14 +935,14 @@ class EthernityCloudRunner:
         cid = cidv1_raw(line.encode("ascii"))
         self.key_ring.keep(cid, keys)
         return keys, cid, line
-    def image_metadata(self, payload: bytes, input_data: Optional[bytes] = None) -> str:
+    def image_metadata(self) -> str:
         """The image string of the request being made (metadata1): the
         securelock image, the trustedzone, the compose and the challenge's
         CID, field 5 empty (request_strings.image_string). The challenge
         (_request_challenge) is added to the storage, which is held to its
         CID, and its keys, CID and line are the runner's (request_keys,
         challenge_ipfs_hash, challenge_line)."""
-        keys, cid, line = self._request_challenge(payload, input_data)
+        keys, cid, line = self._request_challenge()
         stored = self.storage().upload_to_ipfs(line.encode("ascii"))
         if stored != cid:
             raise ValueError(f"The storage named the challenge {stored}, not {cid}.")
@@ -972,11 +953,9 @@ class EthernityCloudRunner:
     def _request_object(self, plaintext: bytes, kind: int) -> str:
         """The CID of the request's payload (kind 0x02) or input (0x03),
         sealed bound to the runner's wallet, the network's chain and PoX and
-        the digest of the request's challenge CID; a held artefact records
-        the request's challenge (_seal_artefact)."""
+        the digest of the request's challenge CID (_seal_artefact)."""
         seal = self._request_seal(kind, raw_cid_digest(self.challenge_ipfs_hash))
-        cid, _ = self._seal_artefact(plaintext, seal, self._task_blobs,
-                                     {"cid": self.challenge_ipfs_hash, "line": self.challenge_line})
+        cid = self._seal_artefact(plaintext, seal)
         if cid is None:
             raise ValueError("Failed to upload the sealed object to IPFS.")
         return cid
@@ -1207,7 +1186,6 @@ class EthernityCloudRunner:
             _HELD_REQUESTS.add((self._requests_key(), self.do_request))
             self.logger.info(f"Request {self.do_request} is on chain; escrow {escrow} wei, {taken} of it from the "
                              "balance inside the PoX.")
-            self.storage().release_held([self.challenge_ipfs_hash, self.script_hash, self.file_set_hash])
             return True
         raise last
     def _request_found(self, reads: ChainReads, landed, before: int) -> int:
@@ -1828,18 +1806,12 @@ class EthernityCloudRunner:
         caller's IPFS API and held to the CID the runner gives its bytes
         before anything names it, and its DO request is added
         (_add_request); metadata4 names the pinned node, empty for none."""
-        self._task_blobs = object()
         self._large_files = False
-        try:
-            input_data = None if getattr(self, "_session_request", False) else self.input_data
-            image_metadata = self.image_metadata(code.encode("utf-8"),
-                                                 input_data.encode("utf-8") if input_data else None)
-            code_metadata = self.payload_metadata(code)
-            input_metadata = self.input_metadata()
-            node = Web3.to_checksum_address(self.node_address) if self.node_address else ""
-            return self._add_request([image_metadata, code_metadata, input_metadata, node])
-        finally:
-            self._task_blobs = None
+        image_metadata = self.image_metadata()
+        code_metadata = self.payload_metadata(code)
+        input_metadata = self.input_metadata()
+        node = Web3.to_checksum_address(self.node_address) if self.node_address else ""
+        return self._add_request([image_metadata, code_metadata, input_metadata, node])
     def attach_task(self, order_id: Optional[int] = None, request_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
         """Goes on with a task of this wallet from where its request stands,
         and never sends the task again: it does not hold its code. Of
@@ -2639,87 +2611,48 @@ class EthernityCloudRunner:
                 "lowest_bid_wei": reads.lowest_bid(block, terms, memory, epc, trustedzone, page),
                 "escrow_wei": escrow, "parts": parts, "serving_gas": serving_gas}
 
-    def set_storage_ipfs(self, ipfs_address: str, token: str = ""):
+    def set_storage_ipfs(self, ipfs_address: str, token: str = "") -> None:
         """Upload and read through a Kubo RPC API: one of your own, or the
         public API (https://ipfs.ethernity.cloud/api/v0) with a writer token
         as `token`. The token is sent as the Authorization header of every
-        request. The blobs the intake did not take, held in the runner's held
-        cache (ipfs.StorageLimitError), are uploaded through the new API at
-        once; returns their outcome, (uploaded, failed)."""
+        request. The call sets the client and asks nothing of the API."""
         self.ipfs_client = IPFSClient(ipfs_address, token)
-        uploaded, failed = self.ipfs_client.upload_held()
-        for cid in uploaded:
-            self.logger.info(f"Held blob {cid} uploaded to the IPFS endpoint")
-        for cid, reason in failed.items():
-            self.logger.warning(f"Held blob {cid} was not taken by the IPFS endpoint: {reason}")
-        return uploaded, failed
 
-    def _seal_artefact(self, plaintext: bytes, seal: SealOf, operation: Any = None,
-                       held_challenge: Optional[Dict[str, str]] = None):
-        """(cid, digest) of an artefact (code, input, session input) sealed
-        as `seal` states (suite2_envelope.SealOf: its kind, the trustedzone's
-        key set, the chain, the PoX, a session input's order, and a payload's
-        and an input's account and challenge digest), through the configured
-        storage; the digest is the ciphertext's sha256, hex. Through an
-        intake the sealed bytes are queued under `operation`, the key of the
-        task or the session handle that seals them (IPFSClient.upload_to_ipfs).
-        An artefact the intake does not take (ipfs.INTAKE_MAX_BYTES) is held in
-        the runner's held cache under seal.held_key of its plaintext, with
-        `held_challenge` (the CID and the line of the request's challenge),
-        logged at ERROR and raised as ipfs.StorageLimitError before any
-        transaction names it; once an IPFS endpoint of the application's own
-        has uploaded it (set_storage_ipfs, or here when one is set), the same
-        plaintext sealed as the same seal resolves to the held ciphertext's
-        CID without a new seal, which a new encapsulation would give a new
-        CID, and a later request takes the challenge held with it
-        (_request_challenge). A task's sealed payload or input above the
-        bound of a file its terms read (_check_terms) is refused before it
-        is stored, request_terms.LARGE_FILE its text, unless the settings
-        give allow_large_files, where that text is told."""
-        storage = self.storage()
-        key = seal.held_key(plaintext)
-        held = storage.held_entry(key)
-        if held is not None:
-            if held["uploaded"]:
-                return held["cid"], held["digest"]
-            if not storage.intake_url:
-                uploaded, _ = storage.upload_held()
-                if held["cid"] in uploaded:
-                    return held["cid"], held["digest"]
-            refused = StorageLimitError(held["cid"], held["size"], storage.intake_max_bytes, storage.held_cache.location())
-            self.logger.error(str(refused))
-            raise refused
+    def _seal_artefact(self, plaintext: bytes, seal: SealOf) -> str:
+        """The CID of a request's file (its code or its input) sealed as
+        `seal` states (suite2_envelope.SealOf: its kind, the trustedzone's
+        key set, the chain, the PoX, and a payload's and an input's account
+        and challenge digest), added through the storage (storage()). A
+        sealed file above the bound of a file its terms read (_check_terms)
+        is refused before it is stored, request_terms.LARGE_FILE its text,
+        unless the settings give allow_large_files, where that text is
+        told."""
         ciphertext = seal.envelope(plaintext)
         terms = getattr(self, "_terms", None)
-        if operation is not None and operation is self._task_blobs and terms is not None and (
-                len(ciphertext) > terms.file_max_bytes):
+        if terms is not None and len(ciphertext) > terms.file_max_bytes:
             if not terms.settings.allow_large_files:
                 raise request_terms.TermsRefused(request_terms.LARGE_FILE,
                                                  f"a sealed file of {len(ciphertext)} bytes, above {terms.file_max_bytes}")
             self.logger.warning(request_terms.LARGE_FILE)
             self._large_files = True
-        try:
-            cid = storage.upload_to_ipfs(ciphertext, held_key=key, operation=operation, held_challenge=held_challenge)
-        except StorageLimitError as e:
-            self.logger.error(str(e))
-            raise
-        return cid, hashlib.sha256(ciphertext).hexdigest()
+        return self.storage().upload_to_ipfs(ciphertext)
 
     @staticmethod
     def _data_bytes(value) -> bytes:
         return value if isinstance(value, bytes) else str(value).encode("utf-8")
     def set_public_intake(self, base_url: str = PUBLIC_INTAKE) -> None:
-        """Read through the public API of the payload intake at `base_url`
-        and queue uploads for its delivery under the current network's key:
-        the client storage() builds when neither this nor set_storage_ipfs()
-        was called. No intake serves a network of this release: a run, a
-        session and attach_session with a securelock are refused with it
-        before anything is sent (_resolve_storage, NO_STORAGE)."""
+        """The storage of the payload intake at `base_url`, under the
+        current network's key: the client storage() builds when neither this
+        nor set_storage_ipfs() was called. Such a client reads through the
+        gateways and takes no file (ipfs.StorageRefused before any request):
+        no intake serves a network of this release, and a run, a session and
+        a session's input are refused with it before anything is sent
+        (_resolve_storage, NO_STORAGE; session.NO_INPUT_STORAGE)."""
         self.ipfs_client = self._intake_client(base_url, self._intake_network())
     @staticmethod
     def _intake_client(base_url: str, network: str) -> IPFSClient:
-        """A client that delivers through the payload intake at `base_url`
-        under the network key `network` and reads through its API."""
+        """A client of the payload intake at `base_url` under the network
+        key `network`: it reads through the gateways and takes no file."""
         return IPFSClient(f"{base_url.rstrip('/')}/api/v0", "", intake_url=base_url, network=network)
     def _intake_network(self) -> str:
         """The network's key in the intake's route, the node agent's name for
@@ -2728,8 +2661,8 @@ class EthernityCloudRunner:
     def storage(self) -> IPFSClient:
         """The client every upload and read goes through: the one
         set_storage_ipfs() or set_public_intake() configured, else the
-        bootnode's payload intake, built on first use, whose public API a
-        read goes through."""
+        bootnode's payload intake, built on first use, whose client reads
+        through the gateways and takes no file."""
         if self.ipfs_client is None:
             self.set_public_intake()
         return self.ipfs_client

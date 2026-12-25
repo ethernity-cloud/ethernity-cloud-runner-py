@@ -15,7 +15,6 @@ OTHER = Web3.to_checksum_address("0x" + "44" * 20)
 @pytest.fixture(autouse=True)
 def keys(monkeypatch, tmp_path):
     monkeypatch.setenv("ETHERNITY_CLOUD_KEY_DIR", str(tmp_path / "keys"))
-    monkeypatch.setenv("ETHERNITY_CLOUD_HELD_DIR", str(tmp_path / "held"))
 
 
 def _world_with_two_requests_of_another_wallet(monkeypatch):

@@ -4,10 +4,9 @@ input strings name suite 2; the challenge's line opens to the blob of the
 request's own keys, which the key store keeps under the CID; the payload and
 the input are bound to the runner's wallet, the network's chain and PoX and
 the digest of the challenge CID, and every file is added to the caller's
-API. A payload held above an intake's limit with the challenge it was sealed
-for is uploaded once an API of the caller's own is set, and the next request
-of the same code takes that challenge and names the held payload. A
-session's request names a session by its prefix.
+API. A runner whose storage is a payload intake's takes no file: create_task
+ends with ipfs.StorageRefused, nothing added and nothing sent. A session's
+request names a session by its prefix.
 
 No chain: the runner and the API of request_standin.py, the runner sealing
 to test_set_network's trustedzone key set."""
@@ -19,20 +18,18 @@ import pytest
 from ethernity_cloud_runner_py import ipfs
 from ethernity_cloud_runner_py.challenge_blob import read_blob
 from ethernity_cloud_runner_py.enums import ZERO_CHECKSUM
-from ethernity_cloud_runner_py.ipfs import StorageLimitError, cidv1_raw
+from ethernity_cloud_runner_py.ipfs import INTAKE_TAKES_NO_FILE, StorageRefused, cidv1_raw
 from ethernity_cloud_runner_py.request_strings import raw_cid_digest, suite_of
-from ethernity_cloud_runner_py.result_keys import FileKeyStore
 from ethernity_cloud_runner_py.suite2_kem import KEM
 
-from request_standin import API, Kubo, task_runner
+from request_standin import Kubo, task_runner
 from suite2_reference import open_envelope
 from test_set_network import TRUSTEDZONE_PRIVATE_KEY
 
 
 @pytest.fixture
 def sealed(monkeypatch, tmp_path):
-    """The held cache and the key store of the request's keys are directories of the test's own."""
-    monkeypatch.setenv("ETHERNITY_CLOUD_HELD_DIR", str(tmp_path / "held"))
+    """The key store of the request's keys is a directory of the test's own."""
     monkeypatch.setenv("ETHERNITY_CLOUD_KEY_DIR", str(tmp_path / "keys"))
 
 
@@ -44,16 +41,6 @@ def _requested(monkeypatch):
     sent = []
     runner = task_runner(lambda metadata: sent.append(tuple(metadata)) or True)
     return runner, sent, kubo
-
-
-def _held_above_the_intakes_limit(runner, code):
-    """The runner's storage an intake whose limit `code`'s sealed payload is above: create_task holds it
-    and raises; the runner's storage is then its API again, which takes the held payload."""
-    runner.set_public_intake("https://intake.invalid")
-    runner.storage().intake_max_bytes = 4800
-    with pytest.raises(StorageLimitError) as held:
-        runner.create_task(code)
-    return held.value
 
 
 def test_a_request_names_suite_2_and_its_challenge_and_binds_its_objects(sealed, monkeypatch):
@@ -87,30 +74,17 @@ def test_a_session_request_names_a_session_by_its_prefix(sealed, monkeypatch):
     assert sent[0][2] == f"v4s::{ZERO_CHECKSUM}" and suite_of(sent[0][2]) == (2, True)
 
 
-def test_a_payload_held_above_the_intakes_limit_is_named_by_the_next_request_with_its_challenge(
-        sealed, monkeypatch):
+def test_a_task_created_through_a_storage_of_the_intake_takes_no_file_and_sends_nothing(sealed, monkeypatch):
+    """create_task called by itself on a runner whose storage is a payload intake's: the add of the
+    challenge is refused before any request to the storage, and no request is sent."""
     runner, sent, kubo = _requested(monkeypatch)
-    code = "c" * 5000
-    held = _held_above_the_intakes_limit(runner, code)
-    first_challenge, first_keys = runner.challenge_ipfs_hash, runner.request_keys
-    entry = runner.storage().held_cache.by_cid(held.cid)
-    assert entry["challenge"] == {"cid": first_challenge, "line": runner.challenge_line}
-    assert sent == []
-    assert runner.set_storage_ipfs(API) == ([held.cid], {})
-    assert runner.create_task(code) is True
-    assert runner.challenge_ipfs_hash == first_challenge and runner.request_keys == first_keys
-    assert runner.script_hash == held.cid
-    assert sent[0][0].split(":")[4] == first_challenge and sent[0][1].split(":")[1] == held.cid
-
-
-def test_a_held_payload_whose_keys_the_store_does_not_hold_is_sealed_again_for_a_new_challenge(
-        sealed, monkeypatch, tmp_path):
-    runner, sent, kubo = _requested(monkeypatch)
-    held = _held_above_the_intakes_limit(runner, "c" * 5000)
-    first = runner.challenge_ipfs_hash
-    runner.set_storage_ipfs(API)
-    runner.set_key_store(FileKeyStore(str(tmp_path / "another store")))
-    assert runner.create_task("c" * 5000) is True
-    assert runner.challenge_ipfs_hash != first and runner.script_hash != held.cid
-
+    asked = []
+    for method in ("post", "get"):
+        monkeypatch.setattr(ipfs.requests, method, lambda url, *arguments, **keywords: asked.append(url))
+    runner.set_public_intake("https://intake.invalid")
+    with pytest.raises(StorageRefused) as refused:
+        runner.create_task("the code")
+    assert refused.value.reason == INTAKE_TAKES_NO_FILE
+    assert str(refused.value) == f"The storage did not take a file: {INTAKE_TAKES_NO_FILE}. Nothing was sent."
+    assert asked == [] and kubo.files() == {} and sent == []
 

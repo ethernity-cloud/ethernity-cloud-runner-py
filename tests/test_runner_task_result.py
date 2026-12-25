@@ -90,16 +90,13 @@ def test_a_task_without_input_sends_none(monkeypatch):
 
 
 class _Storage:
-    """An IPFS client stand-in: an API (no intake), nothing held."""
+    """An IPFS client stand-in: an API of the caller's own (no intake) that keeps what it is given."""
     intake_url = ""
 
     def __init__(self):
         self.uploads = []
 
-    def held_entry(self, key):
-        return None
-
-    def upload_to_ipfs(self, data, held_key=None, operation=None, held_challenge=None):
+    def upload_to_ipfs(self, data):
         self.uploads.append(data)
         return "QmInput"
 

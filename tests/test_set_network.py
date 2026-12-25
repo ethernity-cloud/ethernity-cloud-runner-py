@@ -267,7 +267,7 @@ def chain(monkeypatch, tmp_path):
     the network it is built for. chain.log lists what the endpoints were sent, in order, chain.wallets the
     wallet each request named or was signed by, and chain.down the RPC URLs that do not answer;
     chain.answers holds a test's own answers by function name and chain.hooks the functions called before
-    each request. The held cache is a directory of the test's own and no fee ceiling is set in the
+    each request. The key store is a directory of the test's own and no fee ceiling is set in the
     environment."""
     log, down, wallets, answers, hooks = [], set(), [], {}, []
 
@@ -283,7 +283,6 @@ def chain(monkeypatch, tmp_path):
 
     monkeypatch.setattr(runner_module, "protocolContract", Protocol)
     monkeypatch.setattr(runner_module, "ImageRegistryContract", Registry)
-    monkeypatch.setenv("ETHERNITY_CLOUD_HELD_DIR", str(tmp_path / "held"))
     monkeypatch.setenv("ETHERNITY_CLOUD_KEY_DIR", str(tmp_path / "keys"))
     monkeypatch.delenv("ECLD_MAX_FEE_PER_GAS", raising=False)
     return SimpleNamespace(log=log, down=down, wallets=wallets, answers=answers, hooks=hooks)

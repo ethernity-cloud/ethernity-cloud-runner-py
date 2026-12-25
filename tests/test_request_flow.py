@@ -57,7 +57,6 @@ def _world(monkeypatch, place=True, pinned=None, **kwargs):
 @pytest.fixture(autouse=True)
 def keys(monkeypatch, tmp_path):
     monkeypatch.setenv("ETHERNITY_CLOUD_KEY_DIR", str(tmp_path / "keys"))
-    monkeypatch.setenv("ETHERNITY_CLOUD_HELD_DIR", str(tmp_path / "held"))
 
 
 def _run(w, resources=RESOURCES, node="", input_data=None):
@@ -469,18 +468,3 @@ def test_cancel_request_refuses_a_request_whose_order_runs(monkeypatch):
     with pytest.raises(runner_module.RequestError, match=r"terminate_order\(0\) ends it") as refused:
         w.runner.cancel_request(0)
     assert (refused.value.do_request_id, refused.value.order_id) == (0, 0)
-
-
-# ---- the held challenge ----
-
-def test_a_held_challenge_is_asked_for_by_the_payload_then_by_the_input(monkeypatch):
-    w = _world(monkeypatch)
-    runner = w.runner
-    runner.trustedzone_key_set = KeySet(1, TRUSTEDZONE_PUBLIC_KEY)
-    asked = []
-    held = runner.storage().held_cache
-    monkeypatch.setattr(held, "held_challenge", lambda prefix: asked.append(prefix) or None)
-    runner._request_challenge(b"the code", b"the input")
-    seal = runner._request_seal
-    assert asked == [seal(runner_module.KIND_PAYLOAD, None).reuse_prefix(b"the code"),
-                     seal(runner_module.KIND_INPUT, None).reuse_prefix(b"the input")]

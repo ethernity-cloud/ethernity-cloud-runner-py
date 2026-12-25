@@ -460,7 +460,6 @@ def test_a_runner_stays_in_progress_for_the_handles_it_still_holds(chain):
 # ---- a session submission close() ended after its DO request was sent ----
 
 def test_the_run_of_the_calling_thread_keeps_the_request_it_sent(monkeypatch, tmp_path):
-    monkeypatch.setenv("ETHERNITY_CLOUD_HELD_DIR", str(tmp_path / "held"))
     monkeypatch.setenv("ETHERNITY_CLOUD_KEY_DIR", str(tmp_path / "keys"))
     runs = []
 

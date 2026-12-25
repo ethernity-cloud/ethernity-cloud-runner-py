@@ -23,8 +23,7 @@ requests.post is a stand-in that prepares each request as requests prepares it
 (requests.Request.prepare, which sends nothing), records the bytes its body
 carries and answers it: no request leaves the process. The runner and its
 add are request_standin.py's, whose trustedzone key set is
-test_set_network's; the held cache and the key store are directories of the
-test's own."""
+test_set_network's; the key store is a directory of the test's own."""
 import base64
 import re
 from types import SimpleNamespace
@@ -127,10 +126,8 @@ def test_each_task_stores_its_challenge_in_the_stored_form(monkeypatch, tmp_path
     stored form, and open under the trustedzone's key to the blob of the task's challenge and the result
     key of its own keys; every task draws a challenge of its own.
 
-    The test does not drive the held cache's upload (IPFSClient.upload_held) or a session's input. It
-    sees the body requests prepares, not what urllib3 writes to a socket, and not what the IPFS API
-    stores of the bytes."""
-    monkeypatch.setenv("ETHERNITY_CLOUD_HELD_DIR", str(tmp_path / "held"))
+    The test does not drive a session's input. It sees the body requests prepares, not what urllib3
+    writes to a socket, and not what the IPFS API stores of the bytes."""
     monkeypatch.setenv("ETHERNITY_CLOUD_KEY_DIR", str(tmp_path / "keys"))
     uploads = _recorded_posts(monkeypatch)
     requests_made = []

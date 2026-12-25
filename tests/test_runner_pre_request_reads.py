@@ -22,7 +22,6 @@ from ethernity_cloud_runner_py.runner import (
 @pytest.fixture(autouse=True)
 def keys(monkeypatch, tmp_path):
     monkeypatch.setenv("ETHERNITY_CLOUD_KEY_DIR", str(tmp_path / "keys"))
-    monkeypatch.setenv("ETHERNITY_CLOUD_HELD_DIR", str(tmp_path / "held"))
 
 
 @pytest.fixture

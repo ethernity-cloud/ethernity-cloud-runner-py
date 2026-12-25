@@ -34,7 +34,6 @@ LINE = re.compile(r"Request (\d+): no node has placed an order on it for (\d+) m
 @pytest.fixture(autouse=True)
 def keys(monkeypatch, tmp_path):
     monkeypatch.setenv("ETHERNITY_CLOUD_KEY_DIR", str(tmp_path / "keys"))
-    monkeypatch.setenv("ETHERNITY_CLOUD_HELD_DIR", str(tmp_path / "held"))
 
 
 def _waited(monkeypatch, caplog, offers=(), resources=flow.RESOURCES, minutes=11, failing=False, answered=None,

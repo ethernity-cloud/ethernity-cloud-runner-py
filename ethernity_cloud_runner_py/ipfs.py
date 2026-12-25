@@ -1,8 +1,7 @@
 import base64
 import hashlib
 import secrets
-import threading
-from typing import Hashable, Optional, Tuple
+from typing import Optional, Tuple
 
 import requests  # type: ignore
 
@@ -21,21 +20,13 @@ BLOCK_SIZE = 262144
 LINKS_PER_NODE = 174
 RAW_BLOCK_PARAMS = {"cid-version": "1", "raw-leaves": "true", "chunker": f"size-{BLOCK_SIZE}"}
 
-# The bootnode's payload intake: the public API a client of it reads
-# through (mvp-pox-node ipfs_intake.py).
+# The bootnode's payload intake (mvp-pox-node ipfs_intake.py): a client of
+# it reads through the gateways and takes no file (IPFSClient).
 PUBLIC_INTAKE = "https://ipfs.ethernity.cloud"
-from .held_cache import HeldCache
-
-# What the public intake takes per blob (mvp-pox-node ipfs_intake.py,
-# max_bytes); the limit of an intake of the application's own is given to
-# IPFSClient. A blob above it is not sent to the intake: it is held in the
-# runner's held cache (held_cache.py, files under ~/.ethernity-cloud/held),
-# upload_to_ipfs raises StorageLimitError before any transaction names it,
-# upload_held() uploads the held blobs once an IPFS endpoint of the
-# application's own is set (EthernityCloudRunner.set_storage_ipfs calls it),
-# and release_held() forgets a blob once a transaction on chain names it.
-INTAKE_MAX_BYTES = 100 * 1024 * 1024
-
+# Why a client of a payload intake takes no file (IPFSClient.upload_to_ipfs).
+INTAKE_TAKES_NO_FILE = ("no IPFS API of the caller's own is set: a file is added to a Kubo RPC API the caller "
+                        "names with set_storage_ipfs(url, token), and no payload intake serves a network of this "
+                        "release")
 
 # How long an add to an IPFS API goes on while the storage takes no chunk of
 # it: the connection, each chunk's send and each read of the answer are
@@ -56,34 +47,14 @@ class StorageRefused(RuntimeError):
         self.reason = reason
 
 
-def _multipart(content, boundary: str):
-    """The multipart/form-data body of an add of `content` (bytes, or an open
-    file read as it goes), as chunks of BLOCK_SIZE."""
+def _multipart(content: bytes, boundary: str):
+    """The multipart/form-data body of an add of `content`, as chunks of
+    BLOCK_SIZE."""
     yield (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"file\"\r\n"
            "Content-Type: application/octet-stream\r\n\r\n").encode("ascii")
-    if isinstance(content, (bytes, bytearray)):
-        for i in range(0, len(content), BLOCK_SIZE):
-            yield bytes(content[i:i + BLOCK_SIZE])
-    else:
-        while True:
-            chunk = content.read(BLOCK_SIZE)
-            if not chunk:
-                break
-            yield chunk
+    for i in range(0, len(content), BLOCK_SIZE):
+        yield bytes(content[i:i + BLOCK_SIZE])
     yield f"\r\n--{boundary}--\r\n".encode("ascii")
-
-
-class StorageLimitError(RuntimeError):
-    """A blob above what the intake takes; held in the runner's held cache."""
-
-    def __init__(self, cid: str, size: int, limit: int, location: str) -> None:
-        super().__init__(
-            f"the intake takes a blob of up to {limit} bytes and this one is {size} bytes; it is held in "
-            f"{location} as {cid} and is uploaded when an IPFS endpoint of the application's own is set "
-            f"(set_storage_ipfs(url, token)); then run or send again")
-        self.cid = cid
-        self.size = size
-        self.limit = limit
 
 
 # The gateways an object is read from after an API of the caller's own: the
@@ -240,85 +211,44 @@ def pointer_cid(kind: int, digest: bytes) -> str:
 
 
 class IPFSClient:
-    """Uploads go to the Kubo RPC API at `api_url`, with `token` as the
-    Authorization header of every request, or, when `intake_url` is set, are
-    computed locally and queued for the public intake. Reads always use
-    `api_url`.
+    """The storage of the runner's files. A client of a Kubo RPC API of the
+    caller's own (`api_url`, with `token` as the Authorization header of
+    every request) adds files through it and reads through it first, then
+    through the gateways. A client of a payload intake (`intake_url` set,
+    the intake's API as `api_url`, `network` the intake's key of the
+    runner's network) reads through the gateways alone and takes no file."""
 
-    Each blob queued for the intake belongs to the operation that queued it,
-    the `operation` key given to upload_to_ipfs (the runner gives a task's
-    creation one; None when none is given)."""
-
-    def __init__(
-        self, api_url: str, token: str = "", intake_url: str = "", network: str = "",
-        intake_max_bytes: int = INTAKE_MAX_BYTES, held_cache: Optional[HeldCache] = None,
-    ) -> None:
+    def __init__(self, api_url: str, token: str = "", intake_url: str = "", network: str = "") -> None:
         self.api_url = api_url
         self.headers = {}
         if token:
             self.headers = {"authorization": token}
         self.intake_url = intake_url.rstrip("/")
         self.network = network
-        self.intake_max_bytes = intake_max_bytes
-        # operation -> {cid -> bytes awaiting delivery to the intake}; an
-        # operation whose blobs have all left is not listed.
-        self.pending = {}
-        # Held while the queue is read or changed.
-        self._pending_lock = threading.Lock()
-        # The blobs the intake does not take (above intake_max_bytes), held on
-        # disk for the upload through an API of the application's own.
-        self.held_cache = held_cache or HeldCache()
         # The steady clock and the waits of an add's tries.
         self.clock = Clock()
 
     def _data_bytes(self, data):
         return data if isinstance(data, bytes) else str(data).encode("utf-8")
 
-    def upload_to_ipfs(self, data: str, held_key: Optional[str] = None, operation: Hashable = None,
-                       held_challenge: Optional[dict] = None) -> str:
-        """Add one blob and return its CID. Through the client's API (_add)
-        the CID the API answers is held to unixfs_cid of the bytes before
+    def upload_to_ipfs(self, data: str) -> str:
+        """Add one blob through the client's API (_add) and return its CID,
+        the CID the API answers held to unixfs_cid of the bytes before
         anything names it: another CID is StorageRefused, since no bytes give
-        a node that CID by the pointer rule.
-
-        Through the intake the CID is computed here (unixfs_cid) and the bytes
-        are queued under `operation`; a blob above intake_max_bytes is held in
-        the held cache under `held_key` (the artefact key, or its CID) with
-        `held_challenge` and raised as StorageLimitError."""
-        content = self._data_bytes(data)
+        a node that CID by the pointer rule. A client of a payload intake
+        takes no file: StorageRefused (INTAKE_TAKES_NO_FILE) before any
+        request."""
         if self.intake_url:
-            cid = unixfs_cid(content)
-            if len(content) > self.intake_max_bytes:
-                self.held_cache.put(held_key or cid, cid, content, hashlib.sha256(content).hexdigest(),
-                                    held_challenge)
-                raise StorageLimitError(cid, len(content), self.intake_max_bytes, self.held_cache.location())
-            with self._pending_lock:
-                self.pending.setdefault(operation, {})[cid] = content
-            return cid
+            raise StorageRefused(INTAKE_TAKES_NO_FILE)
+        content = self._data_bytes(data)
         answered, own = self._add(content), unixfs_cid(content)
         if answered != own:
             raise StorageRefused(f"the API named the bytes {answered}, and the pointer rule gives them {own}")
         return own
 
-    def _queued(self, operation: Hashable, cids=None) -> list:
-        """(cid, bytes) of the blobs `operation` has queued, those among
-        `cids` when given, in the order they were queued."""
-        with self._pending_lock:
-            queue = self.pending.get(operation, {})
-            return [(cid, content) for cid, content in queue.items() if cids is None or cid in cids]
-
-    def _delivered(self, operation: Hashable, cid: str) -> None:
-        """Takes the blob `cid` of `operation` out of the queue."""
-        with self._pending_lock:
-            queue = self.pending.get(operation)
-            if queue is not None:
-                queue.pop(cid, None)
-                if not queue:
-                    del self.pending[operation]
-
-    def _add(self, content) -> str:
-        """The API's add of `content` (bytes, or an open file read as it
-        goes) and its CID. The body goes out in chunks of BLOCK_SIZE, each
+    def _add(self, content: bytes) -> str:
+        """The API's add of `content` and its CID. The body goes out in
+        chunks of BLOCK_SIZE, each
         chunk's send bounded by NO_PROGRESS_SECONDS, as are the connection
         and each read of the answer (urllib3 holds the connect timeout on the
         socket while the body is sent, the read timeout while the answer is
@@ -334,8 +264,6 @@ class IPFSClient:
         last = "no answer"
         while True:
             boundary = secrets.token_hex(16)
-            if hasattr(content, "seek"):
-                content.seek(0)
             started = self.clock.monotonic()
             try:
                 response = requests.post(
@@ -366,43 +294,6 @@ class IPFSClient:
                 raise StorageRefused(f"{add_url} took no add for {NO_PROGRESS_SECONDS} s (the last answer: {last})")
             self.clock.sleep(UPLOAD_RETRY_SECONDS)
             quiet += UPLOAD_RETRY_SECONDS
-
-    def upload_held(self):
-        """Upload the held blobs through this client's API, each read from its
-        file as it goes; each one the API takes is marked uploaded and stays
-        held until release_held, so the run that references it finds it.
-        Returns (uploaded, failed): the CIDs uploaded and, per CID not
-        uploaded, the reason. Nothing while this client delivers through an
-        intake, which does not take them."""
-        uploaded, failed = [], {}
-        if self.intake_url:
-            return uploaded, failed
-        for entry in self.held_cache.entries():
-            cid = entry["cid"]
-            if entry["uploaded"]:
-                continue
-            try:
-                with open(self.held_cache.path(cid), "rb") as fh:
-                    added = self._add(fh)
-            except Exception as e:
-                failed[cid] = str(e)
-                continue
-            if added != cid:
-                failed[cid] = f"the API named the bytes {added}"
-                continue
-            self.held_cache.mark_uploaded(cid)
-            uploaded.append(cid)
-        return uploaded, failed
-
-    def held_entry(self, key: str):
-        """The held cache's entry under the artefact `key`, or None."""
-        return self.held_cache.get(key)
-
-    def release_held(self, cids) -> None:
-        """Forget the held blobs among `cids`: a transaction names them now."""
-        for cid in cids:
-            if cid and self.held_cache.by_cid(cid) is not None:
-                self.held_cache.release(cid)
 
     def get_file_content(self, cid: str, gateway: str = ETHERNITY_GATEWAY,
                          max_bytes: Optional[int] = None) -> Optional[bytes]:

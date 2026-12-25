@@ -76,7 +76,6 @@ def test_each_task_seals_a_challenge_of_its_own_of_64_lowercase_hex_characters(m
     """create_task seals first the blob of the challenge it holds and of a result key of its own (the
     challenge's line, which opens under the trustedzone's key) and adds it to the caller's API; the add
     of the request is refused."""
-    monkeypatch.setenv("ETHERNITY_CLOUD_HELD_DIR", str(tmp_path / "held"))
     monkeypatch.setenv("ETHERNITY_CLOUD_KEY_DIR", str(tmp_path / "keys"))
     kubo = Kubo()
     monkeypatch.setattr(ipfs.requests, "post", kubo.post)
