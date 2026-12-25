@@ -1717,7 +1717,7 @@ class EthernityCloudRunner:
                 return SimpleNamespace(head=head.number, result_at=0, result_block=0, outcome=outcome)
             if read_status == request_terms.ORDER_PROCESSING and not result_block:
                 if figures is None:
-                    terms = self._terms_reads()
+                    terms, approvals = self._terms_reads(), self._approvals()
                     figures = self._polled(lambda: self._end_figures(reads, terms, head.number, order_id))
                 due, late_at, holds_row = self._overdue(figures, started, terminated, int(session[8]))
                 if head.timestamp >= due:
@@ -1731,7 +1731,7 @@ class EthernityCloudRunner:
                     else:
                         past = past if past is not None and past[0] == due else (due, head.timestamp)
                         if head.timestamp >= past[1] + CANCEL_AFTER_SECONDS:
-                            if self._polled(lambda: self._verdict_held(reads, head.number, order_id)):
+                            if self._polled(lambda: self._verdict_held(reads, approvals, head.number, order_id)):
                                 if not held:
                                     held = True
                                     self.logger.info(f"Order {order_id}: {VERDICT_HELD}")
@@ -1783,18 +1783,20 @@ class EthernityCloudRunner:
         return due, late_at, last_output_at != 0
 
     def _approvals(self):
-        """The approvals contract the PoX names (verify_protocol), None for
-        none."""
+        """The approvals contract the PoX names (verify_protocol, read where it
+        was not), None for none; learned outside the reads made again
+        (_polled), so that a refusal of the PoX's check ends the call."""
         named = self.release_contracts or self.verify_protocol()
         if int(named["approvals"], 16) == 0:
             return None
         return self.contract.get_provider().eth.contract(address=Web3.to_checksum_address(named["approvals"]),
                                                          abi=APPROVALS_ABI)
 
-    def _verdict_held(self, reads: ChainReads, block: int, order_id: int) -> bool:
-        """Whether the approvals contract holds a sealed verdict of order
-        `order_id` at `block` (verdictHeld); False where the PoX names none."""
-        approvals = self._approvals()
+    @staticmethod
+    def _verdict_held(reads: ChainReads, approvals, block: int, order_id: int) -> bool:
+        """Whether the approvals contract `approvals` (_approvals) holds a
+        sealed verdict of order `order_id` at `block` (verdictHeld); False
+        where the PoX names none."""
         return approvals is not None and bool(reads.call_at(block, approvals.functions.verdictHeld(order_id)))
 
     def _expire(self, reads: ChainReads, order_id: int, figures: SimpleNamespace, due: int, late: bool) -> None:
@@ -2179,7 +2181,7 @@ class EthernityCloudRunner:
         not hold."""
         if self.contract is None:
             raise RuntimeError(NOT_CONNECTED.format(call="reclaim()"))
-        pox, reads = self.contract.pox_contract, self._chain()
+        pox, reads, approvals = self.contract.pox_contract, self._chain(), self._approvals()
 
         def read() -> tuple:
             head = reads.head()
@@ -2187,7 +2189,7 @@ class EthernityCloudRunner:
                     int(reads.call_at(head.number, pox.functions.settlementOutcome(order_id))),
                     reads.call_at(head.number, pox.functions.orderResultAt(order_id)),
                     reads.call_at(head.number, pox.functions.endTerms()),
-                    self._verdict_held(reads, head.number, order_id))
+                    self._verdict_held(reads, approvals, head.number, order_id))
 
         told = False
         while True:

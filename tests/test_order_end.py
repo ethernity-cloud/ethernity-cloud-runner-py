@@ -283,6 +283,18 @@ def test_reclaim_takes_back_an_unjudged_result_only_from_its_time(monkeypatch):
     assert [name for name, _, _ in _sent(w)] == ["reclaim"]
 
 
+def test_reclaim_on_a_runner_that_checked_no_pox_and_a_pox_of_another_version_ends_with_the_check(monkeypatch):
+    """The approvals contract the reclaim's reads ask is learned once, outside them: the check of the PoX
+    refuses it and ends the call."""
+    w, _, _ = _order(monkeypatch)
+    w.runner.release_contracts = None
+    w.pox.version = "1.0"
+    w.chain.mine()
+    with pytest.raises(RuntimeError) as refused:
+        w.runner.reclaim(0)
+    assert "answers VERSION() '1.0'" in str(refused.value) and _sent(w) == []
+
+
 def test_reclaim_waits_while_a_verdict_is_held_and_the_verdict_decides(monkeypatch):
     w, _, _ = _order(monkeypatch)
     w.pox.end_terms[2] = 1200
