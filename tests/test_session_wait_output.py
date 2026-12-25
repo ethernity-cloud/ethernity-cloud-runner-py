@@ -3,12 +3,17 @@ by the row's ack, however many outputs for other inputs arrive around it; a
 row that answers no input (ack 0xffffffffffffffff) is given with ack -1 and
 answers no handle; a time-out of the caller's, counted on the chain's time,
 answers None; a handle is the order and the position of an input row; the
-runner's close() ends a wait with the handle's SessionError. The rows are
+runner's close() ends a wait with the handle's SessionError; the handle's
+reads that fail for READS_FAILING_SECONDS are told at WARNING, and once more
+when a read answers. The rows are
 output rows of version 2 tagged under the proof key of
 spec/session-rows.json suite2Session; the chain is the stand-in
 (session_world.py)."""
 import pytest
+import requests
+from eth_utils import keccak
 
+from ethernity_cloud_runner_py.runner import WAIT_ANSWERS, WAIT_FAILING
 from ethernity_cloud_runner_py.session import SessionError
 from session_world import NO_INPUT_ACK, session_world
 from suite2_reference import spec
@@ -24,6 +29,37 @@ def _started(monkeypatch, **settings):
     positions = iter(range(1000))
     w.answer = lambda ack: w.output(w.row(next(positions), ack))
     return w
+
+
+@pytest.mark.parametrize("failing, told", [(70, True), (55, False)], ids=["70 s", "55 s"])
+def test_a_handles_reads_that_fail_for_60_s_are_told_once_at_warning_and_once_when_a_read_answers(
+        monkeypatch, failing, told):
+    """The handle's reads of sessionOf are not served for `failing` seconds of the runner's clock, then are;
+    the answer lands 80 s after the first failed read."""
+    w = _started(monkeypatch)
+    started = w.clock.now
+    selector = "0x" + keccak(text="sessionOf(uint256)")[:4].hex()
+
+    def unserved(method, tx):
+        data = tx.get("data") or tx.get("input") or ""
+        if method == "eth_call" and data.startswith(selector) and w.clock.now - started < failing:
+            raise requests.exceptions.ReadTimeout("Read timed out. (read timeout=10)")
+
+    answered = []
+
+    def answer(now):
+        if now - started >= 80 and not answered:
+            answered.append(now)
+            w.answer(0)
+
+    w.chain.call_hooks.append(unserved)
+    w.clock.waits.append(answer)
+    assert w.session.wait_output(w.handle(0), 300)["ack"] == 0
+    wait = f"session {w.order_id}"
+    lines = [(level, message) for level, message in w.logged.records if message.startswith(f"The reads of {wait}")]
+    assert lines == ([("WARNING", WAIT_FAILING.format(wait=wait, seconds=60,
+                                                       message="Read timed out. (read timeout=10)")),
+                      ("WARNING", WAIT_ANSWERS.format(wait=wait, seconds=70))] if told else [])
 
 
 def test_the_answer_to_the_input_is_given_and_not_an_earlier_inputs_late_answer(monkeypatch):

@@ -739,6 +739,29 @@ def test_a_session_whose_request_is_refused_raises_the_refusal(monkeypatch, keys
     assert w.chain.sent == []
 
 
+def test_a_session_whose_refused_cancel_ends_its_wait_raises_a_request_error_that_names_the_request(monkeypatch,
+                                                                                                  keys):
+    """No node places an order on the session's request, and the fee ceiling refuses its cancel: run_session()
+    raises a RequestError of the request, the refusal's text and where the escrow is, the refusal its cause;
+    the state is ERROR with that text."""
+    w = _paying_world(monkeypatch, base_fee=100 * GWEI, allowance=10 ** 22, place=False)
+    w.runner.set_order_wait(60)
+
+    def fee_rises(now):
+        if w.pox.requests and w.chain.base_fee == 100 * GWEI:
+            w.chain.base_fee = 426 * GWEI
+
+    w.clock.waits.append(fee_rises)
+    with pytest.raises(runner_module.RequestError) as raised:
+        w.runner.run_session(flow.RESOURCES, flow.SECURELOCK, "v3", flow.CODE)
+    assert str(raised.value) == REFUSED_AT_426 + " Request 0 holds its escrow: " + runner_module.RECOVER
+    assert (raised.value.do_request_id, raised.value.order_id) == (0, None)
+    assert isinstance(raised.value.__cause__, FeeCeilingError) and str(raised.value.__cause__) == REFUSED_AT_426
+    assert w.pox.requests[0]["status"] == 0 and flow._sends(w) == ["addDORequestV2"]
+    state = w.runner.get_state()
+    assert (state["status"], state["last_error"]) == ("ERROR", str(raised.value))
+
+
 def test_a_session_input_and_a_close_that_are_refused_are_raised_and_leave_the_session_as_it_was(monkeypatch):
     """A started session over the stand-in chain (session_world.py), its network's fees EIP-1559's, the base
     fee 426 gwei and the ceiling set at 1 gwei: neither the input's row nor the close row is signed or sent."""

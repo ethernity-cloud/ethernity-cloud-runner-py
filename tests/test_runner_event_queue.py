@@ -3,11 +3,14 @@ one submission, INIT through FINISHED (_populate_event_queue), in place of
 whatever the queue holds, and its task thread walks them in order. A run that
 fails leaves the events it did not reach in the queue, where get_state()
 reports them as remaining_events; the next run on the same runner starts at
-INIT all the same, and so does the resubmission after an operator fault. No
+INIT all the same, from the status RUNNING with no last error and no result
+of the run before (LOCAL mode's too), and so does the resubmission after an
+operator fault. No
 chain and no ecld-test API: the contract, the registry, the submission steps
 and urlopen are stand-ins."""
 import io
 import json
+import threading
 import urllib.request
 from types import SimpleNamespace
 
@@ -160,6 +163,32 @@ def _local_api(monkeypatch):
 
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
     return api
+
+
+def test_a_second_local_run_held_before_its_first_event_begins_as_a_first_run(monkeypatch):
+    _local_api(monkeypatch)
+    runner = EthernityCloudRunner("LOCAL", "LOCAL")
+    assert _run(runner)["status"] == "SUCCESS" and runner.get_result() is not None
+    held, release = threading.Event(), threading.Event()
+    taken = runner._next_event
+
+    def next_event():
+        held.set()
+        release.wait(10)
+        return taken()
+
+    runner._next_event = next_event
+    runner.run(RESOURCES, "securelock", "v3", "code")
+    try:
+        assert held.wait(10)
+        state = runner.get_state()
+        assert (state["status"], state["progress"], state["last_error"], runner.get_result()) == (
+            "RUNNING", "INIT", None, None)
+        assert (state["processed_events"], state["remaining_events"]) == ([], SUBMISSION)
+    finally:
+        release.set()
+        runner.task_thread.join(10)
+    assert runner.get_state()["status"] == "SUCCESS"
 
 
 def test_a_local_run_after_one_whose_api_did_not_answer_posts_its_task_once(monkeypatch):

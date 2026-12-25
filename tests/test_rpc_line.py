@@ -3,17 +3,20 @@ chain with the release's contracts (runner_world.py): web3 writes a record of
 its own beginning WEB3_LINE for each such answer, and none of them reaches a
 log of level INFO or above; the runner's own line names the read or the send
 that met the error, the node's message and what follows, for a read of the
-wait for a node, a gas estimate and a hand-over."""
+wait for a node, a gas estimate and a hand-over; reads of a wait that fail for
+READS_FAILING_SECONDS with none answering are told once at WARNING, and once
+more when a read answers."""
 import logging
 
 import pytest
+import requests
 from eth_utils import keccak
 
 import test_request_flow as flow
 from chain_standin import rpc_error
-from ethernity_cloud_runner_py.runner import CHAIN_POLL_SECONDS
+from ethernity_cloud_runner_py.runner import CHAIN_POLL_SECONDS, WAIT_ANSWERS, WAIT_FAILING
 from ethernity_cloud_runner_py.sends import SendRefused
-from runner_world import WALLET
+from runner_world import WALLET, world
 
 WEB3_LINE = "An RPC error was returned by the node"
 MESSAGE = "the node is out of its request quota"
@@ -83,6 +86,29 @@ def test_a_read_of_the_wait_answered_with_no_nodes_answer_is_made_again_and_told
     assert state["status"] == "SUCCESS" and answered == ["eth_call"]
     assert [m for m in caplog.messages if m.startswith("A read of the wait failed (")]
     assert not [m for m in caplog.messages if "met the node's error" in m]
+
+
+@pytest.mark.parametrize("failing, told", [(70, True), (55, False)], ids=["70 s", "55 s"])
+def test_reads_of_a_wait_that_fail_for_60_s_are_told_once_at_warning_and_once_when_a_read_answers(
+        monkeypatch, caplog, failing, told):
+    """The head's read of ledger_balance() fails for `failing` seconds of the runner's clock, then answers."""
+    w = world(monkeypatch)
+    w.pox.ledger[WALLET.lower()] = 7
+    w.chain.mine()
+    caplog.set_level(logging.WARNING, logger="ethernity_cloud_runner_py.runner")
+    started = w.clock.now
+
+    def unserved(method, params):
+        if method == "eth_getBlockByNumber" and w.clock.now - started < failing:
+            raise requests.exceptions.ConnectionError("Connection refused by the RPC")
+
+    w.chain.request_hooks.append(unserved)
+    assert w.runner.ledger_balance() == 7
+    lines = [(r.levelname, r.getMessage()) for r in caplog.records if r.getMessage().startswith("The reads of")]
+    assert lines == ([("WARNING", WAIT_FAILING.format(wait="the wait", seconds=60,
+                                                       message="Connection refused by the RPC")),
+                      ("WARNING", WAIT_ANSWERS.format(wait="the wait", seconds=70))] if told else [])
+    assert w.clock.now - started == (70 if told else 55)
 
 
 def test_a_gas_estimate_that_meets_an_rpc_error_is_told_by_the_runner(monkeypatch, caplog):

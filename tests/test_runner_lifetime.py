@@ -732,9 +732,10 @@ def test_the_calls_after_close_are_refused_while_the_closed_runs_thread_is_at_wo
     # The thread tried nothing again: its next read, through a contract the runner has dropped, fails, and
     # a run in progress would try that read twice more, two seconds apart.
     assert ended_at_once
-    # The thread sent nothing and left the runner's state as close() set it.
+    # The thread sent nothing and left the runner's state as close() set it: ERROR, the thread being still at
+    # work two block times after close().
     assert _sends(chain) == []
-    assert (runner.get_state()["status"], runner.last_error, runner.is_running()) == ("SUCCESS", None, False)
+    assert (runner.get_state()["status"], runner.last_error, runner.is_running()) == ("ERROR", None, False)
     # It has ended: the runner is moved, given its key, connected and run.
     del chain.log[:]
     _moved_to_another_network(runner)

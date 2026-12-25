@@ -80,6 +80,9 @@ LARGE_FILE = ("This file is larger than 100 MB (104,857,600 bytes). Its checksum
 PAID_ENDS = "A task of this dApp whose program began and that ends under code 20 or 62 is paid."
 STILL_OPEN = ("Request {id} of this wallet is still open with an escrow of {e} wei: attach_task or cancel_request. "
               "This run adds another one.")
+# Told before the add of a run that declares no commits (Settings.commits 0).
+NO_COMMITS = ("This run declares no commits (execution.esr.expectedCommits 0): a dApp that commits state ends under "
+              "code 34.")
 
 
 class TermsRefused(ValueError):

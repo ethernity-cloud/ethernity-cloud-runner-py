@@ -46,8 +46,8 @@ from .ipfs import ETHERNITY_GATEWAY, cid_pointer, pointer_cid
 from .key_sets import KeySet
 from .output_seal import OBJECT_KINDS, OUTPUT_OBJECT_MAX_BYTES, read_output_object
 from .proof_tags import OrderOf, proof_key
-from .request_terms import SET_INPUT_SECONDS, SET_MESSAGE_MAX_BYTES
-from .runner import CHAIN_POLL_SECONDS
+from .request_terms import SET_ALLOWANCE_SECONDS, SET_INPUT_SECONDS, SET_MESSAGE_MAX_BYTES
+from .runner import CHAIN_POLL_SECONDS, _FailedReads
 from .sends import Send, Sender
 from .session_rows import (close_row, fold_head, input_checksum, input_row, read_input_row, read_output_row,
                            start_check, start_head)
@@ -85,7 +85,13 @@ CLOSED_PAID = ("Closed by its close row this order is paid for its {hours} hours
                "served, and so does terminate_order({order}).")
 # What terminate() tells before the termination is sent; and of the lowest
 # input no output answers, on its way for `seconds` of `limit`, the seconds
-# past which it is late at a termination.
+# past which it is late at a termination. The seconds count from the later of
+# its input row's block time and the session's start time plus the run's
+# allowance (allowanceSeconds of the parameter set in force at the order's
+# approval, else the network's RUN_ALLOWANCE), 0 before that time
+# (result-fields.json v6.limits.input.termination, the run's start plus its
+# allowance standing for the run's block, which no call answers before the
+# result).
 TERMINATE_PAYS = ("You pay the hours served so far. Where an answer or a message is past its limit you pay the "
                   "whole hours up to the last answer on the chain.")
 ON_ITS_WAY = ("Message {position} has been on its way for {seconds} s. Cancelled after {limit} s you pay up to the "
@@ -325,6 +331,11 @@ class EthernityCloudSession:
         # handles.
         self._summary: Optional[Dict[str, Any]] = None
         self._summarized = False
+        # The handle's reads that fail, across the reads of its waits: told
+        # at WARNING once they have failed for READS_FAILING_SECONDS with
+        # none answering between, and once more when a read answers
+        # (runner._FailedReads).
+        self._failed_reads = _FailedReads(runner.logger, runner._clock, f"session {self.order_id}")
 
     def _figures(self) -> tuple:
         """(getDORequestStamp of the order's request, orderPlacedAt,
@@ -397,7 +408,10 @@ class EthernityCloudSession:
         direction the state names past those held (_walk); then the outputs
         of the rows held (_give). A read that fails, or that a replica
         answers for a block it does not hold, keeps what is held, and the
-        next read is made again. SessionError on a detached handle."""
+        next read is made again; reads that fail for READS_FAILING_SECONDS
+        with none answering between are told once at WARNING, and once more
+        when a read answers (_failed_reads). SessionError on a detached
+        handle."""
         self._require_attached()
         with self._read_lock, self._working():
             self._read()
@@ -413,37 +427,44 @@ class EthernityCloudSession:
             raise
         except Exception as error:
             self.runner.logger.debug(f"Session {order_id}: a read failed ({provider_message(error)}); it is made again")
+            self._failed_reads.failed(error)
             return
         state = State(str(s[0]), int(s[1]), int(s[2]), int(s[3]), int(s[4]), int(s[5]), int(s[6]), int(s[7]),
                       int(s[8]), int(s[9]), bytes(s[10]), bytes(s[11]), head.number, head.timestamp, terminated)
         held = self.state
         if held is not None and (state.status < held.status or state.outputs < held.outputs
                                  or state.inputs < held.inputs or state.block < held.block):
+            self._failed_reads.answered()
             return
         self.state = state
         if state.status == 0:
+            self._failed_reads.answered()
             return
         try:
             if self.start is None and self.start_refusal is None:
                 self._take_start(state)
-            if self.start is None:
-                return
-            order = self._order(self.start.task_wallet)
-            for row in self._walk("OutputRow", len(self.output_rows), self._output_head, state.outputs,
-                                  state.last_output_block, state.output_head):
-                row.read = read_output_row(row.row, row.position, self._proof_key, order)
-                self.output_rows.append(row)
-                self._output_head = fold_head(self._output_head, row.row)
-            for row in self._walk("InputRow", len(self.input_rows), self._input_head, state.inputs,
-                                  state.last_input_block, state.input_head):
-                row.read = read_input_row(row.row, self._proof_key, order)
-                self.input_rows.append(row)
-                self._input_head = fold_head(self._input_head, row.row)
+            if self.start is not None:
+                order = self._order(self.start.task_wallet)
+                for row in self._walk("OutputRow", len(self.output_rows), self._output_head, state.outputs,
+                                      state.last_output_block, state.output_head):
+                    row.read = read_output_row(row.row, row.position, self._proof_key, order)
+                    self.output_rows.append(row)
+                    self._output_head = fold_head(self._output_head, row.row)
+                for row in self._walk("InputRow", len(self.input_rows), self._input_head, state.inputs,
+                                      state.last_input_block, state.input_head):
+                    row.read = read_input_row(row.row, self._proof_key, order)
+                    self.input_rows.append(row)
+                    self._input_head = fold_head(self._input_head, row.row)
         except RunEndedError:
             raise
         except Exception as error:
             self.runner.logger.debug(f"Session {order_id}: its rows were not read at block {state.block} "
                                      f"({provider_message(error)}); they are read again")
+            self._failed_reads.failed(error)
+        else:
+            self._failed_reads.answered()
+        if self.start is None:
+            return
         self._give(state)
 
     def _walk(self, event: str, held: int, head: bytes, count: int, last_block: int, state_head: bytes) -> List[Row]:
@@ -637,6 +658,14 @@ class EthernityCloudSession:
         state = self.state
         return bool(state is not None and self.start is not None and len(self.input_rows) == state.inputs
                     and len(self.output_rows) == state.outputs)
+
+    def _never_started(self, ended_at: int) -> bool:
+        """Whether the last read, at a block not below `ended_at`, the block
+        the order's end was read at, holds the session at status 0: the PoX
+        leaves a session that never started at status 0 after its order's
+        end, and closes a session from status 1 or 2 alone."""
+        state = self.state
+        return bool(state is not None and state.block >= ended_at and state.status == 0)
 
     def _next_seq(self) -> int:
         """The seq the enclave expects of the next input: over the order's
@@ -1037,8 +1066,11 @@ class EthernityCloudSession:
         TERMINATE_PAYS and, where the lowest input of the session that no
         output answers (_open_input) has been on its way for fewer seconds
         than its limit at a termination, ON_ITS_WAY with those seconds and
-        the limit's. With `wait` it answers the order's result as the handle
-        sums it up (_summarize), else None. Once a summary was answered, a
+        the limit's, the seconds counted from the later of its row's block
+        time and the session's start time plus the run's allowance, 0 before
+        that time. With `wait` it answers the order's result as the handle
+        sums it up (_summarize), else None; for a session that never
+        started, once the order has ended. Once a summary was answered, a
         later call answers the same and reads nothing."""
         self._require_attached()
         if self._summarized:
@@ -1052,22 +1084,30 @@ class EthernityCloudSession:
             self.runner.terminate_order(self.order_id)
         return self._summarize() if wait else None
 
-    def _input_seconds(self, block: int) -> int:
-        """The seconds of an own input's limit at a termination: inputSeconds
-        of the parameter set in force at the order's approval, else the
-        network's (the entry's INPUT_LIMIT), read at `block`."""
+    def _termination_seconds(self, block: int) -> tuple:
+        """(the seconds of an own input's limit at a termination, the seconds
+        of the run's allowance): inputSeconds and allowanceSeconds of the
+        parameter set in force at the order's approval, read once at `block`
+        through the handle's own terms reads and approval time, else the
+        network's (the entry's INPUT_LIMIT and RUN_ALLOWANCE)."""
         held = self.runner._set_in_force(self._terms_reads(), block, self.approved_at)
-        return self.runner.network_config.INPUT_LIMIT[0] if held is None else int(held[SET_INPUT_SECONDS])
+        entry = self.runner.network_config
+        if held is None:
+            return entry.INPUT_LIMIT[0], entry.RUN_ALLOWANCE[0]
+        return int(held[SET_INPUT_SECONDS]), int(held[SET_ALLOWANCE_SECONDS])
 
     def _open_input(self) -> Optional[tuple]:
         """The lowest input row of the session read as an input that no
         output row answers and that landed before the input cutoff, where an
         output row of the rows bought is left for it, at the block of the
-        last read: (its position, the chain seconds from its row's block to
-        the read's, the seconds of its limit at a termination,
-        _input_seconds); None for none. The run's block, which the
-        specification's reference also names, is read by no call before the
-        result: the seconds are counted from the row's block."""
+        last read: (its position, the chain seconds it has been on its way,
+        the seconds of its limit at a termination); None for none. The
+        seconds are the read's time less the later of the row's block time
+        and the session's start time (sessionOf's startedAt) plus the run's
+        allowance (_termination_seconds), 0 where that time is not past yet:
+        the specification's reference is the later of the row's block and the
+        run's block, which no call answers before the result, and the run's
+        start plus its allowance stands for it."""
         state = self.state
         if state is None or self.start is None or state.outputs >= state.admitted:
             return None
@@ -1078,7 +1118,8 @@ class EthernityCloudSession:
             landed = self.runner._polled(lambda: self._reads.block(row.block)).timestamp
             if landed >= self.end - SEND_CUTOFF_SECONDS:
                 return None
-            return row.position, state.timestamp - landed, self._input_seconds(state.block)
+            limit, allowance = self._termination_seconds(state.block)
+            return row.position, max(0, state.timestamp - max(landed, state.started_at + allowance)), limit
         return None
 
     def _summarize(self) -> Optional[Dict[str, Any]]:
@@ -1092,33 +1133,43 @@ class EthernityCloudSession:
         over the first outputs_counted rows held. The rows held fold to
         sessionOf's outputHead, so a field 9 of another fold is told once, by
         the cover line of the result's read (EthernityCloudRunner._output_rows);
-        after a termination COUNTED is told. None, told, for a session whose start
-        fails its test. The handle is then out of the runner's handles. An
-        error the result's read raises is raised and the handle is kept; a
-        read the runner's close() ended raises the handle's SessionError."""
+        after a termination COUNTED is told. `session_started` says whether
+        the session started: once the order has ended, a read at a block not
+        below the one its end was read at that holds the session at status 0
+        (which a session that never started keeps after its order's end)
+        ends the wait, and the summary is the result's dict with
+        `unanswered` the empty list, `fold_matches` None and
+        `session_started` False; it is True on every other summary. None,
+        told, for a session whose start fails its test. The handle is then
+        out of the runner's handles. An error the result's read raises is
+        raised and the handle is kept; a read the runner's close() ended
+        raises the handle's SessionError."""
         with self._working():
             read = self.runner._order_result(self.order_id, self._keys, dict(self._request))
         if read is None:
             self._require_attached()
             raise SessionError(f"The result of order {self.order_id} was not read: its runner holds no run.")
+        answer, fields, ended_at = read
         reads = 0
         while True:
             if reads:
                 self._pause()
             self.read()
             reads += 1
-            if self.start_refusal is not None or self._held():
+            if self.start_refusal is not None or self._held() or self._never_started(ended_at):
                 break
         order_id = self.order_id
         if self.start_refusal is not None:
             self.runner.logger.warning(f"The result of order {order_id} is not used: the session's start fails its "
                                        f"{self.start_refusal} test.")
             summary = None
+        elif self._never_started(ended_at):
+            summary = dict(answer, unanswered=[], fold_matches=None, session_started=False)
         else:
-            answer, fields = read
             counted = answer["outputs_counted"]
             summary = dict(answer, unanswered=[{"order_id": order_id, "position": position}
-                                               for position in self._unanswered()], fold_matches=None)
+                                               for position in self._unanswered()], fold_matches=None,
+                           session_started=True)
             if counted is not None:
                 head = self.start.head
                 for row in self.output_rows[:counted]:

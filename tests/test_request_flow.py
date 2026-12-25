@@ -272,6 +272,22 @@ def test_the_open_requests_of_the_wallet_are_told_before_another_add(monkeypatch
     assert any(request_terms.STILL_OPEN.format(id=0, e=w.pox.requests[0]["escrow"]) == m for m in caplog.messages)
 
 
+@pytest.mark.parametrize("execution, told", [({"maxGflops": 100}, 1),
+                                             ({"maxGflops": 100, "esr": {"expectedCommits": 2}}, 0)],
+                         ids=["no commits", "two commits"])
+def test_a_run_that_declares_no_commits_is_told_so_once_before_its_add(monkeypatch, caplog, execution, told):
+    w = _world(monkeypatch)
+    caplog.set_level("INFO", logger="ethernity_cloud_runner_py.runner")
+    assert _run(w, dict(RESOURCES, execution=execution))["status"] == "SUCCESS"
+    assert request_terms.NO_COMMITS == ("This run declares no commits (execution.esr.expectedCommits 0): a dApp that "
+                                        "commits state ends under code 34.")
+    assert caplog.messages.count(request_terms.NO_COMMITS) == told
+    if told:
+        added = next(i for i, m in enumerate(caplog.messages) if m.startswith("Request 0 is on chain"))
+        assert caplog.messages.index(request_terms.NO_COMMITS) < added
+        assert [r.levelname for r in caplog.records if r.getMessage() == request_terms.NO_COMMITS] == ["WARNING"]
+
+
 # ---- the wait and the approval ----
 
 def test_a_request_no_node_takes_is_cancelled_in_chain_time_and_its_escrow_is_in_the_ledger(monkeypatch):

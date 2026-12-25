@@ -378,8 +378,9 @@ def test_close_empties_the_queue_whatever_another_thread_does_with_it():
 
 RESULT = {"success": True, "result_task_code": "SUCCESS", "result_task_code_int": 0, "value": "the summary",
           "result_states": [], "outputs_counted": None, "output_head": None, "landed_at": None}
-# The summary of a session whose result is RESULT: its input rows all answered, no field 10 to fold.
-SUMMARY = dict(RESULT, unanswered=[], fold_matches=None)
+# The summary of a session whose result is RESULT: its input rows all answered, no field 10 to fold, the
+# session started.
+SUMMARY = dict(RESULT, unanswered=[], fold_matches=None, session_started=True)
 
 
 def _settles_on_its_close_row(chain):
@@ -395,10 +396,11 @@ def _settles_on_its_close_row(chain):
 
 
 def _summarizing(runner):
-    """The runner's read of the order's result answers RESULT and no field; returns the order ids it was asked
-    for."""
+    """The runner's read of the order's result answers RESULT and no field, its end read at block 0; returns the
+    order ids it was asked for."""
     asked = []
-    runner._order_result = lambda order_id, keys=None, request=None: (asked.append(order_id) or (dict(RESULT), []))
+    runner._order_result = lambda order_id, keys=None, request=None: (asked.append(order_id)
+                                                                      or (dict(RESULT), [], 0))
     return asked
 
 

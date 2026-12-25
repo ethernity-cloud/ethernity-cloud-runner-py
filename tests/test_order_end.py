@@ -15,7 +15,7 @@ from web3 import Web3
 import ethernity_cloud_runner_py.ipfs as ipfs_module
 import test_result_wait as wait
 from chain_standin import Approvals, node_place, node_result
-from ethernity_cloud_runner_py.enums import ECNetwork
+from ethernity_cloud_runner_py.enums import ECEvent, ECNetwork, ECStatus
 from ethernity_cloud_runner_py.ipfs import unixfs_cid
 from ethernity_cloud_runner_py.request_strings import image_string
 from ethernity_cloud_runner_py.result_keys import new_request_keys
@@ -345,6 +345,49 @@ def test_attach_task_of_an_order_placed_hours_ago_rejects_it_and_cancels_its_req
         w.runner.attach_task(order_id)
     assert [name for name, _, _ in _sent(w)] == ["rejectOrder", "_cancelDORequest"]
     assert w.pox.requests[request_id]["status"] == 2 and not w.runner.is_running()
+
+
+def _as_a_run_left_it(runner):
+    """The runner's state as a run that ended with a result leaves it, two events left in its queue."""
+    runner.status, runner.progress, runner.last_error = ECStatus.SUCCESS, ECEvent.FINISHED, None
+    runner.result = {"success": True, "order_id": 99, "value": "the run before's"}
+    runner.processed_events = ["INIT", "CREATED", "ORDER_PLACED", "IN_PROGRESS", "FINISHED"]
+    runner.event_queue.put(ECEvent.IN_PROGRESS)
+    runner.event_queue.put(ECEvent.FINISHED)
+
+
+def _state(runner):
+    state = runner.get_state()
+    return (state["status"], state["progress"], state["last_error"], runner.get_result(), state["processed_events"],
+            state["remaining_events"])
+
+
+def test_attach_task_begins_as_a_run_does_and_keeps_no_result_of_the_runners(monkeypatch):
+    w, endpoints, keys, request_id, order_id = _attachable(monkeypatch)
+    _as_a_run_left_it(w.runner)
+    stored, result_txt, cid = stored_of(keys, order_id, wait.CHAIN, POX, text="attached")
+    endpoints.served[wait.API][cid] = (200, result_txt)
+    seen = []
+
+    def post(now):
+        if not seen and w.pox.orders[order_id]["status"] == 1:
+            seen.append(_state(w.runner))
+            node_result(w.chain, POX, NODE, order_id, stored, task_wallet=WALLET)
+
+    w.clock.waits.append(post)
+    result = w.runner.attach_task(order_id)
+    begun = ("RUNNING", "INIT", None, None, [], [])
+    assert seen == [begun] and _state(w.runner) == begun
+    assert result["value"] == "attached" and result["order_id"] == order_id
+
+
+def test_attach_task_that_raises_once_it_has_begun_leaves_error_with_the_errors_text(monkeypatch):
+    w, _, _, request_id, order_id = _attachable(monkeypatch, kept=False)
+    _as_a_run_left_it(w.runner)
+    with pytest.raises(RequestError) as refused:
+        w.runner.attach_task(order_id)
+    assert _state(w.runner) == ("ERROR", "INIT", str(refused.value), None, [], [])
+    assert str(refused.value).startswith(f"The keys of request {request_id} are not in ")
 
 
 def test_attach_task_on_a_pox_of_another_version_is_refused_and_approves_nothing(monkeypatch):

@@ -144,6 +144,15 @@ DEFAULT_ORDER_WAIT_SECONDS = 1800
 CANCEL_AFTER_SECONDS = 60
 # How often the wait for a node is told.
 ORDER_WAIT_TOLD_SECONDS = 60
+# How long, on the runner's clock, the reads of a wait fail with none
+# answering between before it is told at WARNING (WAIT_FAILING): the figure
+# of ORDER_WAIT_TOLD_SECONDS. A read that answers after that is told once more
+# (WAIT_ANSWERS). `wait` names the wait: "the wait" of _polled, "session <o>"
+# of a session handle's reads.
+READS_FAILING_SECONDS = ORDER_WAIT_TOLD_SECONDS
+WAIT_FAILING = ("The reads of {wait} have failed for {seconds} s with none answering ({message}); they are made "
+                "again.")
+WAIT_ANSWERS = "The reads of {wait} answer again after {seconds} s of failed reads."
 # The AVAILABLE offers the wait for a node reads with the PoX's reader
 # (cheapestOffer), at one block: the newest OFFERS_READ DP requests at the
 # most, OFFER_WINDOW a call, when the wait begins and at every OFFERS_EVERY-th
@@ -243,6 +252,10 @@ RECOVER = ("on a connected runner of the same network and wallet, runner.cancel_
 RUN_ENDED_REQUEST = " Its DO request {request_id} was sent in transaction {request_hash} and holds its escrow: " + RECOVER
 RUN_ENDED_REQUEST_SENT = (" Its DO request was sent in transaction {request_hash}: once mined, the request holds its "
                           "escrow and its id is the _rowNumber of the transaction's _addDORequestEV event; " + RECOVER)
+# What a failure after a request's add and before its order's approval adds
+# where it names no request itself: run()'s last_error
+# (_open_request_note), and the RequestError run_session() raises.
+OPEN_REQUEST = " Request {id} holds its escrow: " + RECOVER
 # The message of the RuntimeError of run(), run_session() and attach_session()
 # on a runner without a protocol contract: one never connected, or closed.
 NOT_CONNECTED = ("{call} needs a connected runner: this one holds no protocol contract (it was not connected, or "
@@ -270,6 +283,36 @@ def _refuse_key(call: str, key: Any) -> None:
     if not isinstance(key, str) or key == "":
         given = "the empty string" if isinstance(key, str) else type(key).__name__
         raise TypeError(f"{call} takes a key, a string of one character or more, not {given}")
+
+
+class _FailedReads:
+    """The failed reads of the wait `wait`, on `clock`: once they have failed
+    for READS_FAILING_SECONDS with none answering between, WAIT_FAILING is
+    told at WARNING with the last failure's message (provider_message), once;
+    WAIT_ANSWERS is told once more when a read answers after that."""
+
+    def __init__(self, logger: logging.Logger, clock: Clock, wait: str) -> None:
+        self.logger = logger
+        self.clock = clock
+        self.wait = wait
+        # The time of the first failed read with none answering since, None
+        # while the reads answer; whether WAIT_FAILING was told of them.
+        self.since: Optional[float] = None
+        self.told = False
+
+    def failed(self, error: BaseException) -> None:
+        now = self.clock.monotonic()
+        if self.since is None:
+            self.since = now
+        if not self.told and now - self.since >= READS_FAILING_SECONDS:
+            self.told = True
+            self.logger.warning(WAIT_FAILING.format(wait=self.wait, seconds=int(now - self.since),
+                                                    message=provider_message(error)))
+
+    def answered(self) -> None:
+        if self.told:
+            self.logger.warning(WAIT_ANSWERS.format(wait=self.wait, seconds=int(self.clock.monotonic() - self.since)))
+        self.since, self.told = None, False
 
 
 class _Run:
@@ -637,6 +680,29 @@ class EthernityCloudRunner:
             if self._run is not run:
                 raise RunEndedError(RUN_ENDED)
             self._sessions.append(session)
+    def _begin_run(self) -> None:
+        """The start of a run(), a run_session() or an attach_task(), once
+        the call's refusals have passed and the run before it has ended: the
+        last error, the result, processed_events and the event queue
+        emptied, then the status RUNNING and the progress INIT, as a first
+        run's. run() then fills the queue (_populate_event_queue)."""
+        self.last_error = None
+        self.result = None
+        self.processed_events = []
+        with self.event_queue.mutex:
+            self.event_queue.queue.clear()
+        self.status = ECStatus.RUNNING
+        self.progress = ECEvent.INIT
+
+    def _raised_past_start(self, run: _Run, error: BaseException) -> None:
+        """The state a run_session() or an attach_task() leaves where it
+        raises `error` once its start has run: the status ERROR with the
+        error's text as the last error, unless close() ended the call `run`,
+        which leaves them as close() set them."""
+        if self._run is run:
+            self.last_error = str(error)
+            self.status = ECStatus.ERROR
+
     def _network_and_wallet(self) -> tuple:
         """(network name, network type, wallet address) of the runner; the
         address is None on a runner without a key."""
@@ -1010,8 +1076,10 @@ class EthernityCloudRunner:
         the pricing's params(), the securelock image's records and EPC units,
         the matching's mark of the image, a pinned node's standing, the price
         of quote() and the parameter sets. What is read is told: the image's
-        records, the bid where none was given, and each request of this
-        wallet of the last two hours that is still open (request_terms.STILL_OPEN).
+        records, the bid where none was given, the settings passed over, a
+        run whose settings declare no commits (request_terms.NO_COMMITS), and
+        each request of this wallet of the last two hours that is still open
+        (request_terms.STILL_OPEN).
         Refused before anything is sent (request_terms.TermsRefused, or
         RuntimeError where the network serves requests by claims): settings
         the add would revert on, an EPC above its bound, a marked image
@@ -1055,6 +1123,8 @@ class EthernityCloudRunner:
                 continue
             self.logger.warning(f"The setting {key} is passed over: a request of this release takes neither a task "
                                 "price nor validators of its own.")
+        if terms.commits == 0:
+            self.logger.warning(request_terms.NO_COMMITS)
         self._terms = SimpleNamespace(settings=terms, memory=memory, epc=epc, bid=bid, reads=reads,
                                       gflops_max=int(params[9]), max_order_hours=int(params[11]),
                                       gflops_default=int(params[17]),
@@ -1420,10 +1490,11 @@ class EthernityCloudRunner:
         return None if read is None else read[0]
 
     def _order_result(self, order_id: int, keys: Optional[RequestKeys] = None,
-                      request: Optional[Dict[str, Any]] = None) -> Optional[Tuple[Dict[str, Any], List[str]]]:
+                      request: Optional[Dict[str, Any]] = None) -> Optional[Tuple[Dict[str, Any], List[str], int]]:
         """(get_result_from_order's answer, the fields of the stored result's
-        result string, [] where it holds none), None where it answers None:
-        the one read of an order's result."""
+        result string, [] where it holds none, the head the order's end was
+        read at), None where it answers None: the one read of an order's
+        result."""
         if keys is None:
             if request is None:
                 keys, request = self.request_keys, self._request_fields()
@@ -1463,7 +1534,7 @@ class EthernityCloudRunner:
             ended = ENDED_UNRESULTED.get(end.outcome, f"its settlement outcome is {end.outcome}")
             self.logger.warning(f"Order {order_id} was canceled without a result: {ended}.")
             row = result_report.ROWS_BY_NAME["ended"] if end.outcome in (2, 3) else None
-            return dict(fields, ended=ended, outcome=end.outcome, **self._report(row, order_id, None)), []
+            return dict(fields, ended=ended, outcome=end.outcome, **self._report(row, order_id, None)), [], end.head
         stored, output_hash = self._polled(lambda: self._stored_of(reads, order_id, end.result_block, end.head))
         reading = stored_result.read_result(stored, order_id, self.network_config.CHAIN_ID,
                                             self.contract.get_protocol_address(), keys.client_challenge)
@@ -1499,9 +1570,9 @@ class EthernityCloudRunner:
         binding = (order_id, result_fields[3]) if reading.why is None and code == 0 else None
         if binding is None:
             return dict(fields, result_type="text", result_data=text, result=text, result_esr=None,
-                        result_raw=text), result_fields
+                        result_raw=text), result_fields, end.head
         return (self._hold_states(reads, order_id, end.head, end.result_block, self._apply_envelope(fields, binding)),
-                result_fields)
+                result_fields, end.head)
 
     def _report(self, row: Optional[result_report.Row], order_id: int, code: Optional[int]) -> Dict[str, Any]:
         """The result's fields of its end's row (result_report): "report", the
@@ -1842,8 +1913,12 @@ class EthernityCloudRunner:
         order is approved (approve_task), or, where its end lies too near to
         run (APPROVAL_MARGIN_SECONDS past its start time-out), rejected and
         its request cancelled (NoNodeError); a PROCESSING or ended order's
-        result is read (get_result_from_order). The call holds the runner's
-        lock and is its run in progress, as attach_session() is. ValueError
+        result is read (get_result_from_order) and answered, and kept as no
+        result of the runner's (get_result() answers None). The call holds
+        the runner's lock and is its run in progress, as attach_session() is;
+        once its refusals have passed it begins as a run does (_begin_run),
+        and one that raises after that leaves the status ERROR with the
+        error's text as the last error (_raised_past_start). ValueError
         for neither or both ids and for an order or a request of another
         wallet; RuntimeError (NOT_CONNECTED) on a runner without a protocol
         contract; RequestError for a request canceled already;
@@ -1857,10 +1932,14 @@ class EthernityCloudRunner:
             self._await_closed_run("attach_task()")
             if self._run is not None:
                 raise RuntimeError("A task is already running.")
-            with self._submission():
+            self._begin_run()
+            with self._submission() as run:
                 self.running = True
                 try:
                     return self._attached(order_id, request_id)
+                except BaseException as error:
+                    self._raised_past_start(run, error)
+                    raise
                 finally:
                     self.running = bool(self._sessions)
 
@@ -2101,22 +2180,31 @@ class EthernityCloudRunner:
         through (`id_reads`): a call of it that reverts with the contract's
         reason at a block not below a head they read is the contract's
         answer and ends the read (chain_reads.ReadReverted). A node's error
-        answer is told with the read it met (chain_reads.NodeError).
+        answer is told with the read it met (chain_reads.NodeError) at INFO,
+        every other failed read at DEBUG; reads of the call that fail for
+        READS_FAILING_SECONDS with none answering between are told once at
+        WARNING, and once more when a read answers (_FailedReads).
         errors.RunEndedError once the run has ended."""
+        failed = _FailedReads(self.logger, self._clock, "the wait")
         while True:
             if self._ended_run():
                 raise RunEndedError(RUN_ENDED)
             try:
-                return read()
+                answer = read()
             except RunEndedError:
                 raise
             except NodeError as error:
                 self.logger.info(f"{error}; it is made again in {CHAIN_POLL_SECONDS} s.")
+                failed.failed(error)
             except Exception as error:
                 reverted = None if id_reads is None else id_reads.reverted(error)
                 if reverted is not None:
                     raise reverted from error
                 self.logger.debug(f"A read of the wait failed ({provider_message(error)}); it is made again")
+                failed.failed(error)
+            else:
+                failed.answered()
+                return answer
             self._clock.sleep(CHAIN_POLL_SECONDS)
 
     def _request_failed(self, text: str, call: str) -> RequestError:
@@ -2825,11 +2913,8 @@ class EthernityCloudRunner:
         # wallet memo name the enclave of the last run.
         self.securelock_enclave = securelock_enclave
         self.securelock_version = securelock_version
-        self.status = ECStatus.RUNNING
-        self.last_error = None
-        self.result = None
+        self._begin_run()
         self.running = True
-        self.processed_events = []
         self._populate_event_queue()
         run = _Run(self.contract)
         self._run = run
@@ -2861,7 +2946,8 @@ class EthernityCloudRunner:
         the run() this thread works for: its transactions go through that
         run's contract (_sender), and once close() has ended the run the
         thread sends nothing, tries nothing again, and leaves the runner's
-        status, error and running flag as close() set them. When the call
+        status (ERROR where close() found the thread still at work, else
+        SUCCESS), error and running flag as close() set them. When the call
         is over the thread works for no run."""
         self._calling.run = run
         attempt = 0
@@ -2877,9 +2963,7 @@ class EthernityCloudRunner:
                     attempt += 1
                     fault = str(e)
                     if attempt > getattr(self, "max_retries", 2):
-                        self.progress = ECEvent.FINISHED
-                        self.status = ECStatus.ERROR
-                        self.last_error = f"Failed on the operator side after {attempt} attempt(s): {e}"
+                        self._ended(f"Failed on the operator side after {attempt} attempt(s): {e}")
                         self.logger.error(self.last_error)
                         return
                     delay = getattr(self, "retry_delay", 30)
@@ -2895,12 +2979,10 @@ class EthernityCloudRunner:
                     if self._ended_run():
                         self.logger.info(f"The run close() ended has left its thread: {e}")
                         return
-                    note = self._open_request_note(run, e)
-                    self.progress = ECEvent.FINISHED
-                    self.status = ECStatus.ERROR
-                    self.last_error = str(e) + note
+                    error = str(e) + self._open_request_note(run, e)
                     if fault is not None and isinstance(e, request_terms.TermsRefused):
-                        self.last_error = f"{fault} {RESENT_UNCOVERED} ({e})"
+                        error = f"{fault} {RESENT_UNCOVERED} ({e})"
+                    self._ended(error)
                     self.logger.error(f"Error: {self.last_error}")
                     return
         finally:
@@ -2919,7 +3001,7 @@ class EthernityCloudRunner:
         if (run.request_id is None or isinstance(error, RequestError)
                 or self.progress not in (ECEvent.INIT, ECEvent.CREATED, ECEvent.ORDER_PLACED)):
             return ""
-        return f" Request {run.request_id} holds its escrow: {RECOVER}"
+        return OPEN_REQUEST.format(id=run.request_id)
 
     def _finish(self, completed: str) -> None:
         """The FINISHED event: SUCCESS when the enclave's task code is 0. A
@@ -2927,26 +3009,36 @@ class EthernityCloudRunner:
         checksum mismatch, ...): ERROR, with last_error naming the code and the
         result kept, since its value carries the enclave's error report. A
         result whose row is terminated (task code 43) is told as its data
-        owner's termination (_terminated_end)."""
-        self.progress = ECEvent.FINISHED
+        owner's termination (_terminated_end). The end's sentence is made
+        first, its reads among them; then last_error, the status and the
+        progress FINISHED are set, in that order."""
         result = self.result or {}
         if result.get("success"):
             self.status = ECStatus.SUCCESS
+            self.progress = ECEvent.FINISHED
             self.logger.info(completed)
             return
-        self.status = ECStatus.ERROR
         if result.get("ended") is not None:
-            self.last_error = f"Order {result.get('order_id')} ended without a result: {result['ended']}."
+            error = f"Order {result.get('order_id')} ended without a result: {result['ended']}."
         elif result.get("result_reading") is not None:
-            self.last_error = (f"The stored result of order {result.get('order_id')} fails its test "
-                               f"{result['result_reading']}: it is not the enclave's result of this order.")
+            error = (f"The stored result of order {result.get('order_id')} fails its test "
+                     f"{result['result_reading']}: it is not the enclave's result of this order.")
         elif (result.get("report") or {}).get("row") == "terminated":
-            self.last_error = self._terminated_end(result.get("order_id"))
+            error = self._terminated_end(result.get("order_id"))
         else:
-            self.last_error = (
-                f"The task failed in the enclave with {result.get('result_task_code')} "
-                f"({result.get('result_task_code_int')}); the result holds its error report.")
-        self.logger.error(self.last_error)
+            error = (f"The task failed in the enclave with {result.get('result_task_code')} "
+                     f"({result.get('result_task_code_int')}); the result holds its error report.")
+        self._ended(error)
+        self.logger.error(error)
+
+    def _ended(self, error: str) -> None:
+        """The end of a run that failed with `error`: last_error, then the
+        status ERROR, then the progress FINISHED, so that a reader of
+        get_state() who follows the progress reads the end's status with
+        it."""
+        self.last_error = error
+        self.status = ECStatus.ERROR
+        self.progress = ECEvent.FINISHED
 
     def _terminated_end(self, order_id: int) -> str:
         """TERMINATED_END of order `order_id`, with the hours billed the
@@ -3099,6 +3191,14 @@ class EthernityCloudRunner:
         (request_terms.TermsRefused) where relays_per_hour x the hours of the
         settings, the rows the request buys in each direction, is below
         SESSION_ROWS_LEAST.
+        Once its refusals have passed the call begins as a run does
+        (_begin_run), and keeps no result as the runner's (get_result()
+        answers None). An error of the wait for a node or of the approval
+        that names no request (a RequestError does) is raised as a
+        RequestError of the request, its text the error's and OPEN_REQUEST,
+        the error its cause; an error before the add is raised as it is. A
+        call that raises once it has begun leaves the status ERROR with the
+        error's text as the last error (_raised_past_start).
         Synchronous by design -- the session handle is the async surface.
 
         The whole call holds the runner's lock and is the runner's run in
@@ -3141,7 +3241,7 @@ class EthernityCloudRunner:
             self.input_data = None
             self._fault = None
             self.resources = resources
-            self.status = ECStatus.RUNNING
+            self._begin_run()
             with self._submission() as run:
                 # get_enclave_details() and the waits of the submission below
                 # go on only while is_running() holds.
@@ -3156,10 +3256,16 @@ class EthernityCloudRunner:
                             raise ValueError("Unable to create a DO request")
                     finally:
                         self._session_request = False
-                    if not self.check_order_for_task():
-                        raise ValueError("Could not find any available operator matching this task request.")
-                    if not self.approve_task():
-                        raise ValueError("Task approval failed.")
+                    try:
+                        if not self.check_order_for_task():
+                            raise ValueError("Could not find any available operator matching this task request.")
+                        if not self.approve_task():
+                            raise ValueError("Task approval failed.")
+                    except (RequestError, RunEndedError):
+                        raise
+                    except Exception as error:
+                        raise RequestError(str(error) + OPEN_REQUEST.format(id=run.request_id), run.request_id,
+                                           None if self.order_id < 0 else self.order_id) from error
                     self.logger.info(f"Session order {self.order_id} is processing")
                     session = EthernityCloudSession(
                         self, self.order_id, keys=self.request_keys, request=self._request_fields(),
@@ -3168,9 +3274,10 @@ class EthernityCloudRunner:
                         securelock=self.securelock_enclave)
                     self.logger.warning(CLOSED_PAID.format(hours=session.duration_hours, order=self.order_id))
                     self._hold_session(run, session)
-                except BaseException:
+                except BaseException as error:
                     # The flag stays set for the handles the runner holds,
                     # and as close() left it when close() ended this call.
+                    self._raised_past_start(run, error)
                     if self._run is run:
                         self.running = bool(self._sessions)
                     raise
@@ -3683,7 +3790,10 @@ class EthernityCloudRunner:
         two block times; one still at work then is waited for again, for up
         to RUN_END_WAIT_SECONDS, by the next connect(), run(), run_session(),
         attach_session(), set_network() or set_private_key(), which raises
-        RuntimeError while the thread has not ended (_await_closed_run)."""
+        RuntimeError while the thread has not ended (_await_closed_run). The
+        status close() leaves is ERROR where the thread was still at work
+        after its two block times, else SUCCESS; last_error is left as it
+        is."""
         self.running = False
         with self._change_lock:
             with self._handles_lock:
@@ -3723,12 +3833,14 @@ class EthernityCloudRunner:
                         provider.ws.close()
                 except Exception:
                     pass
+        stuck = False
         if self.task_thread and self.task_thread.is_alive():
             self.logger.info("Stopping task thread...")
             self.task_thread.join(timeout=self.block_time * 2)
             if self.task_thread.is_alive():
                 self.logger.error("Task thread did not terminate; potential stuck loop.")
                 self.status = ECStatus.ERROR
+                stuck = True
         with self.event_queue.mutex:
             self.event_queue.queue.clear()
         self.event_queue = Queue()
@@ -3737,5 +3849,6 @@ class EthernityCloudRunner:
         self.result = None
         self.task_thread = None
         self.ipfs_client = None
-        self.status = ECStatus.SUCCESS
+        if not stuck:
+            self.status = ECStatus.SUCCESS
         self.logger.info("Runner resources closed successfully")

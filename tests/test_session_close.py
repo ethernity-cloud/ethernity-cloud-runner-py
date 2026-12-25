@@ -1,7 +1,10 @@
 """A session's ends on EthernityCloudSession: close() writes the close row
 through the handle's sender, or terminates the order where no place is left
 for it, and says what the order is paid for; terminate() says what a
-termination pays and terminates the order; a program that ended before its
+termination pays, how long an open input has been on its way (from the later
+of its row's block and the start plus the run's allowance) and terminates
+the order, and returns for a session that never started with a summary that
+says so; a program that ended before its
 session opened ends wait_output and terminates the order; the result is read
 with the keys of the session's request, and its summary holds the result's
 members, the output rows it counts with their head and time, the inputs no
@@ -13,13 +16,14 @@ import json
 
 import pytest
 
-from chain_standin import parameter_set
+from chain_standin import Approvals, parameter_set
 from ethernity_cloud_runner_py.key_sets import KeySet
 from ethernity_cloud_runner_py.runner import EXPIRY_OFF, OUTPUT_COVER, TERMINATED, RequestError
 from ethernity_cloud_runner_py.session import (CLOSED_PAID, COUNTED, ON_ITS_WAY, PROGRAM_ENDED_TEXT, SessionError,
                                                TERMINATE_PAYS)
 from ethernity_cloud_runner_py.session_rows import close_row, fold_head
 from result_standin import stored_of
+from runner_world import ADDRESSES
 from session_world import NO_INPUT_ACK, input_rows, logged_rows, session_world, texts
 from suite2_reference import hexbytes, spec
 
@@ -85,6 +89,7 @@ def test_a_session_of_two_exchanges_and_its_close_the_close_row_the_hours_and_th
     assert (summary["outputs_counted"], summary["output_head"], summary["unanswered"], summary["fold_matches"]) == (
         2, head.hex(), [], True)
     assert isinstance(summary["landed_at"], int) and summary["result_states"] == []
+    assert summary["session_started"] is True
     assert json.loads(json.dumps(summary)) == summary
     assert w.session not in w.runner._sessions
     assert not [m for m in texts(w).split("\n") if "posted a cover" in m]
@@ -130,9 +135,26 @@ def test_a_session_that_uses_its_rows_up_is_terminated_by_its_close_and_its_resu
     assert COUNTED.format(n=1) in texts(w)
 
 
+def _on_its_way(w):
+    """The lines of ON_ITS_WAY the runner told."""
+    return [m for m in texts(w).split("\n") if m.startswith("Message ")]
+
+
+def _seconds(w, read_at, allowance):
+    """(the seconds input row 0 has been on its way at `read_at`, counted from the later of its row's block time
+    and the session's start time plus `allowance`, 0 before it; whether its row landed after the start's time
+    plus the allowance)."""
+    landed = w.chain.blocks[w.session.input_rows[0].block]["timestamp"]
+    reference = w.pox.orders[w.order_id]["started_at"] + allowance
+    return max(0, read_at - max(landed, reference)), landed > reference
+
+
 @pytest.mark.parametrize("matching", [True, False])
 def test_terminate_of_a_session_with_an_input_open_says_what_it_pays_and_how_long_the_message_is_on_its_way(
         monkeypatch, matching):
+    """With the parameter set in force (an input limit of 90 s, an allowance of 0) the seconds count from the
+    input row's block; with none, the entry's allowance of 600 s from the start is not past at the read, and
+    they are 0."""
     w = _closing(monkeypatch, matching=matching)
     if matching:
         values = list(parameter_set(0, 104_857_600))
@@ -141,20 +163,83 @@ def test_terminate_of_a_session_with_an_input_open_says_what_it_pays_and_how_lon
         w.mine()
     handle = w.session.send_input("open")
     w.mine(20)
+    read_at = w.chain.blocks[-1]["timestamp"]
     w.posts(when=lambda o: o.get("terminated_at"), code=43, text="")
     summary = w.session.terminate()
     told = texts(w)
     assert TERMINATE_PAYS in told
-    limit = 90 if matching else w.runner.network_config.INPUT_LIMIT[0]
-    on_its_way = [m for m in told.split("\n") if m.startswith("Message 0 has been on its way for ")]
-    assert len(on_its_way) == 1 and on_its_way[0].endswith(
-        f" s. Cancelled after {limit} s you pay up to the last answer alone; cancelled now, up to now.")
+    entry = w.runner.network_config
+    limit, allowance = (90, 0) if matching else (entry.INPUT_LIMIT[0], entry.RUN_ALLOWANCE[0])
+    assert allowance == (0 if matching else 600)
+    seconds, after = _seconds(w, read_at, allowance)
+    assert (seconds > 0, after) == ((True, True) if matching else (False, False))
+    assert _on_its_way(w) == [ON_ITS_WAY.format(position=0, seconds=seconds, limit=limit)]
+    assert _on_its_way(w)[0] == (f"Message 0 has been on its way for {seconds} s. Cancelled after {limit} s you "
+                                 "pay up to the last answer alone; cancelled now, up to now.")
     assert w.order_model().get("terminated_at")
-    assert summary["unanswered"] == [handle]
+    assert summary["unanswered"] == [handle] and summary["session_started"] is True
     assert COUNTED.format(n=0) in told
-    assert ON_ITS_WAY.format(position=0, seconds=25, limit=limit) == (
-        f"Message 0 has been on its way for 25 s. Cancelled after {limit} s you pay up to the last answer alone; "
-        "cancelled now, up to now.")
+
+
+@pytest.mark.parametrize("allowance, before, after, reference", [
+    (10, 30, 20, "the row's block"), (100, 0, 150, "the start and the allowance"),
+    (1000, 0, 20, "not past")])
+def test_terminate_counts_an_open_input_from_the_later_of_its_row_and_the_start_plus_the_allowance(
+        monkeypatch, allowance, before, after, reference):
+    """The parameter set in force at the approval holds an input limit of 300 s and the allowance; the input is
+    sent `before` s after the start and terminated `after` s later."""
+    w = _closing(monkeypatch)
+    values = list(parameter_set(0, 104_857_600))
+    values[34], values[35], values[36] = 300, 3, allowance
+    w.matching.sets = [tuple(values)]
+    w.mine(before)
+    w.session.send_input("open")
+    w.mine(after)
+    read_at = w.chain.blocks[-1]["timestamp"]
+    w.session.terminate(wait=False)
+    seconds, landed_after = _seconds(w, read_at, allowance)
+    landed = w.chain.blocks[w.session.input_rows[0].block]["timestamp"]
+    started = w.pox.orders[w.order_id]["started_at"]
+    expected = {"the row's block": read_at - landed, "the start and the allowance": read_at - (started + allowance),
+                "not past": 0}[reference]
+    assert seconds == expected and landed_after is (reference == "the row's block")
+    assert (expected > 0) is (reference != "not past")
+    assert _on_its_way(w) == [ON_ITS_WAY.format(position=0, seconds=expected, limit=300)]
+
+
+def test_with_no_parameter_set_in_force_at_the_approval_the_allowance_and_the_limit_are_the_entrys(monkeypatch):
+    """The one parameter set takes effect after the order's approval: the entry's input limit of 120 s and
+    allowance of 600 s count, the start plus the allowance is not past, and the seconds are 0."""
+    w = _closing(monkeypatch)
+    values = list(parameter_set(w.session.approved_at + 1, 104_857_600))
+    values[34], values[36] = 300, 0
+    w.matching.sets = [tuple(values)]
+    w.mine()
+    w.session.send_input("open")
+    w.mine(20)
+    read_at = w.chain.blocks[-1]["timestamp"]
+    w.session.terminate(wait=False)
+    entry = w.runner.network_config
+    assert (entry.INPUT_LIMIT[0], entry.RUN_ALLOWANCE[0]) == (120, 600)
+    assert _seconds(w, read_at, 600) == (0, False)
+    assert _on_its_way(w) == [ON_ITS_WAY.format(position=0, seconds=0, limit=120)]
+
+
+def test_terminate_of_a_session_that_never_started_returns_a_summary_that_says_so(monkeypatch):
+    """The order is approved and no node starts its session: terminate(wait=True) sends the termination, the
+    order ends past its start deadline (the runner expires it), and the call returns the summary."""
+    sr = spec("session-rows.json")
+    w = session_world(monkeypatch, sr, spec("capability-record.json")["trustedzoneKey"]["publicKeyPem"])
+    w.chain.deploy(ADDRESSES["approvals"], Approvals())
+    w.mine()
+    summary = w.session.terminate()
+    order = w.pox.orders[w.order_id]
+    assert order.get("terminated_at") and not order.get("started_at")
+    assert (order["status"], order["outcome"]) == (3, 3)
+    assert summary["session_started"] is False and (summary["unanswered"], summary["fold_matches"]) == ([], None)
+    assert (summary["ended"], summary["outcome"], summary["result_task_code_int"]) == ("it expired", 3, None)
+    assert json.loads(json.dumps(summary)) == summary
+    assert w.session not in w.runner._sessions
 
 
 @pytest.mark.parametrize("terminates", [True, False])
