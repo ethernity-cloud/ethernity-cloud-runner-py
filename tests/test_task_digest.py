@@ -2,7 +2,11 @@
 SPEC_COMMIT: the seven labels of the digests and of their keys (labels.list
 16 to 22), the two digest keys of the vectors' client challenge, each whole
 (its info, its PRK and its key), and each of vectors.digests whole: the
-message the module makes and its digest under the key the vector names."""
+message the module makes and its digest under the key the vector names.
+Then text_is_field2 over vectors.digests[3] to [6]: each result's text held
+to its digest under the result digest key with the vector's head."""
+import hashlib
+
 import pytest
 
 from ethernity_cloud_runner_py import proof_tags, task_digest
@@ -120,3 +124,61 @@ def test_a_rows_digest_is_over_the_head_its_label_its_position_or_seq_and_the_pl
     assert task_digest.input_row_digest(key, order, 5, b"question") == proof_tags.tag(key, given)
     assert task_digest.output_row_digest(key, order, 3, b"answer") != task_digest.output_row_digest(key, order, 4,
                                                                                                     b"answer")
+
+
+def _results():
+    """(the result digest key of the vectors, vectors.digests[3] to [6]: the results' digests)."""
+    vectors = _vectors()
+    results = vectors["digests"][3:7]
+    assert [vector["label"] for vector in results] == [task_digest.RESULT_DIGEST_LABEL] * 4
+    return hexbytes(vectors["resultDigestKey"]["key"]), results
+
+
+def _head(vector):
+    return vector["chainId"], vector["pox"], vector["orderId"], vector["taskWallet"]
+
+
+def test_text_is_field2_holds_each_result_of_the_vectors_to_its_digest_with_the_key_in_each_form():
+    key, results = _results()
+    for vector in results:
+        plaintext = vector["plaintext"]
+        for text in (plaintext, plaintext.encode("utf-8")):
+            for given in (key, key.hex(), "0x" + key.hex(), key.hex().upper()):
+                assert task_digest.text_is_field2(text, vector["digest"], given, *_head(vector)), vector["name"]
+
+
+def test_text_is_field2_answers_false_for_another_text_order_or_form_and_for_a_texts_sha256():
+    key, results = _results()
+    by_name = {vector["name"]: vector for vector in results}
+    seven, eight = by_name["result-order-7"], by_name["result-order-8"]
+    assert seven["plaintext"] == eight["plaintext"]
+    assert not task_digest.text_is_field2(seven["plaintext"], eight["digest"], key, *_head(seven))
+    assert not task_digest.text_is_field2(eight["plaintext"], seven["digest"], key, *_head(eight))
+    for vector in results:
+        head = _head(vector)
+        plaintext = vector["plaintext"]
+        sha256 = hashlib.sha256(plaintext.encode("utf-8")).hexdigest()
+        assert not task_digest.text_is_field2(plaintext, sha256, key, *head), vector["name"]
+        assert not task_digest.text_is_field2(plaintext, vector["digest"].upper(), key, *head), vector["name"]
+        assert not task_digest.text_is_field2(plaintext, "0x" + vector["digest"], key, *head), vector["name"]
+        assert not task_digest.text_is_field2(plaintext + " ", vector["digest"], key, *head), vector["name"]
+        assert not task_digest.text_is_field2(plaintext, vector["digest"], bytes(32), *head), vector["name"]
+
+
+def test_text_is_field2_refuses_a_key_an_address_or_an_id_outside_its_form():
+    key, results = _results()
+    vector = results[0]
+    chain_id, pox, order_id, wallet = _head(vector)
+    for given in (key[:31], key.hex()[:63], "0x" + key.hex() + "00", "zz" * 32, None):
+        with pytest.raises(ValueError):
+            task_digest.text_is_field2(vector["plaintext"], vector["digest"], given, chain_id, pox, order_id, wallet)
+    for address in (pox[2:], pox + "00", "0x" + "g" * 40):
+        with pytest.raises(ValueError):
+            task_digest.text_is_field2(vector["plaintext"], vector["digest"], key, chain_id, address, order_id, wallet)
+        with pytest.raises(ValueError):
+            task_digest.text_is_field2(vector["plaintext"], vector["digest"], key, chain_id, pox, order_id, address)
+    for chain, order in ((-1, order_id), (2 ** 256, order_id), (chain_id, 2 ** 64), (chain_id, True)):
+        with pytest.raises(ValueError):
+            task_digest.text_is_field2(vector["plaintext"], vector["digest"], key, chain, pox, order, wallet)
+    with pytest.raises(TypeError):
+        task_digest.text_is_field2(7, vector["digest"], key, chain_id, pox, order_id, wallet)

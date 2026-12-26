@@ -20,8 +20,12 @@ plaintext's bytes, last; in a string, 64 lower-case hex digits.
   layouts.inputV2), under the order's proof key over the order's head with
   the label ecld-s2-output-digest or ecld-s2-input-digest, the row's position
   or seq (8 bytes, unsigned big-endian) and the plaintext.
+- text_is_field2: whether a text is a result's field 2, for a party that holds
+  the result digest key and the order's public values alone.
 """
+import hmac
 import re
+from typing import Union
 
 from .proof_tags import HASH_BYTES, OrderOf, hkdf_sha256, label_bytes, order_head, tag
 
@@ -36,6 +40,13 @@ INPUT_DIGEST_LABEL = "ecld-s2-input-digest"
 REQUEST_LABELS = {"payload": REQUEST_PAYLOAD_LABEL, "input": REQUEST_INPUT_LABEL}
 # A digest in a string: 64 lower-case hex digits.
 DIGEST_HEX = re.compile(r"[0-9a-f]{64}")
+# A result digest key text_is_field2 takes as text, 64 hex digits with 0x
+# before them or not, and an address it takes, 0x and 40 hex digits; the
+# bounds of a chain id and of an order's id (32 and 8 bytes in a head).
+KEY_HEX = re.compile(r"(?:0x)?([0-9a-fA-F]{64})")
+ADDRESS_HEX = re.compile(r"0x[0-9a-fA-F]{40}")
+CHAIN_ID_BOUND = 2 ** 256
+ORDER_ID_BOUND = 2 ** 64
 
 
 def _digest_key(client_challenge: str, label: str) -> bytes:
@@ -106,3 +117,51 @@ def input_row_digest(key: bytes, order: OrderOf, seq: int, plaintext: bytes) -> 
     """The input row's digest of `plaintext` at `seq` under the order's proof
     key `key` (input_row_digest_message)."""
     return tag(key, input_row_digest_message(order, seq, plaintext))
+
+
+def _key_bytes(key: Union[str, bytes]) -> bytes:
+    if isinstance(key, (bytes, bytearray)) and len(key) == HASH_BYTES:
+        return bytes(key)
+    match = KEY_HEX.fullmatch(key) if isinstance(key, str) else None
+    if match is None:
+        raise ValueError("a result digest key is 64 hex digits, 0x before them or not, or 32 bytes")
+    return bytes.fromhex(match.group(1))
+
+
+def _address(address: str, name: str) -> str:
+    if not isinstance(address, str) or not ADDRESS_HEX.fullmatch(address):
+        raise ValueError(f"{name} is an address, 0x and 40 hex digits, not {address!r}")
+    return address
+
+
+def _number(value: int, bound: int, name: str) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value < bound:
+        raise ValueError(f"{name} is a whole number of 0 to {bound - 1}, not {value!r}")
+    return value
+
+
+def text_is_field2(text: Union[str, bytes], field2: str, result_digest_key: Union[str, bytes], chain_id: int,
+                   pox: str, order_id: int, task_wallet: str) -> bool:
+    """Whether `field2`, 64 lower-case hex digits, is the result's digest of
+    `text` (a string's UTF-8 bytes, or bytes as they stand) under
+    `result_digest_key` (64 hex digits, 0x before them or not, or 32 bytes)
+    with the order's head: the chain id, the PoX, the order's id and the task
+    wallet (sessionOf(orderId)'s, the signer of the stored transaction), each
+    address 0x and 40 hex digits. The 32 bytes are compared in constant time.
+    False for a field 2 of another form; ValueError for a key, an address or
+    an id outside its form, TypeError for a text that is neither a string
+    nor bytes. It needs no runner, no key ring and no chain, and answers the
+    keyed form alone: a fixed text of result-fields.json v6t.field2.fixedTexts
+    is told by its SHA-256, with no key."""
+    key = _key_bytes(result_digest_key)
+    order = OrderOf(_number(chain_id, CHAIN_ID_BOUND, "chain_id"), _address(pox, "pox"),
+                    _number(order_id, ORDER_ID_BOUND, "order_id"), _address(task_wallet, "task_wallet"))
+    if isinstance(text, str):
+        data = text.encode("utf-8")
+    elif isinstance(text, (bytes, bytearray)):
+        data = bytes(text)
+    else:
+        raise TypeError(f"text_is_field2 takes a text as a string or bytes, not {type(text).__name__}")
+    if not isinstance(field2, str) or not DIGEST_HEX.fullmatch(field2):
+        return False
+    return hmac.compare_digest(result_digest(key, order, data), bytes.fromhex(field2))

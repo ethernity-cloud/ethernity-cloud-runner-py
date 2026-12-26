@@ -1004,6 +1004,19 @@ class EthernityCloudRunner:
         as it reads an entry. result_keys.KeyStoreError where none is kept
         or it does not open."""
         return self.key_ring.export(challenge_cid)
+    def export_result_digest_key(self, challenge_cid: str) -> str:
+        """The result digest key of the request whose challenge CID is
+        `challenge_cid`, 64 lower-case hex digits: task_digest.result_digest_key
+        of the client challenge of the keys the key ring keeps under that CID
+        (result_keys.KeyRing.kept). A customer gives it, with a result's text,
+        to a party that is to hold the text to field 2 with the order's public
+        values (task_digest.text_is_field2). Neither digest key gives the
+        other, the proof key or the client challenge, and no call gives the
+        request digest key. Nothing of the chain is read.
+        result_keys.KeyStoreError where none is kept or the entry does not
+        open, ValueError for a text that is no challenge CID, RuntimeError on
+        a runner without a key (key_ring)."""
+        return task_digest.result_digest_key(self.key_ring.kept(challenge_cid).client_challenge).hex()
     def _request_seal(self, kind: int, challenge_digest: Optional[bytes]) -> SealOf:
         """What an object of the request being made is sealed for: `kind`,
         the trustedzone's key set the gate took (trustedzone_key_set), the

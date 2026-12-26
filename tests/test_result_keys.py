@@ -7,12 +7,16 @@ wallets, the entry's key, the sealed entry and the not-sealed one. Then each
 byte of the entry changed, another name, another wallet, signers that sign
 differently, refuse or give another length or account, entries exchanged,
 a wallet that signs differently than its entries were written with, the
-entry the other runner writes and an exported one, the flush of file and
-folder, and a run whose wallet signs differently: no request sent."""
+entry the other runner writes and an exported one, the result digest key a
+runner exports of a kept request (pox-smart-contract-litvm
+spec/proof-tags.json vectors.resultDigestKey at SPEC_COMMIT), the flush of
+file and folder, and a run whose wallet signs differently: no request
+sent."""
 import hashlib
 import itertools
 import json
 import os
+import re
 import stat
 import sys
 from pathlib import Path
@@ -35,6 +39,7 @@ from ethernity_cloud_runner_py.runner import EthernityCloudRunner
 from ethernity_cloud_runner_py.suite2_kem import KEM, XWING_PUBLIC_KEY_BYTES
 
 import test_request_flow as flow
+from suite2_reference import hexbytes, spec
 
 VECTORS = json.loads((Path(__file__).resolve().parent / "vectors" / "result-key-file.json").read_text("utf-8"))
 CID = cidv1_raw(b"a stored challenge line")
@@ -295,6 +300,29 @@ def test_the_entry_the_other_runner_writes_and_an_exported_one_are_read(tmp_path
     assert _ring(tmp_path / "elsewhere").find(e["cid"]) == keys
     with pytest.raises(KeyStoreError):
         ring.export(CID)
+
+
+def test_export_result_digest_key_gives_the_result_digest_key_of_the_kept_challenge_and_no_other_key(tmp_path):
+    """proof-tags.json vectors.proofKey.challenge kept under a CID: the runner exports vectors.resultDigestKey.key,
+    and neither vectors.requestDigestKey.key nor vectors.proofKey.proofKey; the key ring's errors as
+    export_result_key raises them."""
+    vectors = spec("proof-tags.json")["vectors"]
+    runner = EthernityCloudRunner("BLOXBERG", "TESTNET")
+    with pytest.raises(RuntimeError):
+        runner.export_result_digest_key(CID)
+    runner.set_private_key("0x" + "11" * 32)
+    runner.set_key_store(FileKeyStore(str(tmp_path / "kept")))
+    runner.key_ring.keep(CID, RequestKeys(vectors["proofKey"]["challenge"], new_request_keys().result_key_seed))
+    exported = runner.export_result_digest_key(CID)
+    assert re.fullmatch(r"[0-9a-f]{64}", exported)
+    assert bytes.fromhex(exported) == hexbytes(vectors["resultDigestKey"]["key"])
+    assert bytes.fromhex(exported) not in (hexbytes(vectors["requestDigestKey"]["key"]),
+                                           hexbytes(vectors["proofKey"]["proofKey"]))
+    with pytest.raises(KeyStoreError) as refused:
+        runner.export_result_digest_key(OTHER)
+    assert str(refused.value) == f"{tmp_path / 'kept'} holds no keys of the request of {OTHER}."
+    with pytest.raises(ValueError):
+        runner.export_result_digest_key("not a challenge cid")
 
 
 def test_export_result_key_gives_the_not_sealed_text_a_store_gives_back_as_the_keys(tmp_path):

@@ -280,12 +280,19 @@ class KeyRing:
             raise KeyStoreError(str(refused)) from refused
         return RequestKeys(opened.client_challenge, opened.result_key_seed)
 
+    def kept(self, challenge_cid: str) -> RequestKeys:
+        """The keys kept under `challenge_cid` (find). KeyStoreError where
+        none is kept or the entry does not open; ValueError for a text that
+        is no challenge CID."""
+        keys = self.find(challenge_cid)
+        if keys is None:
+            raise KeyStoreError(f"{self.store.location()} holds no keys of the request of {challenge_cid}.")
+        return keys
+
     def export(self, challenge_cid: str) -> str:
         """The not-sealed text of the entry kept under `challenge_cid`, for a
         copy the customer keeps where it chooses; any store of either runner
         reads it as it reads an entry. KeyStoreError where none is kept or
-        it does not open."""
-        keys = self.find(challenge_cid)
-        if keys is None:
-            raise KeyStoreError(f"{self.store.location()} holds no keys of the request of {challenge_cid}.")
+        it does not open (kept)."""
+        keys = self.kept(challenge_cid)
         return entry_seal.plain_entry(self.account, keys.client_challenge, keys.result_key_seed)

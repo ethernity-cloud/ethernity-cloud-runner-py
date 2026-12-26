@@ -17,6 +17,7 @@ from web3 import Web3
 import ethernity_cloud_runner_py.ipfs as ipfs_module
 import test_request_flow as flow
 from chain_standin import node_result
+from ethernity_cloud_runner_py import task_digest
 from ethernity_cloud_runner_py.ipfs import ETHERNITY_GATEWAY, PUBLIC_GATEWAY, IPFSClient, unixfs_cid
 from ethernity_cloud_runner_py.result_keys import new_request_keys
 from ethernity_cloud_runner_py.result_report import NO_RESULT_KEY_TEXT
@@ -237,9 +238,9 @@ def test_the_keys_of_another_processs_request_are_the_key_stores(monkeypatch):
     assert read["value"] == "Hello, World!" and read["input_transaction_hash"] == "0x" + "a1" * 32
 
 
-def test_a_run_reads_its_orders_result(monkeypatch):
-    """The whole run: the request, the node's order and its approval, then the result its node posts once
-    the order is PROCESSING."""
+def _a_run(monkeypatch):
+    """(world, the run's state, [(the CID of result.txt, the stored result)]): the whole run, the request, the
+    node's order and its approval, then the result its node posts once the order is PROCESSING."""
     w = flow._world(monkeypatch)
     del w.runner.process_task
     endpoints = install(monkeypatch, ipfs_module)
@@ -251,13 +252,34 @@ def test_a_run_reads_its_orders_result(monkeypatch):
         if w.pox.orders and w.pox.orders[0]["status"] == 1 and not posted and w.runner.request_keys:
             stored, result_txt, cid = stored_of(w.runner.request_keys, 0, CHAIN, POX, text="hello")
             endpoints.served["http://kubo.invalid:5001/api/v0"] = {cid: (200, result_txt)}
-            posted.append(cid)
+            posted.append((cid, stored))
             node_result(w.chain, POX, NODE, 0, stored, task_wallet=WALLET)
 
     w.clock.waits.append(post)
-    state = flow._run(w)
+    return w, flow._run(w), posted
+
+
+def test_a_run_reads_its_orders_result(monkeypatch):
+    """The whole run: the request, the node's order and its approval, then the result its node posts once
+    the order is PROCESSING."""
+    w, state, posted = _a_run(monkeypatch)
     assert state["status"] == "SUCCESS" and w.runner.get_result()["value"] == "hello"
-    assert w.runner.get_result()["result_hash"] == posted[0]
+    assert w.runner.get_result()["result_hash"] == posted[0][0]
+
+
+def test_the_result_digest_key_a_runner_exports_holds_the_runs_text_to_field_2_with_the_orders_public_values(
+        monkeypatch):
+    """The key export_result_digest_key gives for the run's request, the order's chain id, PoX and id, and the
+    task wallet the signer of the stored transaction: the value is field 2's text, and another text is not."""
+    w, state, posted = _a_run(monkeypatch)
+    value = w.runner.get_result()["value"]
+    assert state["status"] == "SUCCESS" and value == "hello"
+    read = read_stored(posted[0][1], 0)
+    key = w.runner.export_result_digest_key(w.runner.challenge_ipfs_hash)
+    field2 = read.result.split(":")[2]
+    assert task_digest.text_is_field2(value, field2, key, CHAIN, POX, 0, read.signer)
+    assert not task_digest.text_is_field2("hello!", field2, key, CHAIN, POX, 0, read.signer)
+    assert not task_digest.text_is_field2(value, field2, key, CHAIN, POX, 1, read.signer)
 
 
 def test_one_round_asks_each_endpoint_once_in_its_order_and_holds_the_bytes_to_the_cid(monkeypatch):
