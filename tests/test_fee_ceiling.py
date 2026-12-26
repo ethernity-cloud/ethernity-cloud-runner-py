@@ -710,7 +710,8 @@ def test_a_refused_rejection_ends_the_run_with_the_refusal_and_names_the_request
 
     w.pox.place = placed_with_a_long_start
     state = flow._run(w)
-    assert state["last_error"] == REFUSED_AT_426 + " Request 0 holds its escrow: " + runner_module.RECOVER
+    assert state["last_error"] == REFUSED_AT_426 + " Request 0 holds its escrow: " + runner_module.RECOVER_TASK
+    assert "attach_session" not in state["last_error"]
     assert flow._sends(w) == ["addDORequestV2"] and w.pox.orders[0]["status"] == 0
 
 
@@ -724,7 +725,7 @@ def test_a_refused_cancel_ends_the_run_with_the_refusal_and_names_the_request(mo
 
     w.clock.waits.append(fee_rises)
     state = flow._run(w)
-    assert state["last_error"] == REFUSED_AT_426 + " Request 0 holds its escrow: " + runner_module.RECOVER
+    assert state["last_error"] == REFUSED_AT_426 + " Request 0 holds its escrow: " + runner_module.RECOVER_TASK
     assert w.pox.requests[0]["status"] == 0
 
 
@@ -755,6 +756,7 @@ def test_a_session_whose_refused_cancel_ends_its_wait_raises_a_request_error_tha
     with pytest.raises(runner_module.RequestError) as raised:
         w.runner.run_session(flow.RESOURCES, flow.SECURELOCK, "v3", flow.CODE)
     assert str(raised.value) == REFUSED_AT_426 + " Request 0 holds its escrow: " + runner_module.RECOVER
+    assert "attach_task" not in str(raised.value)
     assert (raised.value.do_request_id, raised.value.order_id) == (0, None)
     assert isinstance(raised.value.__cause__, FeeCeilingError) and str(raised.value.__cause__) == REFUSED_AT_426
     assert w.pox.requests[0]["status"] == 0 and flow._sends(w) == ["addDORequestV2"]

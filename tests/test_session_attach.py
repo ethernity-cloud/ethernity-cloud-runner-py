@@ -20,8 +20,9 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from ethernity_cloud_runner_py.chain_reads import ReadReverted
 from ethernity_cloud_runner_py.result_keys import FileKeyStore
 from ethernity_cloud_runner_py.request_terms import REQUEST_BOOKED
-from ethernity_cloud_runner_py.runner import (ENDED_STANDS, ENDED_UNAPPROVED, NOT_APPROVED, RECOVER, TOO_NEAR_BOOKED,
-                                              NoNodeError, RequestError)
+from ethernity_cloud_runner_py.runner import (ENDED_STANDS, ENDED_UNAPPROVED, NOT_APPROVED, OPEN_REQUEST,
+                                              OPEN_TASK_REQUEST, RECOVER, RECOVER_TASK, TOO_NEAR_BOOKED, NoNodeError,
+                                              RequestError)
 from ethernity_cloud_runner_py.session import CLOSE_BILLS, WAITS_FOR_APPROVAL, SessionError
 from runner_world import COMPOSE, SECURELOCK_TREE, TRUSTEDZONE, TRUSTEDZONE_TREE, WALLET
 from session_world import CHALLENGE_CID, gate, input_rows, session_world
@@ -342,6 +343,22 @@ def test_list_sessions_names_a_sessions_request_once_its_order_is_approved_and_r
     w.pox.orders[w.order_id].update(status=1, approved_at=w.chain.blocks[-1]["timestamp"])
     w.mine()
     assert [e["order_id"] for e in w.runner.list_sessions()] == [w.order_id]
+
+
+def test_a_sessions_request_and_a_tasks_request_each_tell_the_call_that_serves_its_order():
+    """RECOVER, a session's request (the RequestError run_session() raises, a session submission close()
+    ended), names attach_session; RECOVER_TASK, a task's request (run()'s last_error), names attach_task."""
+    assert RECOVER == ("on a connected runner of the same network and wallet, runner.cancel_request(id) returns the "
+                       "escrow while no order of the request runs; once a node has placed an order on it, "
+                       "list_requests() names the request with its order and the order's status, "
+                       "attach_session(order_id) approves the order and gives a handle that closes it, and "
+                       "list_sessions() names the order once it is approved and runs.")
+    assert RECOVER_TASK == ("on a connected runner of the same network and wallet, runner.cancel_request(id) returns "
+                            "the escrow while no order of the request runs; once a node has placed an order on it, "
+                            "list_requests() names the request with its order and the order's status, and "
+                            "attach_task(order_id) goes on with the task and answers its result.")
+    assert OPEN_REQUEST.format(id=3) == " Request 3 holds its escrow: " + RECOVER
+    assert OPEN_TASK_REQUEST.format(id=3) == " Request 3 holds its escrow: " + RECOVER_TASK
 
 
 def test_list_sessions_names_the_wallets_session_requests_whose_order_is_processing(monkeypatch, tmp_path):

@@ -46,8 +46,8 @@ from .ipfs import ETHERNITY_GATEWAY, cid_pointer, pointer_cid
 from .key_sets import KeySet
 from .output_seal import OBJECT_KINDS, OUTPUT_OBJECT_MAX_BYTES, read_output_object
 from .proof_tags import OrderOf, proof_key
-from .request_terms import (SET_ALLOWANCE_SECONDS, SET_INPUT_SECONDS, SET_LIMIT_SECONDS, SET_MESSAGE_MAX_BYTES,
-                            set_in_force)
+from .request_terms import (ORDER_PROCESSING, SET_ALLOWANCE_SECONDS, SET_INPUT_SECONDS, SET_LIMIT_SECONDS,
+                            SET_MESSAGE_MAX_BYTES, set_in_force)
 from .runner import CHAIN_POLL_SECONDS, _FailedReads
 from .sends import Send, SendRefused, SendReverted, Sender
 from .session_rows import (close_row, fold_head, input_checksum, input_row, read_input_row, read_output_row,
@@ -120,7 +120,8 @@ CLOSE_AWAITS = ("Order {order} holds no result {seconds} s after its close row. 
 # row that lands and then the result move.
 CLOSE_SO_FAR = ("; at block {block} the reader's settlementOf answers hoursBilled {billed}, the hours to the later of "
                 "the two rows, which each output row that lands and then the result move")
-# What terminate() tells before the termination is sent; and of the lowest
+# What terminate() tells before the termination is sent, of an order it reads
+# PROCESSING and not terminated; and of the lowest
 # input no output answers, on its way for `seconds` of `limit`, the seconds
 # past which it is late at a termination. The seconds count from the later of
 # its input row's block time and the session's start time plus the run's
@@ -849,15 +850,15 @@ class EthernityCloudSession:
             self.read()
             reads += 1
             if self.start_refusal is not None:
-                raise SessionError(f"The session's start fails its {self.start_refusal} test: no input is sent.")
+                raise SessionError(f"The session's start fails its {self.start_refusal} test: nothing was sent.")
             state = self.state
             if self._held():
                 return state
             if state is not None and self.start is None and state.terminated_at:
-                raise SessionError(f"Order {self.order_id} is terminated: no input is sent.", "terminated")
+                raise SessionError(f"Order {self.order_id} is terminated: nothing was sent.", "terminated")
             if state is not None and self.start is None and state.timestamp >= self.start_deadline:
                 raise SessionError(f"Order {self.order_id} has no start at its start deadline "
-                                   f"{self.start_deadline}: no input is sent.")
+                                   f"{self.start_deadline}: nothing was sent.")
 
     def _approval(self) -> None:
         """The order's orderApprovedAt and its start time-out (orderDeclared),
@@ -1241,27 +1242,43 @@ class EthernityCloudSession:
 
     def terminate(self, wait: bool = True) -> Optional[Dict[str, Any]]:
         """Terminates the order (EthernityCloudRunner.terminate_order) once
-        this handle's sends before it have ended, after one read: told first
-        TERMINATE_PAYS and, where the lowest input of the session that no
-        output answers (_open_input) has been on its way for fewer seconds
-        than its limit at a termination, ON_ITS_WAY with those seconds and
-        the limit's, the seconds counted from the later of its row's block
-        time and the session's start time plus the run's allowance, 0 before
-        that time. With `wait` it answers the order's result as the handle
-        sums it up (_summarize), else None; for a session that never
-        started, once the order has ended. Once a summary was answered, a
-        later call answers the same and reads nothing."""
+        this handle's sends before it have ended, after one read. Of an order
+        that read holds PROCESSING and not terminated (_runs_unterminated)
+        it tells first TERMINATE_PAYS and, where the lowest input of the
+        session that no output answers (_open_input) has been on its way for
+        fewer seconds than its limit at a termination, ON_ITS_WAY with those
+        seconds and the limit's, the seconds counted from the later of its
+        row's block time and the session's start time plus the run's
+        allowance, 0 before that time; of any other order it tells neither,
+        and terminate_order's answer or refusal stands. With `wait` it
+        answers the order's result as the handle sums it up (_summarize),
+        else None; for a session that never started, once the order has
+        ended. Once a summary was answered, a later call answers the same and
+        reads nothing."""
         self._require_attached()
         if self._summarized:
             return self._summary if wait else None
         with self._send_lock, self._working():
             self.read()
-            self.runner.logger.warning(TERMINATE_PAYS)
-            held = self._open_input()
-            if held is not None and held[1] < held[2]:
-                self.runner.logger.warning(ON_ITS_WAY.format(position=held[0], seconds=held[1], limit=held[2]))
+            if self._runs_unterminated():
+                self.runner.logger.warning(TERMINATE_PAYS)
+                held = self._open_input()
+                if held is not None and held[1] < held[2]:
+                    self.runner.logger.warning(ON_ITS_WAY.format(position=held[0], seconds=held[1], limit=held[2]))
             self.runner.terminate_order(self.order_id)
         return self._summarize() if wait else None
+
+    def _runs_unterminated(self) -> bool:
+        """Whether the last read that stood holds the order not terminated
+        (orderTerminatedAt) and PROCESSING (getOrderStatus, read at the
+        read's block and made again while it fails); False where no read
+        has stood."""
+        state = self.state
+        if state is None or state.terminated_at:
+            return False
+        status = self.runner._polled(lambda: int(self._reads.call_at(
+            state.block, self._pox.functions.getOrderStatus(self.order_id))))
+        return status == ORDER_PROCESSING
 
     def _termination_seconds(self, block: int) -> tuple:
         """(the seconds of an own input's limit at a termination, the seconds

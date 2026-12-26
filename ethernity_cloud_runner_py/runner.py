@@ -284,10 +284,18 @@ RECOVER = ("on a connected runner of the same network and wallet, runner.cancel_
 RUN_ENDED_REQUEST = " Its DO request {request_id} was sent in transaction {request_hash} and holds its escrow: " + RECOVER
 RUN_ENDED_REQUEST_SENT = (" Its DO request was sent in transaction {request_hash}: once mined, the request holds its "
                           "escrow and its id is the _rowNumber of the transaction's _addDORequestEV event; " + RECOVER)
+# How the escrow of a task's request comes back, where its order goes on
+# through attach_task().
+RECOVER_TASK = ("on a connected runner of the same network and wallet, runner.cancel_request(id) returns the escrow "
+                "while no order of the request runs; once a node has placed an order on it, list_requests() names "
+                "the request with its order and the order's status, and attach_task(order_id) goes on with the task "
+                "and answers its result.")
 # What a failure after a request's add and before its order's approval adds
-# where it names no request itself: run()'s last_error
-# (_open_request_note), and the RequestError run_session() raises.
+# where it names no request itself: the RequestError run_session() raises
+# of a session's request (OPEN_REQUEST), and run()'s last_error of a task's
+# (OPEN_TASK_REQUEST, _open_request_note).
 OPEN_REQUEST = " Request {id} holds its escrow: " + RECOVER
+OPEN_TASK_REQUEST = " Request {id} holds its escrow: " + RECOVER_TASK
 # The message of the RuntimeError of run(), run_session() and attach_session()
 # on a runner without a protocol contract: one never connected, or closed.
 NOT_CONNECTED = ("{call} needs a connected runner: this one holds no protocol contract (it was not connected, or "
@@ -3155,12 +3163,12 @@ class EthernityCloudRunner:
     def _open_request_note(self, run: _Run, error: Exception) -> str:
         """What last_error adds for a failure after the run's add and before
         its order's approval that does not name the request itself (a
-        RequestError does): the request, which holds its escrow, and how it
-        comes back (RECOVER)."""
+        RequestError does): the task's request, which holds its escrow, and
+        how it comes back (OPEN_TASK_REQUEST, RECOVER_TASK)."""
         if (run.request_id is None or isinstance(error, RequestError)
                 or self.progress not in (ECEvent.INIT, ECEvent.CREATED, ECEvent.ORDER_PLACED)):
             return ""
-        return OPEN_REQUEST.format(id=run.request_id)
+        return OPEN_TASK_REQUEST.format(id=run.request_id)
 
     def _finish(self, completed: str) -> None:
         """The FINISHED event: SUCCESS when the enclave's task code is 0. A

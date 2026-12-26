@@ -63,7 +63,7 @@ def test_a_start_of_suite2_starts_refused_leaves_every_row_unused_and_refuses_in
             "of this session is used") in texts(w)
     with pytest.raises(SessionError) as raised:
         w.session.send_input("x")
-    assert str(raised.value) == f"The session's start fails its {refused['expected']['why']} test: no input is sent."
+    assert str(raised.value) == f"The session's start fails its {refused['expected']['why']} test: nothing was sent."
 
 
 def test_a_row_that_fails_its_tag_is_not_used_and_a_row_that_carries_commits_is_used(monkeypatch):

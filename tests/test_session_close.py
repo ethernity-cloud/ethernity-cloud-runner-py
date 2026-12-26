@@ -674,6 +674,52 @@ def test_terminate_of_a_session_that_never_started_returns_a_summary_that_says_s
     assert w.session not in w.runner._sessions
 
 
+def test_terminate_of_an_order_terminated_already_tells_neither_text_and_answers_the_summary(monkeypatch):
+    """An input is open and the data owner's termination has landed before terminate(): it tells neither
+    TERMINATE_PAYS nor ON_ITS_WAY, terminate_order() answers True, and the summary holds task code 43."""
+    w = _closing(monkeypatch)
+    w.session.send_input("open")
+    w.terminate()
+    w.mine()
+    w.posts(when=lambda o: o.get("terminated_at"), code=43, text="")
+    summary = w.session.terminate()
+    assert TERMINATE_PAYS not in texts(w) and _on_its_way(w) == []
+    assert summary["result_task_code_int"] == 43
+    assert [name for name, _ in _sent(w)] == ["addInput"]
+
+
+def test_terminate_of_an_order_that_has_ended_ends_with_the_refusal_and_tells_neither_text(monkeypatch):
+    w = _closing(monkeypatch)
+    w.session.send_input("open")
+    w.result_now(text=JS_SUMMARY)
+    w.mine()
+    with pytest.raises(RequestError) as refused:
+        w.session.terminate()
+    assert str(refused.value) == f"Order {w.order_id} is not running (status 2): nothing was sent."
+    assert TERMINATE_PAYS not in texts(w) and _on_its_way(w) == []
+    assert [name for name, _ in _sent(w)] == ["addInput"]
+
+
+def test_a_close_before_a_start_at_the_start_deadline_sends_nothing_and_says_so(monkeypatch):
+    sr = spec("session-rows.json")
+    w = session_world(monkeypatch, sr, spec("capability-record.json")["trustedzoneKey"]["publicKeyPem"])
+    _later(w, w.session.start_deadline - w.clock.now)
+    with pytest.raises(SessionError) as ended:
+        w.session.close()
+    assert str(ended.value) == (f"Order {w.order_id} has no start at its start deadline {w.session.start_deadline}: "
+                                "nothing was sent.")
+    assert w.chain.sent == [] and input_rows(w) == []
+
+
+def _sent(w):
+    """(function name, its first argument) of each transaction the wallet sent."""
+    sent = []
+    for transaction_hash in dict.fromkeys(w.chain.sent):
+        data = bytes(w.chain.transactions[transaction_hash]["data"])
+        sent.append((w.chain.functions[data[:4]]["name"], int.from_bytes(data[4:36], "big")))
+    return sent
+
+
 @pytest.mark.parametrize("terminates", [True, False])
 def test_a_program_that_ended_before_its_session_opened_ends_wait_output_and_terminates_the_order(monkeypatch,
                                                                                               terminates):
