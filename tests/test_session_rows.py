@@ -6,14 +6,16 @@ over 190 bytes, their fields with their block, their heads; suite2Outputs
 refused), the order's input rows read as the trustedzone reads them
 (suite2Inputs accepted, refused and list), the runner's input row of version
 2 with its checksum and its close rows, and the pointer of a sealed session
-input (suite2Inputs.pointerHoldVectors.runnerPointers)."""
+input (suite2Inputs.pointerHoldVectors.runnerPointers). An output row's bytes
+47 to 78 and an input row's checksum are the output row's and the input row's
+digest under the order's proof key (layouts.outputV2, layouts.inputV2)."""
 import hashlib
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from eth_utils import keccak, to_checksum_address
 
-from ethernity_cloud_runner_py import proof_tags, session_rows
+from ethernity_cloud_runner_py import proof_tags, session_rows, task_digest
 from ethernity_cloud_runner_py.ipfs import cid_pointer, unixfs_cid
 from ethernity_cloud_runner_py.suite2_envelope import KIND_SESSION_INPUT, seal
 from session_world import NO_INPUT_ACK
@@ -92,7 +94,11 @@ def test_every_output_row_of_suite2_session_its_tag_over_190_bytes_its_fields_wi
         assert (read.ack, read.status, read.code, read.block) == (vector["ack"], vector["status"], vector["code"],
                                                                   vector["block"])
         if vector["content"]:
-            assert read.sha256 == hashlib.sha256(vector["content"].encode("utf-8")).digest()
+            assert read.sha256 == task_digest.output_row_digest(key, order, vector["position"],
+                                                                vector["content"].encode("utf-8"))
+            assert read.sha256 != hashlib.sha256(vector["content"].encode("utf-8")).digest()
+        else:
+            assert read.sha256 == bytes(32)
         assert session_rows.read_output_row(row, vector["position"] + 1, key, order).why == "tag"
         assert "0x" + head.hex() == vector["previousHead"]
         head = session_rows.fold_head(head, row)
@@ -149,8 +155,10 @@ def test_the_runners_input_row_of_version_2_its_checksum_and_its_tag_are_suite2_
     sr, _, order, key = _session()
     first = sr["session"]["inputs"][0]
     vector = next(case for case in sr["suite2Inputs"]["accepted"] if case["name"] == "input-v2")
-    checksum = session_rows.input_checksum(first["content"].encode("utf-8"))
-    assert checksum == hexbytes(vector["row"])[17:49]
+    content = first["content"].encode("utf-8")
+    checksum = session_rows.input_checksum(content, 0, key, order)
+    assert checksum == hexbytes(vector["row"])[17:49] == task_digest.input_row_digest(key, order, 0, content)
+    assert hashlib.sha256(content).digest() != checksum
     earlier = hexbytes(first["row"])
     row = session_rows.input_row(0, checksum, earlier[49], earlier[50:82], key, order)
     assert "0x" + row.hex() == vector["row"]
@@ -182,6 +190,21 @@ def test_a_sealed_session_input_is_one_raw_block_up_to_an_envelope_of_262144_byt
         assert cid == case["pointer"]["cid"], case["name"]
         kind, digest = cid_pointer(cid)
         assert (kind, "0x" + digest.hex()) == (case["pointer"]["kind"], case["pointer"]["digest"]), case["name"]
+
+
+def test_the_checksum_of_the_case_of_two_leaves_is_the_runners_input_checksum_of_its_plaintext_at_its_seq():
+    """pointerHoldVectors.cases[2], kind-3-two-leaves: the plaintext of runnerPointers' two-leaves, the input row's
+    digest at the case's seq under the proof key of the file's challenge and the head of its order."""
+    sr, _, order, key = _session()
+    vectors = sr["suite2Inputs"]["pointerHoldVectors"]
+    case = vectors["cases"][2]
+    assert case["name"] == "kind-3-two-leaves"
+    [pointer] = [entry for entry in vectors["runnerPointers"] if entry["name"] == "two-leaves"]
+    plaintext = labelled_bytes("session-rows pointer hold two leaves", pointer["plaintextBytes"])
+    checksum = session_rows.input_checksum(plaintext, case["seq"], key, order)
+    assert "0x" + checksum.hex() == case["checksum"]
+    assert session_rows.input_checksum(plaintext, case["seq"] + 1, key, order) != checksum
+    assert hashlib.sha256(plaintext).digest() != checksum
 
 
 def test_the_figures_of_the_rows_are_the_layouts_of_version_2():

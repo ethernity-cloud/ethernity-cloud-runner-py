@@ -23,9 +23,16 @@ other than those of BEFORE_PROGRAM_CODES; a 62 over one of RUN_TEXTS; a 39
 or a 47 by the text of its limit; then the code's row, by the class where it
 decides. A code without a row (37 among them: no enclave of the release
 signs it, ends[9]) is told by its number.
+
+FIXED_TEXTS is the table of the trustedzone's own ends whose field 2 is the
+SHA-256 of their text (result-fields.json v6t.field2.fixedTexts): row_of
+tells a row by that SHA-256, and result_seal.open_result takes a text of the
+table under its code (is_fixed_text) with that SHA-256 as field 2.
 """
 import hashlib
 from typing import NamedTuple, Optional, Tuple
+
+from .stored_result import field_refusal
 
 REFUNDED = "refunded, less the whole hours the order's rows on the chain prove"
 PAID = "paid"
@@ -52,6 +59,39 @@ INPUT_UNREAD = "CHAIN_UNAVAILABLE: the limit of session input <p> passed while t
 # 1,024, the rows the validators' members read and no more
 # (result-fields.json v6.membersChecks.rowBound, v6.limits.textsRule).
 INPUT_ROW_BOUND = 1024
+# The text of a 47 where a read of the chain no attempt answered (key-set.json
+# readers.trustedzone.ends[4]), and the text the trustedzone signs under code
+# 32 where the challenge holds no result key of the form (challenge-blob.json
+# trustedzone.texts.noResultKey).
+READ_UNANSWERED = "CHAIN_UNAVAILABLE: a read of the chain was not answered by the leave point; the task is not run."
+NO_RESULT_KEY_TEXT = ("CONFIG_ERROR: the challenge of a suite-2 order holds no result key of the form; the task is "
+                      "not run.")
+
+
+class FixedText(NamedTuple):
+    """An entry of result-fields.json v6t.field2.fixedTexts: a task code and
+    the text of an end the trustedzone itself signs under it, or the form of
+    one, whose <p> is the position of a session's input row."""
+    code: int
+    text: Optional[str] = None
+    form: Optional[str] = None
+
+
+# The ends of the trustedzone's own whose field 2 is the SHA-256 of their text
+# (result-fields.json v6t.field2.fixedTexts), in the file's order; every other
+# result's field 2 is its digest under the result digest key
+# (task_digest.result_digest).
+FIXED_TEXTS = (
+    FixedText(62, text=RUN_TEXTS[0]),
+    FixedText(62, text=RUN_TEXTS[1]),
+    FixedText(62, text=RUN_TEXTS[2]),
+    FixedText(39, text=ANSWER_LATE),
+    FixedText(39, form=INPUT_LATE),
+    FixedText(47, text=ANSWER_UNREAD),
+    FixedText(47, form=INPUT_UNREAD),
+    FixedText(47, text=READ_UNANSWERED),
+    FixedText(32, text=NO_RESULT_KEY_TEXT),
+)
 # The codes of a failure of the program or of its request that is paid.
 PROGRAM_CODES = tuple(range(1, 9)) + tuple(range(21, 33)) + (35, 36, 38, 60)
 # The readings of a stored result whose test the validators waive on an
@@ -168,6 +208,24 @@ def limit_text(field2: str, texts: Tuple[str, str], inputs: Optional[int]) -> Op
         if field2 == _sha256(form.replace("<p>", str(position))):
             return "input"
     return None
+
+
+def is_fixed_text(text: str, code: Optional[int]) -> bool:
+    """Whether `text` is the text of an entry of FIXED_TEXTS under `code`, or
+    its form with <p> a plain decimal (stored_result.field_refusal: no
+    leading zero) below INPUT_ROW_BOUND."""
+    for entry in FIXED_TEXTS:
+        if entry.code != code:
+            continue
+        if entry.text is not None:
+            if text == entry.text:
+                return True
+            continue
+        head, tail = entry.form.split("<p>")
+        if (len(text) > len(head) + len(tail) and text.startswith(head) and text.endswith(tail)
+                and field_refusal(text[len(head):len(text) - len(tail)], INPUT_ROW_BOUND - 1) is None):
+            return True
+    return False
 
 
 def row_of(reading: Optional[str], code: Optional[int], sl_class: Optional[int], run, field2: str,

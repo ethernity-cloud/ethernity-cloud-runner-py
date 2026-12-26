@@ -14,7 +14,7 @@ from eth_abi import encode
 from eth_account import Account
 from web3 import Web3
 
-from ethernity_cloud_runner_py import proof_tags, stored_result
+from ethernity_cloud_runner_py import proof_tags, stored_result, task_digest
 from ethernity_cloud_runner_py.ipfs import unixfs_cid
 from ethernity_cloud_runner_py.proof_tags import OrderOf
 from ethernity_cloud_runner_py.stored_result import (ADD_RESULT_SELECTOR, FieldRefused, pointer_of, read_result,
@@ -149,15 +149,20 @@ def test_the_agents_stored_results_read_with_their_code_and_cid(path):
 
 
 def test_the_stored_result_above_the_bound_is_the_agents_of_2769_bytes():
-    """The session result made from the plain example with field 13 padded with the digit 7, its gas limit of
-    2^(8 x gasLimitBytes) - 1 and hello's CID, signed by the task wallet: 2,769 bytes, one above the PoX's
+    """The agent's session result, made from the plain example with field 2 the result's digest of its text
+    under the result digest key of the vectors' challenge, with field 13 padded with the digit 7, its gas limit
+    of 2^(8 x gasLimitBytes) - 1 and hello's CID, signed by the task wallet: 2,769 bytes, one above the PoX's
     bound, which the PoX does not take; its reading is that of any stored result."""
     objects, order, key, rows = _agent()
     above = objects["result"]["aboveBound"]
-    v5 = spec("result-v5.json")["examples"]["plain"]["result"].split(":")
-    body = ["v6t"] + v5[1:13] + ["etny-cu-delivered-gflops=" + "7" * above["digits"]] + v5[14:] + [
-        "0", "0", "0", "0", "0", "30001190"]
-    cid = objects["result"]["session"]["resultTxtCid"]
+    session = objects["result"]["session"]
+    body = session["result"].split(":")[:-1]
+    plain = spec("result-v5.json")["examples"]["plain"]
+    digest_key = task_digest.result_digest_key(rows["suite2Session"]["challenge"])
+    assert body[2] == task_digest.result_digest(digest_key, order, plain["inputs"]["taskResult"].encode("utf-8")).hex()
+    assert body[:2] == ["v6t", plain["result"].split(":")[1]] and body[13] == plain["result"].split(":")[13]
+    body[13] = "etny-cu-delivered-gflops=" + "7" * above["digits"]
+    cid = session["resultTxtCid"]
     body_text = ":".join(body)
     result = body_text + ":" + proof_tags.tag(key, proof_tags.result_tag_message(
         order, body_text.encode("utf-8"), pointer_of(cid))).hex()

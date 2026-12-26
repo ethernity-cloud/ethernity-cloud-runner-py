@@ -13,7 +13,7 @@ associated data of the header's 34 bytes, as result_seal.open_result opens
 a result. The row's pointer names the object by the CID Kubo's add gives
 its bytes (ipfs.unixfs_cid: one raw block up to 262,144 bytes, else a
 balanced UnixFS tree)."""
-import hashlib
+import hmac
 import struct
 from typing import NamedTuple, Optional
 
@@ -22,7 +22,9 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from . import suite2_hpke, suite2_kem
 from .ipfs import KIND_CIDV1_DAG_PB, KIND_CIDV1_RAW, cid_pointer, unixfs_cid
+from .proof_tags import OrderOf
 from .result_seal import BACK_MAX_BYTES, LOWER_HEX
+from .task_digest import output_row_digest
 
 OUTPUT_MAGIC = b"ECO2"
 OUTPUT_FORMAT = 0x01
@@ -62,20 +64,23 @@ def _form_stands(envelope: bytes) -> bool:
 
 
 def read_output_object(row, stored: Optional[bytes], order_id: int, position: int, chain_id: int, pox: str,
-                       seed: bytes) -> ObjectRead:
+                       seed: bytes, key: bytes, task_wallet: str) -> ObjectRead:
     """The reading of an output row's object (output-seal.json reader.tests
     c to l), after the row's own tests: `row` the row's reading
     (session_rows.read_output_row), `stored` the bytes served under its
     pointer (None where none were served), the order, the row's position,
-    the chain and the PoX, and the result key's `seed`
-    (result_keys.RequestKeys.result_key_seed). In the reader's order: a row
+    the chain and the PoX, the result key's `seed`
+    (result_keys.RequestKeys.result_key_seed), the order's proof key `key`
+    and the task wallet of the session's start. In the reader's order: a row
     whose digest is 32 zero bytes holds no object (no failure, no
     plaintext); pointerKind, a pointer kind other than 2 and 3; pointer,
     bytes that do not give the row's kind and digest by the pointer rule,
     none served among them (no answer yet); hex; form; orderId; position;
     lengths; aead, under the private key of `seed`
-    (suite2_kem.KEM.result_key_pair); checksum, the plaintext's SHA-256
-    against the row's bytes 47 to 78."""
+    (suite2_kem.KEM.result_key_pair); checksum, the output row's digest of
+    the plaintext at `position` under `key` with the order's head
+    (task_digest.output_row_digest) is the row's bytes 47 to 78, compared in
+    constant time."""
     if not any(row.digest):
         return ObjectRead(None)
     if row.kind not in OBJECT_KINDS:
@@ -101,11 +106,12 @@ def read_output_object(row, stored: Optional[bytes], order_id: int, position: in
         private_key, _ = suite2_kem.KEM.result_key_pair(seed)
         shared_secret = suite2_kem.KEM.decapsulate_xwing(
             private_key, envelope[OUTPUT_HEADER_BYTES:OUTPUT_HEADER_BYTES + enc_len])
-        key, base_nonce = suite2_hpke.key_schedule(suite2_kem.KEM_MLKEM768_X25519, shared_secret,
-                                                   output_seal_info(chain_id, pox, header))
-        plaintext = AESGCM(key).decrypt(base_nonce, envelope[OUTPUT_HEADER_BYTES + enc_len:], header)
+        sealed_key, base_nonce = suite2_hpke.key_schedule(suite2_kem.KEM_MLKEM768_X25519, shared_secret,
+                                                          output_seal_info(chain_id, pox, header))
+        plaintext = AESGCM(sealed_key).decrypt(base_nonce, envelope[OUTPUT_HEADER_BYTES + enc_len:], header)
     except (InvalidTag, ValueError):
         return ObjectRead("aead")
-    if hashlib.sha256(plaintext).digest() != bytes(row.sha256):
+    order = OrderOf(chain_id, pox, order_id, task_wallet)
+    if not hmac.compare_digest(output_row_digest(key, order, position, plaintext), bytes(row.sha256)):
         return ObjectRead("checksum")
     return ObjectRead(None, plaintext)

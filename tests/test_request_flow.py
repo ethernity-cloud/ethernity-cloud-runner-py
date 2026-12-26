@@ -10,6 +10,7 @@ result's reading is a later step's: process_task stands in for it."""
 from types import SimpleNamespace
 
 import pytest
+from eth_abi import decode
 from web3 import Web3
 
 import ethernity_cloud_runner_py.ipfs as ipfs_module
@@ -21,6 +22,7 @@ from ethernity_cloud_runner_py.ipfs import unixfs_cid
 from ethernity_cloud_runner_py.key_sets import KeySet
 from ethernity_cloud_runner_py.request_terms import TermsRefused
 from ethernity_cloud_runner_py.runner import NO_STORAGE
+from litvm_spec import SPEC_COMMIT, spec_or_skip
 from request_standin import TRUSTEDZONE_PUBLIC_KEY, Kubo
 from runner_world import POX, SECURELOCK, TOKEN, WALLET, world
 
@@ -218,6 +220,37 @@ def test_an_allowance_that_covers_what_the_ledger_leaves_is_not_approved_again(m
     w = _world(monkeypatch, allowance=10 ** 21)
     assert _run(w)["status"] == "SUCCESS"
     assert _sends(w) == ["addDORequestV2", "_approveOrder"]
+
+
+def _sends_to_the_add(w):
+    """The wallet's transactions up to and with the add, in runner-terms.json's words: the token's approval of
+    the PoX for the request's escrow as token.approve(pox, escrowWei), the add as addDORequestV2."""
+    named = []
+    for transaction_hash in dict.fromkeys(w.chain.sent):
+        transaction = w.chain.transactions[transaction_hash]
+        name = w.chain.functions[bytes(transaction["data"][:4])]["name"]
+        if name == "approve":
+            spender, amount = decode(["address", "uint256"], bytes(transaction["data"][4:]))
+            assert transaction["to"].lower() == TOKEN.lower() and spender.lower() == POX.lower()
+            assert amount == w.pox.requests[0]["escrow"]
+            name = "token.approve(pox, escrowWei)"
+        named.append(name)
+        if name == "addDORequestV2":
+            return named
+    return named
+
+
+@pytest.mark.parametrize("case_name, allowance", [("defaults", 0), ("allowance-covers-the-pull", 10 ** 21)])
+def test_the_sends_up_to_the_add_are_the_runner_terms_cases_of_no_allowance_and_of_one_that_covers_the_pull(
+        monkeypatch, case_name, allowance):
+    """A wallet with no balance inside the PoX, with no allowance and with one that covers what the add pulls."""
+    terms = spec_or_skip("runner-terms.json", SPEC_COMMIT)
+    [case] = [case for case in terms["cases"] if case["name"] == case_name]
+    assert bool(case["settings"].get("allowanceCovers")) == bool(allowance)
+    w = _world(monkeypatch, allowance=allowance)
+    assert w.pox.ledger.get(WALLET.lower(), 0) == 0
+    assert _run(w)["status"] == "SUCCESS"
+    assert _sends_to_the_add(w) == case["expected"]["sends"]
 
 
 def test_a_wallet_below_the_escrow_draws_the_faucet_first(monkeypatch):

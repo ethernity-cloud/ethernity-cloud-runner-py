@@ -19,9 +19,8 @@ from pathlib import Path
 import pytest
 
 LITVM_ENV = "POX_SMART_CONTRACT_LITVM"
-# The commit of pox-smart-contract-litvm whose spec/ and abi/ the tests read:
-# the specification of the PoX 2.0 release.
-SPEC_COMMIT = "33153c03"
+# The commit of pox-smart-contract-litvm whose spec/ and abi/ the tests read.
+SPEC_COMMIT = "8c985f84"
 MANIFEST = "MANIFEST.sha256"
 REPO = Path(__file__).resolve().parents[1]
 # The directory of the local copies of each commit's spec/ files; its abi/

@@ -19,12 +19,12 @@ from litvm_spec import SPEC_COMMIT, abi_or_skip, spec_or_skip
 # that file's SHA-256 at SPEC_COMMIT.
 HELD = [
     (poxAbi.POX_ABI, "EthernityImplementationV2_2_0.json",
-     "c277b2a83e2b2875bf147d4af4ac49124873607ad1f666ac4d42f90fb6e16a18"),
+     "6399eb972c0a90e18583f42a43219b83524412187bc1d86bec4f422816c2e9a1"),
     ([f for f in poxAbi.PRICING_ABI if f["name"] == "params"], "IPoxPricing.json",
      "a6efb579624491479057ca00627254cb0765cb80c65deb7072f65a8ff79a4d67"),
     ([f for f in poxAbi.PRICING_ABI if f["name"] == "hasBaseFee"], "PoxPricing.json",
      "7123436e52c07b752c6e65a8dcf7ba50ce365f4e00ec5b3ae3c7d8dd0145d490"),
-    (poxAbi.READER_ABI, "IPoxReader.json", "1958bc62ddf1084d43d445e81286c23c318ec13565c4ef621c35740676a4a3c5"),
+    (poxAbi.READER_ABI, "IPoxReader.json", "dceae4e28876e7ccf5d58931d32bfda4afb6f27dfd11698ef57bad7005b43023"),
     (poxAbi.MATCHING_ABI, "IPoxMatching.json", "52e0579abde05de8ef5d1cfa24ba3e9e0b307be70cd85a4dbe039432aa7d621d"),
     (poxAbi.MATCH_READER_ABI, "IPoxMatchReader.json",
      "03048ce966e3a903a01784987914cddd482925434559618cce1afe81ac133af8"),

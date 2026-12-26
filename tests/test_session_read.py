@@ -11,7 +11,7 @@ import json
 
 import pytest
 
-from ethernity_cloud_runner_py.session import PROGRAM_ENDED_TEXT, ROWS_USED, SessionError
+from ethernity_cloud_runner_py.session import ROWS_USED, SessionError
 from session_world import NO_INPUT_ACK, session_world
 from suite2_reference import hexbytes, spec
 
@@ -156,7 +156,7 @@ def test_an_answer_that_cannot_come_ends_the_wait_by_its_reason_read_at_one_bloc
         "closed", f"The session of order {closed.order_id} is closed: this input gets no answer.")
 
     ended = _started(monkeypatch)
-    ended.output(ended.row(0, NO_INPUT_ACK, "error", 4, sha256=hashlib.sha256(PROGRAM_ENDED_TEXT.encode()).digest()))
+    ended.output(ended.ended_row(0, 4))
     ended.mine()
     ended.session.set_terminate_ended(False)
     assert _reason(ended, ended.handle(0)) == (

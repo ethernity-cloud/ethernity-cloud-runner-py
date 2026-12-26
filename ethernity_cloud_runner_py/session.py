@@ -30,7 +30,7 @@ close() detaches the handle: from then on every call that reads or sends
 raises SessionError before anything, and is_running() answers False.
 """
 
-import hashlib
+import hmac
 import threading
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional
@@ -52,6 +52,7 @@ from .sends import Send, Sender
 from .session_rows import (close_row, fold_head, input_checksum, input_row, read_input_row, read_output_row,
                            start_check, start_head)
 from .suite2_envelope import KIND_SESSION_INPUT, seal
+from .task_digest import output_row_digest
 
 # The chain time from the read that first finds the bytes served under an
 # output row's pointer not to be its object (output-seal.json reader.tests
@@ -91,10 +92,10 @@ CLOSED_PAID = ("Closed by its close row this order is paid for its {hours} hours
 # past which it is late at a termination. The seconds count from the later of
 # its input row's block time and the session's start time plus the run's
 # allowance (allowanceSeconds of the parameter set in force at the order's
-# approval, else the network's RUN_ALLOWANCE), 0 before that time
-# (result-fields.json v6.limits.input.termination, the run's start plus its
-# allowance standing for the run's block, which no call answers before the
-# result).
+# approval, else the network's RUN_ALLOWANCE), 0 before that time, as
+# result-fields.json v6.limits.input.termination states a runner's count on
+# an order that is not reserved: a runner reads no run's block before the
+# order's result.
 TERMINATE_PAYS = ("You pay the hours served so far. Where an answer or a message is past its limit you pay the "
                   "whole hours up to the last answer on the chain.")
 ON_ITS_WAY = ("Message {position} has been on its way for {seconds} s. Cancelled after {limit} s you pay up to the "
@@ -137,26 +138,30 @@ SESSION_ERROR_CODE_NAMES = {
 
 # The text of the notice of a program that ended before its session opened,
 # whose code is the program's: a reader tells it by its row's bytes 47 to
-# 78, the SHA-256 of this text (spec/output-seal.json notices.programEnded).
+# 78, the output row's digest of this text at the row's position
+# (spec/output-seal.json notices.programEnded).
 PROGRAM_ENDED_TEXT = "SESSION_PROGRAM_ENDED: the program ended before its session opened; its code is this row's."
-PROGRAM_ENDED_SHA256 = hashlib.sha256(PROGRAM_ENDED_TEXT.encode("utf-8")).digest()
 
 
-def program_ended(read) -> bool:
-    """Whether the row read `read` (session_rows.read_output_row) is the
-    notice of a program that ended before its session opened: an error row
-    whose bytes 47 to 78 are PROGRAM_ENDED_TEXT's SHA-256."""
-    return read.status == "error" and bytes(read.sha256) == PROGRAM_ENDED_SHA256
+def program_ended(read, position: int, key: bytes, order: OrderOf) -> bool:
+    """Whether the row read `read` (session_rows.read_output_row) at
+    `position` is the notice of a program that ended before its session
+    opened: an error row whose bytes 47 to 78 are the output row's digest of
+    PROGRAM_ENDED_TEXT at `position` under the order's proof key `key` with
+    the head of `order` (task_digest.output_row_digest)."""
+    return read.status == "error" and hmac.compare_digest(
+        output_row_digest(key, order, position, PROGRAM_ENDED_TEXT.encode("utf-8")), bytes(read.sha256))
 
 
-def session_code_name(read) -> Optional[str]:
-    """The name of the code of an error row read `read`: program-ended for
-    the notice of a program that ended before its session opened, else by
-    SESSION_ERROR_CODE_NAMES, else by the task codes' table
+def session_code_name(read, position: int, key: bytes, order: OrderOf) -> Optional[str]:
+    """The name of the code of an error row read `read` at `position`:
+    program-ended for the notice of a program that ended before its session
+    opened (program_ended, under the order's proof key `key` with the head of
+    `order`), else by SESSION_ERROR_CODE_NAMES, else by the task codes' table
     (enums.task_status_name); None for a row of another status."""
     if read.status != "error":
         return None
-    if program_ended(read):
+    if program_ended(read, position, key, order):
         return "program-ended"
     return SESSION_ERROR_CODE_NAMES.get(read.code) or task_status_name(read.code)
 
@@ -571,7 +576,10 @@ class EthernityCloudSession:
         under a row's pointer are not its object, that row and the rows after
         it wait, until OBJECT_WAIT_SECONDS of chain time after the read that
         first found it so, after which its output is given as not served
-        (why pointer)."""
+        (why pointer). An object and the notice of a program that ended
+        before its session opened are held to the row's bytes 47 to 78 under
+        the order's proof key with the task wallet of the start."""
+        order = self._order(self.start.task_wallet)
         while self._given < len(self.output_rows):
             row = self.output_rows[self._given]
             position, read = row.position, row.read
@@ -585,7 +593,7 @@ class EthernityCloudSession:
             cid = pointer_cid(read.kind, read.digest) if any(read.digest) and read.kind in OBJECT_KINDS else None
             stored = self._fetch_object(cid) if cid is not None else None
             opened = read_output_object(read, stored, self.order_id, position, self._chain_id, self._pox_address,
-                                        self._keys.result_key_seed)
+                                        self._keys.result_key_seed, self._proof_key, self.start.task_wallet)
             if opened.why == "pointer":
                 if self._object_wait is None or self._object_wait[0] != position:
                     self._object_wait = (position, state.timestamp)
@@ -598,7 +606,7 @@ class EthernityCloudSession:
                 "row_ack": str(read.ack),
                 "status": read.status,
                 "code": read.code,
-                "name": session_code_name(read),
+                "name": session_code_name(read, position, self._proof_key, order),
                 "cid": cid,
                 "data": None if opened.plaintext is None else opened.plaintext.decode("utf-8", errors="replace"),
                 "block": read.block,
@@ -639,7 +647,9 @@ class EthernityCloudSession:
         state = self.state
         if state is None or self.start is None:
             return None
-        ended = next((row for row in self.output_rows if row.read.why is None and program_ended(row.read)), None)
+        order = self._order(self.start.task_wallet)
+        ended = next((row for row in self.output_rows
+                      if row.read.why is None and program_ended(row.read, row.position, self._proof_key, order)), None)
         if ended is not None:
             return SessionError(self._ended_text(ended.read.code), "program-ended", ended.read.code)
         if len(self.output_rows) < state.outputs:
@@ -868,8 +878,9 @@ class EthernityCloudSession:
             self.runner.logger.warning(told)
         cid = storage.upload_to_ipfs(envelope)
         kind, digest = cid_pointer(cid)
-        row = input_row(seq, input_checksum(plaintext), kind, digest, self._proof_key,
-                        self._order(self.start.task_wallet))
+        order = self._order(self.start.task_wallet)
+        row = input_row(seq, input_checksum(plaintext, seq, self._proof_key, order), kind, digest, self._proof_key,
+                        order)
         before = (state.inputs, self._input_head)
         pox = self._pox
         landed = self._sender().send(Send(f"The input row of session {order_id}",
@@ -1133,9 +1144,8 @@ class EthernityCloudSession:
         seconds are the read's time less the later of the row's block time
         and the session's start time (sessionOf's startedAt) plus the run's
         allowance (_termination_seconds), 0 where that time is not past yet:
-        the specification's reference is the later of the row's block and the
-        run's block, which no call answers before the result, and the run's
-        start plus its allowance stands for it."""
+        the count result-fields.json v6.limits.input.termination states for a
+        runner, which reads no run's block before the order's result."""
         state = self.state
         if state is None or self.start is None or state.outputs >= state.admitted:
             return None

@@ -18,13 +18,10 @@ RUNNERS_FILES = ["matching.md", "matching-rank.json", "ranking.json", "claim-sta
                  "ledger.json", "output-seal.json", "agent-objects.json", "contract-blocks.json",
                  "challenge-line.json", "challenge-binding.json", "challenge-blob.json", "key-set.json",
                  "suite2-envelope.json", "proof-tags.json", "result-seal.json", "execution-spec.json",
-                 "verdict-word.json", "gas-table.json", "handover.json", "result-v5.json", "session-commits.json"]
-# The files the tests read at SPEC_COMMIT beside the runners' row of the
-# README: capability-record.json, whose trustedzoneKey.publicKeyPem is the
-# key of session-rows.json's starts.
-READ_BESIDE = ["capability-record.json"]
+                 "verdict-word.json", "gas-table.json", "handover.json", "capability-record.json", "result-v5.json",
+                 "session-commits.json"]
 # Each commit the tests read and the files read at it.
-PINNED = [(SPEC_COMMIT, RUNNERS_FILES), (SPEC_COMMIT, READ_BESIDE)]
+PINNED = [(SPEC_COMMIT, RUNNERS_FILES)]
 
 
 def git(*args):

@@ -19,9 +19,10 @@ import test_request_flow as flow
 from chain_standin import node_result
 from ethernity_cloud_runner_py.ipfs import ETHERNITY_GATEWAY, PUBLIC_GATEWAY, IPFSClient, unixfs_cid
 from ethernity_cloud_runner_py.result_keys import new_request_keys
-from ethernity_cloud_runner_py.runner import (NO_RESULT_KEY, NO_RESULT_KEY_TEXT, NO_RESULT_TEXT, NOT_SERVED,
-                                              RESULT_READ_SECONDS, STARTED)
-from result_standin import install, result_string, signed_stored, stored_of, task_key
+from ethernity_cloud_runner_py.result_report import NO_RESULT_KEY_TEXT
+from ethernity_cloud_runner_py.runner import NO_RESULT_KEY, NO_RESULT_TEXT, NOT_SERVED, RESULT_READ_SECONDS, STARTED
+from ethernity_cloud_runner_py.stored_result import read_stored
+from result_standin import field2_of, install, result_string, signed_stored, stored_of, task_key
 from runner_world import POX, WALLET, world
 
 API = "http://kubo.invalid:5001/api/v0"
@@ -79,6 +80,7 @@ def test_the_result_is_read_from_its_log_and_its_text_from_the_callers_api(monke
     w, endpoints, keys = _order(monkeypatch)
     caplog.set_level(logging.INFO, logger="ethernity_cloud_runner_py.runner")
     stored, result_txt, cid = _posts(w, keys)
+    assert read_stored(stored, 0).result.split(":")[2] == field2_of(keys, 0, CHAIN, POX, "Hello, World!")
     endpoints.served[API] = {cid: (200, result_txt)}
     result = w.runner.get_result_from_order(0)
     order = w.pox.orders[0]
@@ -150,7 +152,7 @@ def test_a_text_that_does_not_open_is_told_with_its_test_and_the_code_stands(mon
     """result.txt sealed to another request's result key, its CID the one the order's tag covers."""
     w, endpoints, keys = _order(monkeypatch)
     _, result_txt, cid = stored_of(new_request_keys(), 0, CHAIN, POX)
-    result = result_string(keys, 0, CHAIN, POX, 0, hashlib.sha256(b"Hello, World!").hexdigest(), cid)
+    result = result_string(keys, 0, CHAIN, POX, 0, field2_of(keys, 0, CHAIN, POX, "Hello, World!"), cid)
     _posts(w, keys, stored=signed_stored(result, task_key(keys.client_challenge), CHAIN, POX, 0, cid))
     endpoints.served[API] = {cid: (200, result_txt)}
     read = w.runner.get_result_from_order(0)
@@ -158,9 +160,22 @@ def test_a_text_that_does_not_open_is_told_with_its_test_and_the_code_stands(mon
     assert read["value"] is None and read["result_note"] == "its result.txt does not open (aead)"
 
 
+def test_a_text_of_code_0_whose_field_2_is_its_sha256_does_not_open_and_success_stands_by_the_code(monkeypatch):
+    """The field 2 a trustedzone of the older rule signs: the SHA-256 of the text, under code 0."""
+    w, endpoints, keys = _order(monkeypatch)
+    _, result_txt, cid = stored_of(keys, 0, CHAIN, POX)
+    result = result_string(keys, 0, CHAIN, POX, 0, hashlib.sha256(b"Hello, World!").hexdigest(), cid)
+    _posts(w, keys, stored=signed_stored(result, task_key(keys.client_challenge), CHAIN, POX, 0, cid))
+    endpoints.served[API] = {cid: (200, result_txt)}
+    read = w.runner.get_result_from_order(0)
+    assert read["result_reading"] is None and read["result_task_code_int"] == 0
+    assert (read["value"], read["result_note"], read["success"]) == (
+        None, "its result.txt does not open (checksum)", True)
+
+
 def test_a_result_that_names_no_object_is_told_by_its_code(monkeypatch):
     w, endpoints, keys = _order(monkeypatch)
-    _posts(w, keys, code=32, text=NO_RESULT_KEY_TEXT, stored_object=False)
+    _posts(w, keys, code=32, text=NO_RESULT_KEY_TEXT, stored_object=False, fixed_text=True)
     read = w.runner.get_result_from_order(0)
     assert (read["result_task_code_int"], read["value"], read["result_note"]) == (32, None, NO_RESULT_KEY)
     assert endpoints.asked == []

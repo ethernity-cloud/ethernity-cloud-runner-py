@@ -11,7 +11,6 @@ members, the output rows it counts with their head and time, the inputs no
 output answers and whether field 9 is the fold of the session's rows. The
 chain is the stand-in (session_world.py); the node's result is the
 trustedzone's stand-in (result_standin.py)."""
-import hashlib
 import json
 
 import pytest
@@ -19,12 +18,11 @@ import pytest
 from chain_standin import Approvals, parameter_set
 from ethernity_cloud_runner_py.key_sets import KeySet
 from ethernity_cloud_runner_py.runner import EXPIRY_OFF, OUTPUT_COVER, TERMINATED, RequestError
-from ethernity_cloud_runner_py.session import (CLOSED_PAID, COUNTED, ON_ITS_WAY, PROGRAM_ENDED_TEXT, SessionError,
-                                               TERMINATE_PAYS)
+from ethernity_cloud_runner_py.session import CLOSED_PAID, COUNTED, ON_ITS_WAY, SessionError, TERMINATE_PAYS
 from ethernity_cloud_runner_py.session_rows import close_row, fold_head
 from result_standin import stored_of
 from runner_world import ADDRESSES
-from session_world import NO_INPUT_ACK, input_rows, logged_rows, session_world, texts
+from session_world import input_rows, logged_rows, session_world, texts
 from suite2_reference import hexbytes, spec
 
 # The session summaries of the two securelocks: the JavaScript one's compact, the Python one's with json's
@@ -247,7 +245,7 @@ def test_a_program_that_ended_before_its_session_opened_ends_wait_output_and_ter
                                                                                               terminates):
     w = _closing(monkeypatch)
     w.session.set_terminate_ended(terminates)
-    w.output(w.row(0, NO_INPUT_ACK, "error", 4, sha256=hashlib.sha256(PROGRAM_ENDED_TEXT.encode()).digest()))
+    w.output(w.ended_row(0, 4))
     w.mine()
     with pytest.raises(SessionError) as ended:
         w.session.wait_output(w.handle(0), 60)

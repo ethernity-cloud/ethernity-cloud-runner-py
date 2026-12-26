@@ -121,6 +121,25 @@ def test_a_39_and_a_47_are_read_by_the_text_of_their_limit():
         assert not _row(code).sent_again and not _row(code).paid, code
 
 
+def test_the_table_of_fixed_texts_is_the_files_entry_for_entry_and_holds_no_other():
+    """result-fields.json v6t.field2.fixedTexts: each entry's code and its text or its form, in the file's
+    order, each source's text the module's constant."""
+    fixed = spec("result-fields.json")["v6t"]["field2"]["fixedTexts"]
+    assert len(fixed) == 9
+    assert [(entry.code, entry.text, entry.form) for entry in result_report.FIXED_TEXTS] == [
+        (entry["code"], entry.get("text"), entry.get("form")) for entry in fixed]
+    assert all(set(entry) <= {"code", "text", "form", "source"} for entry in fixed)
+    ends = spec("key-set.json")["readers"]["trustedzone"]["ends"]
+    assert (ends[4]["code"], ends[4]["text"]) == (47, result_report.READ_UNANSWERED)
+    assert spec("challenge-blob.json")["trustedzone"]["texts"]["noResultKey"] == result_report.NO_RESULT_KEY_TEXT
+    for entry in result_report.FIXED_TEXTS:
+        text = entry.text if entry.text is not None else entry.form.replace("<p>", "0")
+        assert result_report.is_fixed_text(text, entry.code), entry
+        assert not any(result_report.is_fixed_text(text, code) for code in (0, 32, 39, 47, 62) if code != entry.code)
+    assert not result_report.is_fixed_text("SESSION_RELAY_FAULT: another text", 39)
+    assert not result_report.is_fixed_text(result_report.INPUT_LATE, 39)
+
+
 def test_an_input_is_named_among_the_first_input_rows_the_members_read_and_no_further():
     """Each position of the vectors under a field 8 above it, of 1,024 and of 2^64 - 1; the form at position
     1,024 names no input under any field 8, nor does a text that is no form's."""

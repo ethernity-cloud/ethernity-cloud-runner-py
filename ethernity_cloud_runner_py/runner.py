@@ -23,7 +23,7 @@ from .contract.abi.keySetAbi import APPROVALS_ABI, POX_APPROVALS_ABI
 from .contract.abi.poxAbi import REGISTRY_ABI
 from .chain_reads import (ChainReads, Clock, Highest, NodeError, NotHeld, challenge_of, request_of,
                           request_strings as request_strings_of)
-from . import request_terms, result_report, stored_result
+from . import request_terms, result_report, stored_result, task_digest
 from .sends import Send, SendRefused, SendReverted, Sender
 from .key_sets import ChainKeySetReads, KeySet, runner_key_set
 from .rpc import read_again, rpc_answers
@@ -64,12 +64,10 @@ SUITE2_BIT = 2
 RESULT_READ_SECONDS = 7200
 # The topic of the PoX's OrderResult(uint256 indexed orderId, string result).
 ORDER_RESULT_TOPIC = keccak(text="OrderResult(uint256,string)")
-# The text the trustedzone signs under code 32 where the challenge holds no
-# result key of the form (spec challenge-blob.json trustedzone.texts
-# noResultKey), and what the runner tells of such a result; what it tells
-# of another result that names no object.
-NO_RESULT_KEY_TEXT = ("CONFIG_ERROR: the challenge of a suite-2 order holds no result key of the form; the task is "
-                      "not run.")
+# What the runner tells of a result under code 32 whose field 2 is the
+# SHA-256 of result_report.NO_RESULT_KEY_TEXT, the trustedzone's end where the
+# challenge holds no result key of the form; what it tells of another result
+# that names no object.
 NO_RESULT_KEY = "The challenge of this request holds no result key: a defect of the request."
 NO_RESULT_TEXT = "the node stored no result text"
 NOT_SERVED = ("its result.txt was not served within {s} s of chain time after the result: the result is given with "
@@ -1878,9 +1876,13 @@ class EthernityCloudRunner:
     def _result_text(self, reads: ChainReads, reading: Any, keys: RequestKeys, order_id: int, result_at: int,
                      fields: List[str]) -> Tuple[Optional[str], Optional[str]]:
         """(text, None) of the result.txt the stored result names, opened
-        under the result key of `keys` (result_seal.open_result), or (None,
-        what is told). Where it names none: NO_RESULT_KEY under code 32 with
-        field 2 the SHA-256 of NO_RESULT_KEY_TEXT, else NO_RESULT_TEXT.
+        under the result key of `keys` and held to field 2 under the result
+        digest key of their client challenge (task_digest.result_digest_key)
+        with the stored result's signer as the task wallet and its task code
+        (result_seal.open_result; the code None where the reading is fields or
+        noCode, where the keyed form alone opens), or (None, what is told).
+        Where it names none: NO_RESULT_KEY under code 32 with field 2 the
+        SHA-256 of result_report.NO_RESULT_KEY_TEXT, else NO_RESULT_TEXT.
         Otherwise the storage is asked for it in rounds CHAIN_POLL_SECONDS
         apart (IPFSClient.get_file_content: the caller's own API, the
         network's gateway, the public one), each round's answer held to the
@@ -1888,19 +1890,20 @@ class EthernityCloudRunner:
         (NOT_SERVED); bytes that do not open are told with the reader's test
         they fail."""
         if reading.cid is None:
-            if reading.code == 32 and len(fields) > 2 and fields[2] == sha256(NO_RESULT_KEY_TEXT, True):
+            if reading.code == 32 and len(fields) > 2 and fields[2] == sha256(result_report.NO_RESULT_KEY_TEXT, True):
                 return None, NO_RESULT_KEY
             return None, NO_RESULT_TEXT
         gateway = getattr(self.network_config, "IPFS_GATEWAY", None) or ETHERNITY_GATEWAY
         private_key, _ = KEM.result_key_pair(keys.result_key_seed)
+        digest_key = task_digest.result_digest_key(keys.client_challenge)
         while self.is_running():
             head = self._polled(reads.head)
             content = self.storage().get_file_content(reading.cid, gateway, RESULT_TXT_MAX_BYTES)
             if content is not None:
                 try:
                     return open_result(content, reading.cid, order_id, private_key, self.network_config.CHAIN_ID,
-                                       self.contract.get_protocol_address(),
-                                       fields[2] if len(fields) > 2 else ""), None
+                                       self.contract.get_protocol_address(), fields[2] if len(fields) > 2 else "",
+                                       digest_key, reading.read.signer, reading.code), None
                 except ResultRefused as refused:
                     return None, f"its result.txt does not open ({refused.why})"
             if head.timestamp >= result_at + RESULT_READ_SECONDS:

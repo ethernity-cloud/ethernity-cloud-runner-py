@@ -2,9 +2,10 @@
 suite-2 key as an envelope of kind 0x04 naming the order, added to the
 caller's own IPFS API under the CID the runner gives its bytes before its row
 is sent, and its input row of version 2 (114 bytes, 0x03, the seq the
-enclave expects, the order, the checksum of its plaintext, the pointer of its
-sealed object and the tag under the order's proof key and the start's task
-wallet) sent through the handle's sender; the handle the order and the row's
+enclave expects, the order, the checksum of its plaintext, the input row's
+digest at its seq, the pointer of its sealed object and the tag under the
+order's proof key and the start's task wallet) sent through the handle's
+sender; the handle the order and the row's
 position; what refuses an input before anything is sent. The chain is the
 stand-in (session_world.py), its PoX's addInput the contract's; the API is
 the Kubo stand-in."""
@@ -15,7 +16,7 @@ import threading
 import pytest
 
 from chain_standin import parameter_set
-from ethernity_cloud_runner_py import proof_tags
+from ethernity_cloud_runner_py import proof_tags, task_digest
 from ethernity_cloud_runner_py.ipfs import StorageRefused, pointer_cid
 from ethernity_cloud_runner_py.key_sets import KeySet
 from ethernity_cloud_runner_py.request_terms import TermsRefused
@@ -68,7 +69,9 @@ def test_an_input_is_sealed_for_its_order_added_under_its_rows_cid_and_written_a
         row = rows[seq]
         assert len(row) == 114 and row[0] == 0x03
         assert int.from_bytes(row[1:9], "big") == seq and int.from_bytes(row[9:17], "big") == w.order_id
-        assert row[17:49] == input_checksum(text.encode("utf-8"))
+        assert row[17:49] == input_checksum(text.encode("utf-8"), seq, w.key, w.order)
+        assert row[17:49] == task_digest.input_row_digest(w.key, w.order, seq, text.encode("utf-8"))
+        assert row[17:49] != hashlib.sha256(text.encode("utf-8")).digest()
         assert row[49] == 2
         envelope = files[pointer_cid(2, row[50:82])]
         assert hashlib.sha256(envelope).digest() == row[50:82]
@@ -152,8 +155,8 @@ def test_an_input_inside_the_last_send_cutoff_seconds_sends_nothing(monkeypatch)
 def test_256_inputs_on_the_order_send_nothing_more(monkeypatch):
     w = _session(monkeypatch, admitted=MAX_SESSION_MESSAGES + 4)
     for seq in range(MAX_SESSION_MESSAGES):
-        w.input(input_row(seq, input_checksum(b"input %d" % seq), 2, hashlib.sha256(b"object %d" % seq).digest(),
-                          w.key, w.order))
+        w.input(input_row(seq, input_checksum(b"input %d" % seq, seq, w.key, w.order), 2,
+                          hashlib.sha256(b"object %d" % seq).digest(), w.key, w.order))
     w.mine()
     with pytest.raises(SessionError) as refused:
         w.session.send_input("one more")

@@ -107,7 +107,7 @@ def test_a_result_that_fails_a_test_gives_none_and_a_sessions_status_gives_its_r
 def test_a_39_over_the_answers_limit_on_a_plain_task_with_rows_is_its_row_and_not_sent_again(monkeypatch, caplog):
     texts = spec("result-fields.json")["v6"]["limits"]["texts"]
     assert texts["answerLate"]["text"] == ANSWER_LATE
-    w, _ = _result(monkeypatch, caplog, code=39, text=ANSWER_LATE)
+    w, _ = _result(monkeypatch, caplog, code=39, text=ANSWER_LATE, fixed_text=True)
     result = w.runner.process_task()
     assert result["report"]["row"] == "answerLate" and result["report"]["sent_again"]
     assert w.runner._fault is None and SAVES_STAND in caplog.messages

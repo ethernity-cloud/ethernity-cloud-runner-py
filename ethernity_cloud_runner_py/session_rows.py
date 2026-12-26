@@ -3,14 +3,15 @@ spec/matching.md section 20): the start's attestation, read by its DER
 signature, its length and its tag; output rows of version 2 (119 bytes),
 read by their length, their version and their tag at their position; the
 order's input rows, read as the trustedzone reads them; the runner's input
-rows of version 2 (114 bytes, 0x03 first) with their checksum and their tag,
-and its close row. No reader tests a row's signature: the PoX took it over
-the row and the fold of the commits the row carries, which the OutputRow log
-does not hold (signature.digestRule).
+rows of version 2 (114 bytes, 0x03 first) with their checksum, the input
+row's digest of the input's plaintext (task_digest.input_row_digest), and
+their tag, and its close row. No reader tests a row's signature: the PoX took
+it over the row and the fold of the commits the row carries, which the
+OutputRow log does not hold (signature.digestRule).
 
-The order of a tag is proof_tags.OrderOf (the chain, the PoX, the order and
-the task wallet of the session's start); the heads are bytes of 32."""
-import hashlib
+The order of a tag and of a row's digest is proof_tags.OrderOf (the chain,
+the PoX, the order and the task wallet of the session's start); the heads are
+bytes of 32."""
 from typing import NamedTuple, Optional
 
 from cryptography import x509
@@ -20,7 +21,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from eth_abi import encode
 from eth_utils import keccak, to_checksum_address
 
-from . import proof_tags
+from . import proof_tags, task_digest
 
 OUTPUT_ROW_BYTES = 119
 # An output row's bytes 0 to 86, its fields, which its tag covers
@@ -47,8 +48,10 @@ class OutputRead(NamedTuple):
     """The reading of an output row: `why`, the first test it fails
     (length, version, tag), or None and its fields: the ack and the block,
     ints of their 8 bytes; the status by OUTPUT_STATUS (status-<n> for
-    another byte); the code; the pointer's kind and digest; the SHA-256 of
-    its object's plaintext."""
+    another byte); the code; the pointer's kind and digest; its bytes 47 to
+    78 (sha256): the output row's digest of its object's plaintext at its
+    position (task_digest.output_row_digest), 32 zero bytes for a row with no
+    object, on a save row the SHA-256 of its .commits object."""
     why: Optional[str]
     ack: Optional[int] = None
     status: Optional[str] = None
@@ -182,18 +185,20 @@ def fold_head(head: bytes, row: bytes) -> bytes:
     return keccak(bytes(head) + keccak(bytes(row)))
 
 
-def input_checksum(plaintext: bytes) -> bytes:
+def input_checksum(plaintext: bytes, seq: int, key: bytes, order: proof_tags.OrderOf) -> bytes:
     """The checksum of an input row of the runner, its bytes 17 to 48: the
-    SHA-256 of the input's plaintext (session-rows.json layouts.inputV2). It
-    is computed here alone."""
-    return hashlib.sha256(bytes(plaintext)).digest()
+    input row's digest of the input's plaintext at the row's seq under the
+    order's proof key `key` with the head of `order`
+    (task_digest.input_row_digest; session-rows.json layouts.inputV2). It is
+    made here alone."""
+    return task_digest.input_row_digest(key, order, seq, plaintext)
 
 
 def input_row(seq: int, checksum: bytes, kind: int, digest: bytes, key: bytes, order: proof_tags.OrderOf) -> bytes:
     """The runner's input row of version 2: 0x03, seq (8), the order (8),
-    the checksum of the input's plaintext (32, input_checksum), the pointer
-    kind and digest of its sealed object (1 and 32), and the row's tag
-    under `key` (32): 114 bytes."""
+    the checksum of the input's plaintext at `seq` (32, input_checksum), the
+    pointer kind and digest of its sealed object (1 and 32), and the row's
+    tag under `key` (32): 114 bytes."""
     fields = (bytes([INPUT_ROW_VERSION]) + int(seq).to_bytes(8, "big") + int(order.order_id).to_bytes(8, "big")
               + bytes(checksum) + bytes([kind]) + bytes(digest))
     return fields + proof_tags.tag(key, proof_tags.input_tag_message(order, fields))

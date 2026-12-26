@@ -3,16 +3,18 @@ pox-smart-contract-litvm spec/output-seal.json (with the result key of
 challenge-blob.json): the reader's tests and the bound of an object, the
 rows' envelopes (their header, info, shared secret, key, base nonce and
 pointer) and fields, every reading of vectors.readings through the runner's
-row and object readers, an output's object read as result.txt, and the
-names of an error row's code with the notice of a program that ended before
-its session opened. Each object a vector gives by its length and SHA-256 is
+row and object readers (test l the output row's digest of the plaintext at
+the row's position under the order's proof key), an output's object read as
+result.txt, and the names of an error row's code with the notice of a
+program that ended before its session opened. Each object a vector gives by
+its length and SHA-256 is
 built as the file's generator builds it and held to that SHA-256 before it
 is read."""
 import hashlib
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from ethernity_cloud_runner_py import proof_tags, session_rows, suite2_hpke
+from ethernity_cloud_runner_py import proof_tags, session_rows, suite2_hpke, task_digest
 from ethernity_cloud_runner_py.ipfs import cid_pointer, unixfs_cid
 from ethernity_cloud_runner_py.output_seal import (OUTPUT_HEADER_BYTES, OUTPUT_OBJECT_MAX_BYTES, output_seal_info,
                                                    read_output_object)
@@ -143,23 +145,27 @@ def _readings():
         "header-position-1": _edited(envelope0, lambda b: b.__setitem__(slice(20, 28), (1).to_bytes(8, "big"))),
         "header-order-8": _edited(envelope0, lambda b: b.__setitem__(slice(12, 20), (8).to_bytes(8, "big"))),
         "chain-31338": stored0, "ct-bit": _edited(envelope0, ct_bit), "other-checksum": stored0,
+        "plaintext-sha256": stored0,
     }
     for vector in v["rows"]:
         if vector["name"] not in objects:
             objects[vector["name"]] = _stored_of(vector, public_key, v["pox"]) if vector.get("header") else None
-    assert (len(v["readings"]["accepted"]), len(v["readings"]["refused"])) == (8, 14)
+    assert (len(v["readings"]["accepted"]), len(v["readings"]["refused"])) == (8, 15)
     read_each = []
     for case in v["readings"]["accepted"] + v["readings"]["refused"]:
         stored = objects[case["name"]]
         read = session_rows.read_output_row(hexbytes(case["row"]), case["position"], key,
                                             _order(v, case["chainId"], case["orderId"]))
         opened = None if read.why is not None else read_output_object(
-            read, stored, case["orderId"], case["position"], case["chainId"], v["pox"], seed)
+            read, stored, case["orderId"], case["position"], case["chainId"], v["pox"], seed, key,
+            v["session"]["taskWallet"])
         read_each.append((case, stored, read, opened))
     return read_each
 
 
 def test_every_reading_of_vectors_readings_accepted_and_refused_in_the_readers_order():
+    """plaintext-sha256 and other-checksum, output-0's row with another sha256 over output-0's object, fail
+    checksum."""
     for case, stored, read, opened in _readings():
         if case["object"] is None:
             assert stored is None, case["name"]
@@ -176,15 +182,19 @@ def test_every_reading_of_vectors_readings_accepted_and_refused_in_the_readers_o
             assert _sha256(opened.plaintext) == expected["plaintextSha256"], case["name"]
         if expected["end"] == "no object":
             assert opened.plaintext is None, case["name"]
+    whys = {case["name"]: opened.why for case, _, read, opened in _readings() if read.why is None}
+    assert whys["plaintext-sha256"] == whys["other-checksum"] == "checksum"
 
 
 def test_an_outputs_object_read_as_result_txt_fails_its_form():
     os_, seed, _ = _fixtures()
     first = next(vector for vector in os_["vectors"]["rows"] if vector["name"] == "output-0")
     stored = first["storedObject"].encode("ascii")
+    challenge = spec("session-rows.json")["suite2Session"]["challenge"]
     try:
         open_result(stored, unixfs_cid(stored), 7, KEM.result_key_pair(seed)[0], 31337, os_["vectors"]["pox"],
-                    first["sha256"][2:])
+                    first["sha256"][2:], task_digest.result_digest_key(challenge),
+                    os_["vectors"]["session"]["taskWallet"], 0)
     except ResultRefused as refused:
         assert {"why": refused.why} == os_["vectors"]["readings"]["asResult"]["expected"]
     else:
@@ -204,7 +214,9 @@ def test_every_why_the_reader_gives_is_a_name_of_reader_tests_and_an_object_is_a
 
 
 def test_an_error_rows_code_is_named_by_the_notices_table_else_by_the_task_codes_and_the_program_ended_notice():
-    """The notice of a program that ended before its session opened is told by the row's bytes 47 to 78."""
+    """The notice of a program that ended before its session opened is told by the row's bytes 47 to 78, the
+    output row's digest of its text at the row's position (notices.programEnded.vectors); a row whose bytes are
+    the SHA-256 of the text, or the digest at another position, is named by its code."""
     os_, _, _ = _fixtures()
     handover = spec("handover.json")
     notice_codes = sorted(row["code"] for row in os_["notices"]["table"]
@@ -218,13 +230,24 @@ def test_an_error_rows_code_is_named_by_the_notices_table_else_by_the_task_codes
     assert SESSION_ERROR_CODE_NAMES[os_["writer"]["outsideCode"]] == "output-malformed"
     assert SESSION_ERROR_CODE_NAMES[handover["texts"]["notAnswered"]["code"]] == \
         "not answered before the session ended"
-    assert PROGRAM_ENDED_TEXT == os_["notices"]["programEnded"]["text"]
-    assert _sha256(PROGRAM_ENDED_TEXT.encode("utf-8")) == os_["notices"]["programEnded"]["sha256"]
-    ended = session_rows.OutputRead(None, status="error", code=4, sha256=hexbytes(os_["notices"]["programEnded"]["sha256"]))
-    assert program_ended(ended) is True
-    assert session_code_name(ended) == "program-ended"
-    assert session_code_name(ended._replace(sha256=bytes(32))) == "BASE_EXCEPTION"
-    assert session_code_name(ended._replace(code=50, sha256=bytes(32))) == "input-malformed"
-    assert session_code_name(ended._replace(code=1, sha256=bytes(32))) == "SYSTEM_ERROR"
-    assert session_code_name(ended._replace(status="ok", code=0)) is None
-    assert program_ended(ended._replace(status="ok")) is False
+    notice = os_["notices"]["programEnded"]
+    assert PROGRAM_ENDED_TEXT == notice["text"] and "sha256" not in notice
+    key = proof_tags.proof_key(spec("session-rows.json")["suite2Session"]["challenge"])
+    order = _order(os_["vectors"])
+    assert [vector["position"] for vector in notice["vectors"]] == [0, 1, 8]
+    for vector in notice["vectors"]:
+        position = vector["position"]
+        ended = session_rows.OutputRead(None, status="error", code=4, sha256=hexbytes(vector["digest"]))
+        assert ended.sha256 == task_digest.output_row_digest(key, order, position, PROGRAM_ENDED_TEXT.encode("utf-8"))
+        assert program_ended(ended, position, key, order) is True
+        assert session_code_name(ended, position, key, order) == "program-ended"
+        assert program_ended(ended, position + 1, key, order) is False
+        assert session_code_name(ended, position + 1, key, order) == "BASE_EXCEPTION"
+        assert program_ended(ended._replace(status="ok"), position, key, order) is False
+        assert session_code_name(ended._replace(status="ok", code=0), position, key, order) is None
+    ended = session_rows.OutputRead(None, status="error", code=4,
+                                    sha256=hashlib.sha256(PROGRAM_ENDED_TEXT.encode("utf-8")).digest())
+    assert program_ended(ended, 0, key, order) is False
+    assert session_code_name(ended, 0, key, order) == "BASE_EXCEPTION"
+    assert session_code_name(ended._replace(code=50, sha256=bytes(32)), 0, key, order) == "input-malformed"
+    assert session_code_name(ended._replace(code=1, sha256=bytes(32)), 0, key, order) == "SYSTEM_ERROR"

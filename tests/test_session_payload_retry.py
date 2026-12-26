@@ -71,6 +71,26 @@ def test_bytes_above_the_bound_of_an_object_are_not_taken_as_a_rows_object(monke
     assert unixfs_cid(w.rows[0]["storedObject"].encode("ascii")) == w.rows[0]["pointer"]["cid"]
 
 
+def test_a_row_whose_bytes_47_to_78_are_the_sha256_of_its_plaintext_gives_an_output_that_fails_checksum(
+        monkeypatch):
+    """output-seal.json vectors.readings.refused plaintext-sha256: output-0's row with the SHA-256 of its
+    plaintext in its bytes 47 to 78, its object output-0's, served."""
+    os_ = spec("output-seal.json")
+    w = session_world(monkeypatch, spec("session-rows.json"),
+                      spec("capability-record.json")["trustedzoneKey"]["publicKeyPem"],
+                      seed=hexbytes(spec("challenge-blob.json")["vectors"]["resultKey"]["seed"]))
+    [case] = [case for case in os_["vectors"]["readings"]["refused"] if case["name"] == "plaintext-sha256"]
+    first = os_["vectors"]["rows"][0]
+    assert (first["name"], case["position"]) == ("output-0", 0)
+    w.start()
+    w.output(hexbytes(case["row"]))
+    w.kubo.serve(first["pointer"]["cid"], first["storedObject"].encode("ascii"))
+    w.mine()
+    [given] = w.session.poll_outputs()
+    assert (given["why"], given["data"], given["ack"]) == ("checksum", None, 0)
+    assert "Session output 0: its object does not open (checksum)" in texts(w)
+
+
 def test_an_object_that_does_not_open_is_given_with_the_readers_test_it_fails(monkeypatch):
     """The result key of another seed: row 0's object fails aead."""
     os_ = spec("output-seal.json")

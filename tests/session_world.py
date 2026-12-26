@@ -16,12 +16,12 @@ from hexbytes import HexBytes
 from web3.datastructures import AttributeDict
 
 import ethernity_cloud_runner_py.ipfs as ipfs_module
-from ethernity_cloud_runner_py import proof_tags, session_rows
+from ethernity_cloud_runner_py import proof_tags, session_rows, task_digest
 from ethernity_cloud_runner_py.enums import ZERO_CHECKSUM
 from ethernity_cloud_runner_py.ipfs import cidv1_raw
 from ethernity_cloud_runner_py.request_strings import image_string, input_string
 from ethernity_cloud_runner_py.result_keys import RequestKeys
-from ethernity_cloud_runner_py.session import Build, EthernityCloudSession
+from ethernity_cloud_runner_py.session import PROGRAM_ENDED_TEXT, Build, EthernityCloudSession
 from chain_standin import Approvals, KeyStore, Validators
 from request_standin import API, Kubo
 from runner_world import ADDRESSES, COMPOSE, SECURELOCK_TREE, TRUSTEDZONE, TRUSTEDZONE_TREE, WALLET, world
@@ -103,6 +103,14 @@ def session_world(monkeypatch, sr, key_pem, seed=bytes(32), hours=1, admitted=16
         return fields + proof_tags.tag(w.key, proof_tags.output_tag_message(w.order, position, fields))
 
     w.row = row
+
+    def ended_row(position, code):
+        """The notice at `position` of a program that ended before its session opened under `code`: an error row
+        that answers no input, its bytes 47 to 78 the output row's digest of the notice's text at `position`."""
+        return row(position, NO_INPUT_ACK, "error", code,
+                   sha256=task_digest.output_row_digest(w.key, w.order, position, PROGRAM_ENDED_TEXT.encode("utf-8")))
+
+    w.ended_row = ended_row
     w.handle = lambda position: {"order_id": order_id, "position": position}
 
     def mine(seconds=0):

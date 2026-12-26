@@ -55,15 +55,19 @@ def _replayed(case, bounds):
 def test_every_case_of_runner_terms_gives_its_add_or_its_refusal(terms_file):
     bounds = terms_file["rules"]["bounds"]
     cases = terms_file["cases"]
-    assert len(cases) == 33 and not [c for c in cases if c["name"] == "version-1.2"]
+    assert len(cases) == 34 and not [c for c in cases if c["name"] == "version-1.2"]
     replayed = 0
     for case in cases:
         expected = case["expected"]
         if "minScore" in case["settings"] and "refused" in expected:
-            # A minimum score is no setting of this release: the key is refused by its name.
+            # A minimum score is no setting of this release: the key is refused by its name, the file's
+            # message with this runner's words for the place and the key, as the case's rule names them.
+            assert case["name"] == "score-above-max"
+            assert "resources and min_node_score in the Python runner" in case["rule"]
             with pytest.raises(TermsRefused) as refused:
                 settings({"min_node_score": case["settings"]["minScore"]}, session=False)
-            assert refused.value.reason == 'resources holds "min_node_score", which this release does not read'
+            assert refused.value.reason == expected["refused"]["message"].replace("<where>", "resources").replace(
+                "<key>", "min_node_score")
             continue
         if "refused" in expected:
             with pytest.raises(TermsRefused) as refused:
@@ -77,7 +81,7 @@ def test_every_case_of_runner_terms_gives_its_add_or_its_refusal(terms_file):
             assert epc == expected["epcUnits"], case["name"]
             assert expected["add"]["selector"] == terms_file["selectors"]["addDORequestV2"]
         replayed += 1
-    assert replayed == 32
+    assert replayed == 33
 
 
 def test_the_defaults_are_the_files(terms_file):
@@ -99,7 +103,7 @@ def test_the_schemas_defaults_are_the_files(execution_file):
 
 def test_each_validation_case_is_refused_with_its_message(execution_file):
     cases = execution_file["validationCases"]
-    assert len(cases) == 11
+    assert len(cases) == 13
     for case in cases:
         with pytest.raises(TermsRefused) as refused:
             execution_object(case["input"])
