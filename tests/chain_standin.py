@@ -756,8 +756,12 @@ class Pox:
         return []
 
     def addInput(self, context, order_id, row):
-        """The PoX's addInput: its refusals in their order (Ethernity20.sol); the row at the next position, the
-        input head folded over it, InputRow; a row whose first byte is 0x02 closes the session's inputs."""
+        """The PoX's addInput: its refusals in their order (Ethernity20.sol), "session inputs closed", "session not
+        running", "allowed only for the order's requester", "rows above the purchase", "row invalid" (no byte or
+        more than 512), and for a row whose first byte is 0x02 "close row invalid" unless it is 9 or 13 bytes whose
+        bytes 1 to 8 are the order, each before anything is logged or written; the row at the next position, the
+        input head folded over it, InputRow; the close row alone closes the session's inputs and records its
+        block's time (orderCloseRowAt)."""
         o = self.orders[order_id] if order_id < len(self.orders) else {}
         status = self._session_status(o)
         if status == 2:
@@ -772,14 +776,22 @@ class Pox:
         row = bytes(row)
         if not 1 <= len(row) <= 512:
             raise Revert("row invalid")
+        close = row[0] == 0x02
+        if close and (len(row) not in (9, 13) or int.from_bytes(row[1:9], "big") != order_id):
+            raise Revert("close row invalid")
         position = rows["inputs"]
         context.emit("InputRow", [order_id, position, rows["last_input_block"], rows["input_head"], row])
         rows["input_head"] = keccak(rows["input_head"] + keccak(row))
         rows["inputs"] += 1
         rows["last_input_block"] = context.number
-        if row[0] == 0x02:
+        if close:
             o["inputs_closed"] = True
+            o["close_row_at"] = context.timestamp
         return [position]
+
+    def orderCloseRowAt(self, context, order_id):
+        """The block time of the order's close row: 0 for an order with none and for an unknown one."""
+        return [self._of(order_id, "close_row_at")]
 
     def orderTerminatedAt(self, context, order_id):
         return [self._of(order_id, "terminated_at")]
@@ -1099,10 +1111,12 @@ class Matching:
         return [self.reader_address]
 
 
-def parameter_set(effect_at, file_max_bytes, claims=False):
-    """A parameter set of 40 values with `effect_at`, `claims` and `file_max_bytes`."""
+def parameter_set(effect_at, file_max_bytes, claims=False, limit_seconds=600):
+    """A parameter set of 40 values with `effect_at`, `claims`, `file_max_bytes` and the limit of a final result in
+    seconds, `limit_seconds` (member 32, limitSeconds, above 0 in every set of the chain: result-fields.json
+    v6.run.networksRule; 600 by default, the bloxberg testnet's row of v6.limits.networks)."""
     values = [0] * 40
-    values[0], values[1], values[31] = effect_at, claims, file_max_bytes
+    values[0], values[1], values[31], values[32] = effect_at, claims, file_max_bytes, limit_seconds
     return tuple(values)
 
 

@@ -521,7 +521,10 @@ class EthernityCloudRunner:
         # while _contracts is changed or read.
         self._handles_lock = threading.Lock()
         # .run is the run the calling thread works for (_process_events,
-        # _submission); unset in every other thread.
+        # _submission); unset in every other thread. .session is the session
+        # handle it works for and .guard the test that handle's close() runs
+        # at the reads of the wait for the order's end (_order_end), set by
+        # EthernityCloudSession._working.
         self._calling = threading.local()
     def set_network(self, network_name: str, network_type: str, contracts: Optional[Dict[str, str]] = None) -> None:
         """Moves the runner to another network, whole. The names, the table
@@ -1725,13 +1728,9 @@ class EthernityCloudRunner:
         """The parameter set an order approved at `approved` is held to: of
         the PoxMatching the PoX names, read at `block` through `terms` (made
         again while the read fails, _polled), the newest set whose effectAt
-        is at or before `approved`; None where it names none or no set is in
-        force then."""
-        sets = self._polled(lambda: terms.parameter_sets(block))
-        in_force = [s for s in sets if int(s[request_terms.SET_EFFECT_AT]) <= approved]
-        if not in_force:
-            return None
-        return max(in_force, key=lambda s: int(s[request_terms.SET_EFFECT_AT]))
+        is at or before `approved` (request_terms.set_in_force); None where
+        it names none or no set is in force then."""
+        return request_terms.set_in_force(self._polled(lambda: terms.parameter_sets(block)), approved)
 
     def _order_end(self, reads: ChainReads, order_id: int) -> Optional[SimpleNamespace]:
         """The wait for the end of order `order_id`: getOrderStatus,
@@ -1744,9 +1743,14 @@ class EthernityCloudRunner:
         status below one already read is a replica behind and is passed
         over. A PROCESSING order past its deadline is expired (_overdue,
         _expire) where expire_orders is on; with it off the wait ends with
-        RequestError naming the order as live."""
+        RequestError naming the order as live. At each read that is not
+        passed over, the guard the calling thread holds (_calling.guard: a
+        session handle's close(wait=True), EthernityCloudSession._close_guard)
+        is given the read's block, its time and sessionOf's status there; it
+        waits for nothing and changes nothing of the wait."""
         pox = self.contract.pox_contract
         status, told, figures, past, judged, held = Highest(), False, None, None, False, False
+        guard = getattr(self._calling, "guard", None)
         while self.is_running():
             head = self._polled(reads.head)
             read_status, started, (result_at, result_block), terminated, session = self._polled(lambda: (
@@ -1761,6 +1765,8 @@ class EthernityCloudRunner:
             if started and not told:
                 told = True
                 self.logger.info(f"{STARTED} Order {order_id}, at {started}.")
+            if guard is not None:
+                guard(head.number, head.timestamp, int(session[3]))
             if result_block and result_block <= head.number:
                 return SimpleNamespace(head=head.number, result_at=result_at, result_block=result_block,
                                        outcome=None)
@@ -2191,11 +2197,22 @@ class EthernityCloudRunner:
     def settlement(self, order_id: int) -> Dict[str, Any]:
         """What was decided of order `order_id`, read at one block: the
         reader's settlementOf (hours_billed, work_wei, fees_wei,
-        chain_paid_wei, refund_wei, outcome: 0 not judged yet, its figures
-        then those a verdict that pays would give, 1 validated, 2
+        chain_paid_wei, refund_wei, outcome: 0 not judged yet, 1 validated, 2
         invalidated, 3 expired, 4 rejected, 5 reclaimed) and the PoX's
         verdictOf (verdict_word, the low 24 bits of the verdict's word, and
-        judged_at, its time; 0 and 0 for none). The order is read first at
+        judged_at, its time; 0 and 0 for none). For an order no verdict has
+        judged (outcome 0) hours_billed is what a verdict that pays the order
+        with no bound would bill on the record as it stands. A session's spot
+        order that holds no termination answers its duration, the booked
+        hours, until its session holds a close row or the order a result, and
+        from then on the hours from its placement to the latest of the close
+        row's time, its last output row's and its result's, rounded up, one
+        at least and the duration at most, so that each output row that lands
+        after the close row, and then the result, moves the answer; a session
+        with no close row answers its duration until its result lands and the
+        hours to its result from then on; an order that ended before its
+        session's start answers 0, and a terminated one the hours to its
+        termination. The order is read first at
         that block (_getOrder), so that an id the PoX does not hold, for
         which the reader answers zeros, ends the call with
         chain_reads.ReadReverted, the PoX's reason; so does a read of the
@@ -3328,7 +3345,8 @@ class EthernityCloudRunner:
         of the order's session. Returns once the order is PROCESSING; use the
         returned EthernityCloudSession to send_input / wait_output / close.
         The handle holds the request's keys and fields and the trustedzone
-        build the request was sealed to; CLOSED_PAID is told once it is made.
+        build the request was sealed to; CLOSE_BILLS (session.py), how the
+        order is billed, is told once it is made.
         Before anything is read or sent the call is refused
         (request_terms.TermsRefused) where relays_per_hour x the hours of the
         settings, the rows the request buys in each direction, is below
@@ -3360,7 +3378,7 @@ class EthernityCloudRunner:
         close(); a call that fails leaves the runner in progress only for
         the handles it already holds.
         """
-        from .session import CLOSED_PAID, Build, EthernityCloudSession
+        from .session import CLOSE_BILLS, Build, EthernityCloudSession
         closes = self._closes
         with self._run_lock:
             self._refuse_closed_since(closes, "run_session()")
@@ -3414,7 +3432,7 @@ class EthernityCloudRunner:
                         securelock_hash=self.enclave_image_ipfs_hash, trustedzone=self.trustedZoneImage,
                         build=Build(self.trustedzone_image_hash, self.enclave_public_key, self.trustedzone_key_set),
                         securelock=self.securelock_enclave)
-                    self.logger.warning(CLOSED_PAID.format(hours=session.duration_hours, order=self.order_id))
+                    self.logger.warning(CLOSE_BILLS.format(order=self.order_id, hours=session.duration_hours))
                     self._hold_session(run, session)
                 except BaseException as error:
                     # The flag stays set for the handles the runner holds,
@@ -3448,7 +3466,11 @@ class EthernityCloudRunner:
         is not cancelled: NOT_APPROVED is told, and the handle is made as for
         an order of any other status; it sends nothing while the order waits
         for its approval (session.WAITS_FOR_APPROVAL), and serves as any
-        other handle once the order is approved.
+        other handle once the order is approved. Once the handle is made,
+        session.CLOSE_BILLS, how the order is billed, is told where the last
+        read of the order's status the call made holds it PROCESSING (an
+        order read so, or one approved): not of an order that has ended, and
+        not of an OPEN order it did not approve.
         The handle holds no certificate and no key set: its start is verified
         under the builds of the trustedzone's name (_trustedzone_builds), and
         the key set of the build it verifies under is read before its first
@@ -3510,7 +3532,7 @@ class EthernityCloudRunner:
 
     def _attached_session(self, order_id: int, approve: bool) -> "EthernityCloudSession":
         """attach_session's work in the run it holds."""
-        from .session import EthernityCloudSession
+        from .session import CLOSE_BILLS, EthernityCloudSession
         pox, reads = self.contract.pox_contract, self._chain()
         wallet = self.signer.address
 
@@ -3540,17 +3562,21 @@ class EthernityCloudRunner:
         if status == request_terms.ORDER_OPEN and not approve:
             self.logger.warning(NOT_APPROVED.format(order=order_id))
         elif status == request_terms.ORDER_OPEN:
-            self._approve_attached(reads, order_id, request_id)
-        return EthernityCloudSession(self, order_id, keys=keys, request={"challenge_cid": challenge},
-                                     securelock_hash=fields[1] if len(fields) > 1 else None,
-                                     trustedzone=fields[2] if len(fields) > 2 else None)
+            status = self._approve_attached(reads, order_id, request_id)
+        session = EthernityCloudSession(self, order_id, keys=keys, request={"challenge_cid": challenge},
+                                        securelock_hash=fields[1] if len(fields) > 1 else None,
+                                        trustedzone=fields[2] if len(fields) > 2 else None)
+        if status == request_terms.ORDER_PROCESSING:
+            self.logger.warning(CLOSE_BILLS.format(order=order_id, hours=session.duration_hours))
+        return session
 
-    def _approve_attached(self, reads: ChainReads, order_id: int, request_id: int) -> None:
+    def _approve_attached(self, reads: ChainReads, order_id: int, request_id: int) -> int:
         """attach_session()'s approval of OPEN order `order_id` of request
         `request_id`, and of no other order: the order's status and
         orderApprovedAt read at one block every CHAIN_POLL_SECONDS while the
         run lives. Done once the order is PROCESSING, or OPEN no more and
-        approved; an order OPEN no more and never approved ends the call
+        approved, answering the status of that read; an order OPEN no more
+        and never approved ends the call
         (_ended_unapproved). An OPEN order whose end lies too near to run
         (_too_late) is rejected and its request cancelled
         (_rejected_too_near), and where the rejection does not stand its
@@ -3566,7 +3592,7 @@ class EthernityCloudRunner:
                 int(reads.call_at(head.number, pox.functions.orderApprovedAt(order_id)))), reads)
             if status == request_terms.ORDER_PROCESSING or (status != request_terms.ORDER_OPEN and approved_at):
                 self.logger.info(f"Order {order_id} is approved.")
-                return
+                return status
             if status != request_terms.ORDER_OPEN:
                 raise self._ended_unapproved(reads, head.number, order_id, request_id)
             if self._too_late(reads, order_id):

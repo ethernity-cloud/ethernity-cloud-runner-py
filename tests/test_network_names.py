@@ -148,6 +148,16 @@ def test_the_run_allowance_is_result_fields_row_of_the_network(network_name, net
 
 
 @ENTRIES
+def test_the_run_allowance_in_seconds_is_the_limit_of_a_final_result_of_the_network(network_name, network_type):
+    """The seconds of RUN_ALLOWANCE, the limit of a final result where no parameter set is in force, are
+    limitSeconds of the network's row of result-fields.json v6.limits.networks, else of v6.limits.unlisted."""
+    limits = spec_or_skip("result-fields.json", SPEC_COMMIT)["v6"]["limits"]
+    entry = network_entry(network_name, network_type)
+    row = next((r for r in limits["networks"] if r["network"] == entry.SPEC_NAME), limits["unlisted"])
+    assert entry.RUN_ALLOWANCE[0] == row["limitSeconds"]
+
+
+@ENTRIES
 def test_the_input_limit_is_result_fields_row_of_the_network(network_name, network_type):
     limits = spec_or_skip("result-fields.json", SPEC_COMMIT)["v6"]["limits"]
     entry = network_entry(network_name, network_type)

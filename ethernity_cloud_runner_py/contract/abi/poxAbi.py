@@ -113,6 +113,7 @@ POX_ABI = [
     _function("orderResultAt", _ORDER, [("at", "uint64"), ("blockNumber", "uint64")]),
     _function("orderResultDigest", _ORDER, [("", "bytes32")]),
     _function("orderTerminatedAt", _ORDER, [("", "uint64")]),
+    _function("orderCloseRowAt", _ORDER, [("", "uint64")]),
     _function("orderTerms", _ORDER, [("pricePerCuHourWei", "uint256"), ("gflops", "uint32"),
                                      ("chainFeeWei", "uint256"), ("gasPriceCapWei", "uint256"),
                                      ("gasAllocated", "uint256"), ("tokenPerPol", "uint256")]),

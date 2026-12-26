@@ -22,7 +22,7 @@ from ethernity_cloud_runner_py.result_keys import FileKeyStore
 from ethernity_cloud_runner_py.request_terms import REQUEST_BOOKED
 from ethernity_cloud_runner_py.runner import (ENDED_STANDS, ENDED_UNAPPROVED, NOT_APPROVED, RECOVER, TOO_NEAR_BOOKED,
                                               NoNodeError, RequestError)
-from ethernity_cloud_runner_py.session import WAITS_FOR_APPROVAL, SessionError
+from ethernity_cloud_runner_py.session import CLOSE_BILLS, WAITS_FOR_APPROVAL, SessionError
 from runner_world import COMPOSE, SECURELOCK_TREE, TRUSTEDZONE, TRUSTEDZONE_TREE, WALLET
 from session_world import CHALLENGE_CID, gate, input_rows, session_world
 from suite2_reference import hexbytes, spec
@@ -55,6 +55,28 @@ def _attaching(monkeypatch, tmp_path, status=1, keys=True, newest=None, builds=N
     w.mine()
     w.key_pem = key_pem
     return w
+
+
+def _bills(w):
+    """The lines of CLOSE_BILLS the runner told, (level, message)."""
+    return [record for record in w.logged.records if record[1].startswith("A paying verdict without a bound bills")]
+
+
+def test_attach_session_of_an_order_that_is_processing_tells_how_it_is_billed_once(monkeypatch, tmp_path):
+    w = _attaching(monkeypatch, tmp_path)
+    session = w.runner.attach_session(w.order_id)
+    assert _bills(w) == [("WARNING", CLOSE_BILLS.format(order=w.order_id, hours=session.duration_hours))]
+    assert session.duration_hours == 1 and w.chain.sent == []
+
+
+def test_attach_session_of_an_order_that_has_ended_tells_no_bill_and_sends_nothing(monkeypatch, tmp_path):
+    w = _attaching(monkeypatch, tmp_path)
+    w.terminate()
+    w.result(b"v3:the stored result")
+    w.mine()
+    session = w.runner.attach_session(w.order_id)
+    assert session.order_id == w.order_id and session in w.runner._sessions
+    assert _bills(w) == [] and w.chain.sent == []
 
 
 def test_a_runner_that_made_none_of_a_session_takes_it_up_reads_its_rows_and_sends_an_input(monkeypatch, tmp_path):
@@ -243,6 +265,7 @@ def test_attach_session_without_approving_takes_an_open_order_up_and_its_handle_
     assert (order["status"], order["approved_at"], w.pox.requests[0]["status"]) == (0, 0, 1)
     assert w.chain.sent == [] and session in w.runner._sessions
     assert NOT_APPROVED.format(order=w.order_id) in w.logged.texts().split("\n")
+    assert _bills(w) == []
     assert NOT_APPROVED.format(order=w.order_id) == (
         f"Order {w.order_id} waits for its approval and was not approved: its handle sends nothing until the order "
         f"is approved, which attach_session({w.order_id}) does.")
@@ -262,10 +285,34 @@ def test_attach_session_without_approving_takes_an_open_order_up_and_its_handle_
 
 
 def test_attach_session_with_its_default_approves_an_open_order(monkeypatch, tmp_path):
+    """The order approved, CLOSE_BILLS is told once, after the line that the order is approved."""
     w = _attaching(monkeypatch, tmp_path, status=0)
-    w.runner.attach_session(w.order_id, approve=True)
+    session = w.runner.attach_session(w.order_id, approve=True)
     assert w.pox.orders[w.order_id]["status"] == 1
     assert NOT_APPROVED.format(order=w.order_id) not in w.logged.texts()
+    bills = CLOSE_BILLS.format(order=w.order_id, hours=session.duration_hours)
+    assert _bills(w) == [("WARNING", bills)]
+    messages = [message for _, message in w.logged.records]
+    assert messages.index(bills) > messages.index(f"Order {w.order_id} is approved.")
+
+
+def test_an_open_order_another_sender_approves_and_that_ends_before_the_next_read_gets_its_handle_and_no_bill(
+        monkeypatch, tmp_path):
+    """Order 7 is approved by another sender and ends with its result as the call's approval is handed over: the
+    approval reverts, the next read holds the order ended with its approval time, its handle is made and no
+    CLOSE_BILLS is told."""
+    w = _attaching(monkeypatch, tmp_path, status=0)
+
+    def approved_and_ended():
+        now = w.chain.blocks[-1]["timestamp"]
+        w.pox.orders[w.order_id].update(status=2, approved_at=now, result_at=now, result_block=w.chain.head)
+
+    _on_first_send(w, approved_and_ended)
+    session = w.runner.attach_session(w.order_id)
+    assert session.order_id == w.order_id and session in w.runner._sessions
+    assert _sent(w) == [("_approveOrder", w.order_id)]
+    assert f"Order {w.order_id} is approved." in w.logged.texts().split("\n")
+    assert _bills(w) == []
 
 
 @pytest.mark.parametrize("stands", ["open", "processing", "ended"])

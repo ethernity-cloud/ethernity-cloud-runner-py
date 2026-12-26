@@ -13,6 +13,7 @@ from eth_utils import keccak
 
 from ethernity_cloud_runner_py.contract.abi import poxAbi
 from ethernity_cloud_runner_py.contract.abi.keySetAbi import APPROVALS_ABI
+from ethernity_cloud_runner_py.request_terms import SET_LIMIT_SECONDS
 from litvm_spec import SPEC_COMMIT, abi_or_skip, spec_or_skip
 
 # Each fragment list with the ABI file abi-selectors.json names it under and
@@ -100,6 +101,25 @@ def test_the_tokens_fragments_are_its_abi_files_and_faucet_is_its_signatures_sel
         entry = _entry_of(abi, fragment)
         assert _shape(fragment["inputs"]) == _shape(entry["inputs"])
         assert _shape(fragment["outputs"]) == _shape(entry["outputs"])
+
+
+def test_order_close_row_at_is_its_entry_and_set_limit_seconds_names_limit_seconds(selectors):
+    """orderCloseRowAt(uint256), a view of one uint64, is its entry of abi-selectors.json (0x8bd01cf6) under
+    EthernityImplementationV2_2_0.json and of that ABI file; the position SET_LIMIT_SECONDS is member 32 of
+    PARAMETER_SET, limitSeconds, as IPoxMatching.json's parameterSet names it."""
+    [fragment] = [f for f in poxAbi.POX_ABI if f["name"] == "orderCloseRowAt"]
+    assert _signature(fragment) == "orderCloseRowAt(uint256)"
+    [entry] = [e for e in selectors["entries"]
+               if e["abi"] == HELD[0][1] and e["kind"] == "function" and e["signature"] == "orderCloseRowAt(uint256)"]
+    assert entry["selector"] == "0x8bd01cf6" == "0x" + keccak(text=_signature(fragment)).hex()[:8]
+    held = _entry_of(abi_or_skip(HELD[0][1], SPEC_COMMIT, HELD[0][2]), fragment)
+    assert _shape(fragment["outputs"]) == _shape(held["outputs"]) == [("", "uint64", None, [])]
+    assert fragment["stateMutability"] == held["stateMutability"] == "view"
+    assert SET_LIMIT_SECONDS == 32 and poxAbi.PARAMETER_SET[SET_LIMIT_SECONDS][0] == "limitSeconds"
+    matching = abi_or_skip("IPoxMatching.json", SPEC_COMMIT, HELD[4][2])
+    [parameter_set] = [e for e in (matching["abi"] if isinstance(matching, dict) else matching)
+                       if e.get("name") == "parameterSet"]
+    assert parameter_set["outputs"][0]["components"][SET_LIMIT_SECONDS]["name"] == "limitSeconds"
 
 
 def test_the_add_is_the_selector_of_runner_terms(selectors):

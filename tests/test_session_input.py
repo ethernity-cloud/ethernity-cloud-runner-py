@@ -7,8 +7,10 @@ digest at its seq, the pointer of its sealed object and the tag under the
 order's proof key and the start's task wallet) sent through the handle's
 sender; the handle the order and the row's
 position; what refuses an input before anything is sent. The chain is the
-stand-in (session_world.py), its PoX's addInput the contract's; the API is
-the Kubo stand-in."""
+stand-in (session_world.py), its PoX's addInput the contract's, which refuses
+a row whose first byte is 0x02 that is not the order's close row ("close row
+invalid") and closes the session's inputs at its close row alone, recording
+its block's time (orderCloseRowAt); the API is the Kubo stand-in."""
 import hashlib
 import re
 import threading
@@ -21,6 +23,7 @@ from ethernity_cloud_runner_py.ipfs import StorageRefused, pointer_cid
 from ethernity_cloud_runner_py.key_sets import KeySet
 from ethernity_cloud_runner_py.request_terms import TermsRefused
 from ethernity_cloud_runner_py.runner import SESSION_ROWS_LEAST
+from ethernity_cloud_runner_py.sends import Send, SendRefused
 from ethernity_cloud_runner_py.session import (DEFAULT_MESSAGE_MAX_BYTES, MAX_SESSION_MESSAGES, NO_INPUT_STORAGE,
                                                SEND_CUTOFF_SECONDS, SESSION_BYTES, SessionError, size_text)
 from ethernity_cloud_runner_py.session_rows import input_checksum, input_row
@@ -121,6 +124,44 @@ def test_a_row_outside_the_layouts_takes_no_seq_and_the_input_after_it_carries_t
     w.mine()
     assert w.session.send_input("after") == {"order_id": w.order_id, "position": 1}
     assert int.from_bytes(input_rows(w)[1][1:9], "big") == 0
+
+
+def test_a_row_of_0x02_that_is_not_the_orders_close_row_is_refused_and_the_close_row_closes_the_inputs(monkeypatch):
+    """session-rows.json reading.refused close-short, close-ten-bytes and close-other-order, each sent as an input row
+    of the order by its requester through the runner's sender: refused "close row invalid", the session at status
+    1 with its input count and head as they stood and no close row's time; a row of 513 bytes whose first byte is
+    0x02: "row invalid"; suite2Inputs.accepted close-with-depth then lands, the session at status 2 and
+    orderCloseRowAt its block's time."""
+    w = _session(monkeypatch)
+    pox, order_id = w.pox_contract, w.order_id
+
+    def send(row, effect=lambda block: False):
+        return w.runner._sends().send(Send("An input row", lambda: pox.functions.addInput(order_id, row), effect))
+
+    def stands():
+        session = pox.functions.sessionOf(order_id).call()
+        return int(session[3]), int(session[5]), bytes(session[11]), int(pox.functions.orderCloseRowAt(order_id).call())
+
+    before = stands()
+    assert before[0] == 1 and before[3] == 0
+    refused = {case["name"]: hexbytes(case["row"]) for case in w.sr["reading"]["refused"]}
+    for name in ("close-short", "close-ten-bytes", "close-other-order"):
+        assert refused[name][0] == 0x02
+        with pytest.raises(SendRefused) as raised:
+            send(refused[name])
+        assert raised.value.reason == "execution reverted: close row invalid", name
+        assert stands() == before, name
+    with pytest.raises(SendRefused) as raised:
+        send(b"\x02" + int(order_id).to_bytes(8, "big") + bytes(504))
+    assert raised.value.reason == "execution reverted: row invalid"
+    assert stands() == before and input_rows(w) == []
+    close = next(case for case in w.sr["suite2Inputs"]["accepted"] if case["name"] == "close-with-depth")
+    landed = send(hexbytes(close["row"]),
+                  lambda block: pox.functions.orderCloseRowAt(order_id).call(block_identifier=block) != 0)
+    block = int(landed.receipt["blockNumber"])
+    status, inputs, _, closed_at = stands()
+    assert (status, inputs) == (2, 1) and closed_at == w.chain.blocks[block]["timestamp"]
+    assert input_rows(w) == [hexbytes(close["row"])]
 
 
 def test_a_lost_answer_to_an_inputs_send_leaves_one_row(monkeypatch):

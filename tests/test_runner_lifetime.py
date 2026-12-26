@@ -31,7 +31,7 @@ from ethernity_cloud_runner_py.errors import RunEndedError
 from ethernity_cloud_runner_py.key_sets import KeySet
 from ethernity_cloud_runner_py.runner import EthernityCloudRunner
 from ethernity_cloud_runner_py.sends import Send, Sender
-from ethernity_cloud_runner_py.session import CLOSED_PAID, EthernityCloudSession, SessionError
+from ethernity_cloud_runner_py.session import CLOSE_BILLS, EthernityCloudSession, SessionError
 from ethernity_cloud_runner_py.session_rows import close_row, read_input_row
 from ethernity_cloud_runner_py.proof_tags import OrderOf, proof_key
 from request_standin import Kubo
@@ -502,9 +502,9 @@ def test_a_handle_sends_and_reads_through_the_contract_it_was_made_with(chain):
     assert {wallet for _, wallet in chain.wallets} == {WALLET}
 
 
-def test_run_session_says_what_the_order_is_paid_for_once_its_handle_is_made(chain):
-    """The session's request is of one hour: after the line that the order is processing, CLOSED_PAID with
-    the hours written 1."""
+def test_run_session_tells_how_the_order_is_billed_once_its_handle_is_made(chain):
+    """The session's request is of one hour: after the line that the order is processing, CLOSE_BILLS with
+    the hours written 1, once."""
     in_session(chain)
     runner = _runner(AMOY)
     logged = Logged()
@@ -513,7 +513,9 @@ def test_run_session_says_what_the_order_is_paid_for_once_its_handle_is_made(cha
     _open(runner)
     messages = [message for _, message in logged.records]
     processing = messages.index(f"Session order {ORDER} is processing")
-    assert ("WARNING", CLOSED_PAID.format(hours=1, order=ORDER)) in logged.records[processing + 1:]
+    assert ("WARNING", CLOSE_BILLS.format(order=ORDER, hours=1)) in logged.records[processing + 1:]
+    assert [record for record in logged.records if record[1].startswith("A paying verdict without a bound")] == [
+        ("WARNING", CLOSE_BILLS.format(order=ORDER, hours=1))]
 
 
 def test_an_input_is_sealed_to_the_key_set_and_signed_with_the_key_the_handle_was_made_with(chain, monkeypatch):

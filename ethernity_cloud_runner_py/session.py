@@ -46,9 +46,10 @@ from .ipfs import ETHERNITY_GATEWAY, cid_pointer, pointer_cid
 from .key_sets import KeySet
 from .output_seal import OBJECT_KINDS, OUTPUT_OBJECT_MAX_BYTES, read_output_object
 from .proof_tags import OrderOf, proof_key
-from .request_terms import SET_ALLOWANCE_SECONDS, SET_INPUT_SECONDS, SET_MESSAGE_MAX_BYTES
+from .request_terms import (SET_ALLOWANCE_SECONDS, SET_INPUT_SECONDS, SET_LIMIT_SECONDS, SET_MESSAGE_MAX_BYTES,
+                            set_in_force)
 from .runner import CHAIN_POLL_SECONDS, _FailedReads
-from .sends import Send, Sender
+from .sends import Send, SendRefused, SendReverted, Sender
 from .session_rows import (close_row, fold_head, input_checksum, input_row, read_input_row, read_output_row,
                            start_check, start_head)
 from .suite2_envelope import KIND_SESSION_INPUT, seal
@@ -82,11 +83,43 @@ NO_INPUT_STORAGE = ("No IPFS API of the caller's own is set: a session's inputs 
 # What a send of a handle whose order waits for its approval raises
 # (attach_session with approve=False): nothing was sent.
 WAITS_FOR_APPROVAL = "Order {order} waits for its approval: nothing was sent. attach_session({order}) approves it."
-# What is told of a session's order where a whole hour or more of it is left
-# before its close row is sent, and of the hours it buys: a spot order is
-# paid for the hours it was placed for unless it is terminated.
-CLOSED_PAID = ("Closed by its close row this order is paid for its {hours} hours; terminate() ends it at the hours "
-               "served, and so does terminate_order({order}).")
+# What a session's order is billed (spec/runner-terms.json rules.close): a
+# spot order whose session its data owner closes with a close row and does
+# not terminate is billed by a paying verdict without a bound from its
+# placement to the latest of the close row's block time, the time of the
+# session's last output row and the time of its result, in whole hours
+# rounded up, one hour at least and the booked hours at most, and the verdict
+# refunds the rest of the escrow; one that holds a result, no close row and
+# no termination is billed the same to the time of its result, and no hours
+# where its session never started; one that holds no result, no close row and
+# no termination its booked hours; one its data owner terminates to its
+# termination, whatever close row it holds. Told by run_session() once its
+# handle is made, by attach_session() once it has made the handle of an order
+# that is PROCESSING, and by close() before its close row where 3,600 s or
+# more of the order are left.
+CLOSE_BILLS = ("A paying verdict without a bound bills order {order}: closed by its close row and not terminated, "
+               "from its placement to the latest of that row, its session's last output row and its result, in "
+               "whole hours rounded up, one at least and its {hours} booked hours at most; with a result, no close "
+               "row and no termination, the same to the time of its result, and no hours where its session never "
+               "started; with no result, no close row and no termination, its {hours} booked hours; terminated, to "
+               "its termination, whatever close row it holds; and it refunds the rest of the escrow. terminate() ends "
+               "the bill at the termination, and so does terminate_order({order}).")
+# What close(wait=True) tells once of an order whose session its close row
+# closed and that holds no result `seconds` after the close row's block time,
+# once the limit of a final result has passed with 3,600 s or more of the
+# order left (_close_guard): a paying verdict without a bound bills it to the
+# latest of the close row's time, the session's last output row's and the
+# result's, the booked hours at most. `so_far` is CLOSE_SO_FAR or nothing.
+CLOSE_AWAITS = ("Order {order} holds no result {seconds} s after its close row. A paying verdict without a bound bills "
+                "it to the latest of that row, its session's last output row and its result, its {hours} booked hours "
+                "at most{so_far}. terminate() ends the bill at the termination, and so does terminate_order({order}).")
+# The hours the reader's settlementOf answers at `block` of an order whose
+# session its close row closed, with no result and no termination: from its
+# placement to the later of the close row's time and the last output row's,
+# rounded up, one at least and the booked hours at most, which each output
+# row that lands and then the result move.
+CLOSE_SO_FAR = ("; at block {block} the reader's settlementOf answers hoursBilled {billed}, the hours to the later of "
+                "the two rows, which each output row that lands and then the result move")
 # What terminate() tells before the termination is sent; and of the lowest
 # input no output answers, on its way for `seconds` of `limit`, the seconds
 # past which it is late at a termination. The seconds count from the later of
@@ -339,6 +372,12 @@ class EthernityCloudSession:
         # handles.
         self._summary: Optional[Dict[str, Any]] = None
         self._summarized = False
+        # The guard of close(wait=True) (_close_guard): the block time of the
+        # session's close row once orderCloseRowAt answered it, the limit of a
+        # final result in seconds once read, and whether CLOSE_AWAITS was told.
+        self._close_row_at: Optional[int] = None
+        self._result_limit: Optional[int] = None
+        self._awaits_told = False
         # The handle's reads that fail, across the reads of its waits: told
         # at WARNING once they have failed for READS_FAILING_SECONDS with
         # none answering between, and once more when a read answers
@@ -371,22 +410,24 @@ class EthernityCloudSession:
             raise SessionError(self._detached)
 
     @contextmanager
-    def _working(self) -> Iterator[None]:
+    def _working(self, guard: Optional[Callable[[int, int, int], None]] = None) -> Iterator[None]:
         """Within it the calling thread works for this handle: the runner's
         reads and waits made meanwhile (EthernityCloudRunner._polled,
         _ended_run) end once the runner's close() has detached the handle,
         and the errors.RunEndedError they then raise is raised as the
-        handle's SessionError."""
+        handle's SessionError. `guard` is what the runner's wait for the
+        order's end (EthernityCloudRunner._order_end) runs at each of its
+        reads meanwhile, None for nothing (runner._calling.guard)."""
         calling = self.runner._calling
-        held = getattr(calling, "session", None)
-        calling.session = self
+        held = getattr(calling, "session", None), getattr(calling, "guard", None)
+        calling.session, calling.guard = self, guard
         try:
             yield
         except RunEndedError:
             self._require_attached()
             raise
         finally:
-            calling.session = held
+            calling.session, calling.guard = held
 
     def _pause(self) -> None:
         """The pause between two reads of a wait: CHAIN_POLL_SECONDS of the
@@ -434,7 +475,7 @@ class EthernityCloudSession:
         except RunEndedError:
             raise
         except Exception as error:
-            self.runner.logger.debug(f"Session {order_id}: a read failed ({provider_message(error)}); it is made again")
+            self._read_failed(provider_message(error))
             self._failed_reads.failed(error)
             return
         state = State(str(s[0]), int(s[1]), int(s[2]), int(s[3]), int(s[4]), int(s[5]), int(s[6]), int(s[7]),
@@ -474,6 +515,11 @@ class EthernityCloudSession:
         if self.start is None:
             return
         self._give(state)
+
+    def _read_failed(self, message: str) -> None:
+        """Tells at DEBUG a read of the handle that failed with `message`,
+        which is made again."""
+        self.runner.logger.debug(f"Session {self.order_id}: a read failed ({message}); it is made again")
 
     def _walk(self, event: str, held: int, head: bytes, count: int, last_block: int, state_head: bytes) -> List[Row]:
         """The rows of the order of `event` (OutputRow or InputRow) at the
@@ -1070,12 +1116,13 @@ class EthernityCloudSession:
         nothing is sent to a session of status 2 or 3; where the rows bought
         leave no place for the close row among the inputs the order is
         terminated instead (EthernityCloudRunner.terminate_order); else
-        CLOSED_PAID is told where 3,600 s or more of the order are left, and
-        the close row (session_rows.close_row: 0x02 and the order) goes
-        through the handle's sender, its effect sessionOf's status 2 or 3.
-        With `wait` it answers the order's result as the handle sums it up
-        (_summarize), else None. Once a summary was answered, a later call
-        answers the same and reads nothing."""
+        CLOSE_BILLS is told where 3,600 s or more of the order are left at
+        the block of that read, and the close row goes through the handle's
+        sender (_send_close_row). With `wait` it answers the order's result
+        as the handle sums it up (_summarize), the guard of the close row
+        (_close_guard) run at each read of its wait for the order's end, else
+        None. Once a summary was answered, a later call answers the same and
+        reads nothing."""
         self._require_attached()
         if self._summarized:
             return self._summary if wait else None
@@ -1091,13 +1138,106 @@ class EthernityCloudSession:
                 self.runner.terminate_order(order_id)
             else:
                 if self.end - state.timestamp >= HOUR_SECONDS:
-                    self.runner.logger.warning(CLOSED_PAID.format(hours=self.duration_hours, order=order_id))
-                pox, reads, row = self._pox, self._reads, close_row(order_id)
-                self._sender().send(Send(
-                    f"The close row of session {order_id}", lambda: pox.functions.addInput(order_id, row),
-                    lambda block: int(reads.call_at(block, pox.functions.sessionOf(order_id))[3]) in (2, 3)))
-                self.runner.logger.info(f"The close row of session {order_id} is on the chain.")
-        return self._summarize() if wait else None
+                    self.runner.logger.warning(CLOSE_BILLS.format(order=order_id, hours=self.duration_hours))
+                self._send_close_row()
+        return self._summarize(guarded=True) if wait else None
+
+    def _send_close_row(self) -> None:
+        """The close row (session_rows.close_row: 0x02 and the order) through
+        the handle's sender, its effect orderCloseRowAt not 0 at the block it
+        is judged at; a send that landed is told. A close row refused
+        (sends.SendRefused) or mined reverted (sends.SendReverted) decides
+        nothing by itself: the session is read again as before a send
+        (_ready), and where that read holds it at status 2 or 3 (its inputs
+        closed, or the session closed by the order's end) the error's message
+        is told in the place of the line of a session that takes no close
+        row, and close() goes on as for such a session; where it holds status
+        1 the error is raised."""
+        pox, reads, order_id = self._pox, self._reads, self.order_id
+        row = close_row(order_id)
+        try:
+            self._sender().send(Send(
+                f"The close row of session {order_id}", lambda: pox.functions.addInput(order_id, row),
+                lambda block: int(reads.call_at(block, pox.functions.orderCloseRowAt(order_id))) != 0))
+        except (SendRefused, SendReverted) as refused:
+            if self._ready().status not in (2, 3):
+                raise
+            self.runner.logger.warning(str(refused))
+            return
+        self.runner.logger.info(f"The close row of session {order_id} is on the chain.")
+
+    def _close_guard(self, block: int, timestamp: int, status: int) -> None:
+        """The guard of close(wait=True), run at each read of the wait for
+        the order's end (EthernityCloudRunner._order_end) with that read's
+        block `block`, its time `timestamp` and the session's status there;
+        it waits for nothing and holds the wait back at no read. At a read
+        that holds the session at status 2 (its inputs closed by its close
+        row, no result, no termination) with 3,600 s or more of the order
+        left (the handle's end less `timestamp`), before CLOSE_AWAITS is
+        told: orderCloseRowAt is read at `block` and its answer, the close
+        row's block time, kept from then on, an answer of 0 being a read that
+        failed; the limit of a final result is read once, at the block of the
+        first read that holds that time (_result_limit_at); at the first read
+        at or past the close row's time plus the limit, CLOSE_AWAITS is told,
+        once a handle, its seconds `timestamp` less the close row's time and
+        its clause the hours the reader answers at `block` (_so_far). A read
+        of the guard that fails is told at DEBUG as the handle's own failed
+        read is, counted with no failed reads, and made again at the wait's
+        next read. Nothing is told at any other read."""
+        if self._awaits_told or status != 2 or self.end - timestamp < HOUR_SECONDS:
+            return
+        try:
+            if self._close_row_at is None:
+                at = int(self._reads.call_at(block, self._pox.functions.orderCloseRowAt(self.order_id)))
+                if at == 0:
+                    self._read_failed(f"orderCloseRowAt answers 0 at block {block}")
+                    return
+                self._close_row_at = at
+            if self._result_limit is None:
+                self._result_limit = self._result_limit_at(block)
+        except RunEndedError:
+            raise
+        except Exception as error:
+            self._read_failed(provider_message(error))
+            return
+        seconds = timestamp - self._close_row_at
+        if seconds < self._result_limit:
+            return
+        self._awaits_told = True
+        self.runner.logger.warning(CLOSE_AWAITS.format(order=self.order_id, seconds=seconds, hours=self.duration_hours,
+                                                       so_far=self._so_far(block)))
+
+    def _result_limit_at(self, block: int) -> int:
+        """The limit of a final result in seconds: limitSeconds of the
+        parameter set in force at the order's approval (the newest whose
+        effectAt is at or before the handle's approval time,
+        request_terms.set_in_force), its sets read at `block` through the
+        handle's terms reads; else the seconds of the network's run allowance
+        (RUN_ALLOWANCE), which result-fields.json v6.limits.networksRule
+        states equal to the network's limitSeconds."""
+        held = set_in_force(self._terms_reads().parameter_sets(block), self.approved_at)
+        return self.runner.network_config.RUN_ALLOWANCE[0] if held is None else int(held[SET_LIMIT_SECONDS])
+
+    def _so_far(self, block: int) -> str:
+        """CLOSE_SO_FAR with the hoursBilled the reader's settlementOf answers
+        of the order at `block`; the empty string where that read fails, or
+        where it answers hoursBilled 0 or an outcome other than 0 (zeros are
+        the reader's answer of an order the PoX does not hold), told at
+        DEBUG."""
+        order_id = self.order_id
+        try:
+            answer = self._reads.call_at(block, self._terms_reads().reader.functions.settlementOf(order_id))
+        except RunEndedError:
+            raise
+        except Exception as error:
+            message = provider_message(error)
+        else:
+            billed, outcome = int(answer[0]), int(answer[5])
+            if billed != 0 and outcome == 0:
+                return CLOSE_SO_FAR.format(block=block, billed=billed)
+            message = f"the reader answers hoursBilled {billed} and outcome {outcome} at block {block}"
+        self.runner.logger.debug(f"The settlement of order {order_id} was not read ({message})")
+        return ""
 
     def terminate(self, wait: bool = True) -> Optional[Dict[str, Any]]:
         """Terminates the order (EthernityCloudRunner.terminate_order) once
@@ -1160,11 +1300,13 @@ class EthernityCloudSession:
             return row.position, max(0, state.timestamp - max(landed, state.started_at + allowance)), limit
         return None
 
-    def _summarize(self) -> Optional[Dict[str, Any]]:
+    def _summarize(self, guarded: bool = False) -> Optional[Dict[str, Any]]:
         """The order's result as the handle sums it up, once the order has
         ended and a read holds every row of its session: the result's dict as
         get_result_from_order reads it with the keys and the fields of the
-        handle's request (EthernityCloudRunner._order_result), with
+        handle's request (EthernityCloudRunner._order_result, whose wait for
+        the order's end runs _close_guard at each of its reads where
+        `guarded`, close(wait=True)'s summary), with
         `unanswered`, the handles of the input rows no output row answers, and
         `fold_matches`: None where outputs_counted is None, else whether that
         many rows at the least are held and field 9 is the start head folded
@@ -1182,7 +1324,7 @@ class EthernityCloudSession:
         out of the runner's handles. An error the result's read raises is
         raised and the handle is kept; a read the runner's close() ended
         raises the handle's SessionError."""
-        with self._working():
+        with self._working(self._close_guard if guarded else None):
             read = self.runner._order_result(self.order_id, self._keys, dict(self._request))
         if read is None:
             self._require_attached()

@@ -65,6 +65,7 @@ QUOTE_PAGE_DEFAULT = 650
 NO_NODE = 2 ** 256 - 1
 # The fields of IPoxMatching.ParameterSet the runner reads, by position.
 SET_EFFECT_AT, SET_MESSAGE_MAX_BYTES, SET_FILE_MAX_BYTES = 0, 30, 31
+SET_LIMIT_SECONDS = 32
 SET_INPUT_SECONDS = 34
 SET_ALLOWANCE_SECONDS, SET_ALLOWANCE_BLOCKS = 36, 37
 # A request's and an order's states.
@@ -350,6 +351,15 @@ def ledger_charge(balance: int, amount: int) -> Tuple[int, int]:
     as far as it goes, the rest is pulled from the token."""
     taken = min(balance, amount)
     return taken, amount - taken
+
+
+def set_in_force(sets: List[tuple], approved: int) -> Optional[tuple]:
+    """The parameter set of `sets` an order approved at `approved` is held
+    to: the newest whose effectAt is at or before it; None where none is."""
+    in_force = [s for s in sets if int(s[SET_EFFECT_AT]) <= approved]
+    if not in_force:
+        return None
+    return max(in_force, key=lambda s: int(s[SET_EFFECT_AT]))
 
 
 def file_max_bytes(sets: List[tuple], now: int) -> int:
