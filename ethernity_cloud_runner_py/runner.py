@@ -1,5 +1,4 @@
 import os
-import re
 import time
 import threading
 import weakref
@@ -41,7 +40,6 @@ from .result_seal import RESULT_TXT_MAX_BYTES, ResultRefused, open_result
 from .suite2_envelope import KIND_CHALLENGE, KIND_INPUT, KIND_PAYLOAD, SealOf
 from .suite2_kem import KEM
 from .enums import (
-    ZERO_CHECKSUM,
     ECNetwork,
     ECEvent,
     ECStatus,
@@ -199,6 +197,10 @@ SESSION_ROWS_LEAST = 2
 NO_STORAGE = ("No IPFS API of the caller's own is set: a run's files are added to a Kubo RPC API the caller names "
               "with set_storage_ipfs(url, token) before the run, and no payload intake serves a network of this "
               "release. Nothing was sent.")
+# What payload_metadata() and input_metadata() raise on a runner that holds
+# no keys of a request, whose digests are made under them.
+NO_REQUEST_KEYS = ("The payload and input strings of a request hold digests under the keys of its challenge, and "
+                   "this runner holds none: image_metadata() draws them. Nothing was sealed or added.")
 
 
 class RequestError(RuntimeError):
@@ -1053,33 +1055,53 @@ class EthernityCloudRunner:
         if cid is None:
             raise ValueError("Failed to upload the sealed object to IPFS.")
         return cid
+    def _request_digest(self, role: str, plaintext: bytes) -> str:
+        """The digest of `plaintext` in the string of `role` ("payload" or
+        "input") of the request being made, as 64 lower-case hex digits:
+        task_digest.request_digest under the request digest key of the client
+        challenge of request_keys, the keys of the request in hand, made for
+        this call and kept nowhere. RuntimeError (NO_REQUEST_KEYS) on a runner
+        that holds no keys of a request."""
+        if self.request_keys is None:
+            raise RuntimeError(NO_REQUEST_KEYS)
+        key = task_digest.request_digest_key(self.request_keys.client_challenge)
+        return task_digest.request_digest(key, role, plaintext).hex()
     def payload_metadata(self, code: str) -> str:
         """The payload string of the request being made (metadata2),
-        `v4:<cid>:<sha256 of the code>`: the code sealed as kind 0x02
-        (_request_object), its plain SHA-256 as 64 lower-case hex digits."""
-        script_checksum = sha256(code, True)
-        if not re.fullmatch(r"[0-9a-f]{64}", script_checksum):
-            raise ValueError(f"payload checksum is not a plain sha256 hex digest: {script_checksum!r}")
-        self.script_hash = self._request_object(code.encode("utf-8"), KIND_PAYLOAD)
+        `v4:<cid>:<digest>`: the code sealed as kind 0x02 (_request_object),
+        and the payload's digest of its UTF-8 bytes, the plaintext the
+        envelope seals, under the request digest key of the request's client
+        challenge (_request_digest). RuntimeError (NO_REQUEST_KEYS), before
+        anything is sealed or added, on a runner that holds no keys of a
+        request."""
+        plaintext = code.encode("utf-8")
+        digest = self._request_digest("payload", plaintext)
+        self.script_hash = self._request_object(plaintext, KIND_PAYLOAD)
         self.logger.info(f"Uploaded sealed code to IPFS: {self.script_hash}")
-        return payload_string(self.script_hash, script_checksum)
+        return payload_string(self.script_hash, digest)
     def input_metadata(self) -> str:
         """The input string of the request being made (metadata3):
-        `v4:<cid>:<sha256>` for the run's input dataset sealed as kind 0x03,
-        `v4::<ZERO_CHECKSUM>` for a run without one, `v4s::<ZERO_CHECKSUM>`
-        for a session's request, which carries no input. The node fetches the
-        CID into the task's input.txt; the trustedzone opens it and checks its
-        SHA-256 against the checksum, then hands it to the securelock as
-        ___etny_data_set___ / ecld.input."""
+        `v4:<cid>:<digest>` for the run's input dataset sealed as kind 0x03,
+        `v4::<digest>` for a run without one and `v4s::<digest>` for a
+        session's request, which carries no input: the input's digest of its
+        UTF-8 bytes, the plaintext the envelope seals, of the empty plaintext
+        where there is no input and on a session's request, under the request
+        digest key of the request's client challenge (_request_digest). The
+        node fetches the CID into the task's input.txt; the trustedzone opens
+        it and holds it to the digest, then hands it to the securelock as
+        ___etny_data_set___ / ecld.input. RuntimeError (NO_REQUEST_KEYS),
+        before anything is sealed or added, on a runner that holds no keys of
+        a request."""
         session = getattr(self, "_session_request", False)
         input_data = None if session else getattr(self, "input_data", None)
+        plaintext = input_data.encode("utf-8") if input_data else b""
+        digest = self._request_digest("input", plaintext)
         if not input_data:
             self.file_set_hash = ""
-            return input_string("", ZERO_CHECKSUM, session)
-        input_checksum = sha256(input_data, True)
-        self.file_set_hash = self._request_object(input_data.encode("utf-8"), KIND_INPUT)
+            return input_string("", digest, session)
+        self.file_set_hash = self._request_object(plaintext, KIND_INPUT)
         self.logger.info(f"Uploaded sealed input to IPFS: {self.file_set_hash}")
-        return input_string(self.file_set_hash, input_checksum, False)
+        return input_string(self.file_set_hash, digest, False)
     # ---- the request on the PoX ----
 
     def _sends(self) -> Sender:
@@ -2890,8 +2912,8 @@ class EthernityCloudRunner:
         retry_delay: seconds to wait between resubmissions.
         input_data: the task's input dataset, a string the payload reads as
         ___etny_data_set___ (ecld.input). It travels sealed to the
-        trustedzone's suite-2 key, which verifies it against the sha256 in
-        the request.
+        trustedzone's suite-2 key, which holds it to the input's digest the
+        request carries under the request digest key (input_metadata).
 
         Thread-safety: task state (do_request, order, result, ...) lives on
         THIS instance, and two interleaved runs would track the same order,

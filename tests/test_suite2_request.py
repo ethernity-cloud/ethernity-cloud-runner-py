@@ -4,7 +4,8 @@ input strings name suite 2; the challenge's line opens to the blob of the
 request's own keys, which the key store keeps under the CID; the payload and
 the input are bound to the runner's wallet, the network's chain and PoX and
 the digest of the challenge CID, and every file is added to the caller's
-API. A runner whose storage is a payload intake's takes no file: create_task
+API; the strings hold the payload's and the input's digest under the request
+digest key of the keys the key store kept for the request. A runner whose storage is a payload intake's takes no file: create_task
 ends with ipfs.StorageRefused, nothing added and nothing sent. A session's
 request names a session by its prefix.
 
@@ -15,8 +16,7 @@ import hashlib
 
 import pytest
 
-from ethernity_cloud_runner_py import ipfs
-from ethernity_cloud_runner_py.enums import ZERO_CHECKSUM
+from ethernity_cloud_runner_py import ipfs, task_digest
 from ethernity_cloud_runner_py.ipfs import INTAKE_TAKES_NO_FILE, StorageRefused, cidv1_raw
 from ethernity_cloud_runner_py.request_strings import raw_cid_digest, suite_of
 from ethernity_cloud_runner_py.suite2_kem import KEM
@@ -52,12 +52,17 @@ def test_a_request_names_suite_2_and_its_challenge_and_binds_its_objects(sealed,
     assert fields[0] == "v3" and fields[4] == cid and fields[5] == "" and len(fields) == 6
     assert cid == cidv1_raw(runner.challenge_line.encode("ascii"))
     assert suite_of(payload) == suite_of(input_string) == (2, False)
-    assert payload.split(":")[1:] == [runner.script_hash, hashlib.sha256(b"the code").hexdigest()]
     entry = runner.network_config
     challenge, result_key = read_blob(open_envelope(base64.b64decode(runner.challenge_line), TRUSTEDZONE_PRIVATE_KEY,
                                                     entry.CHAIN_ID, entry.PROTOCOL_ADDRESS).decode("utf-8"))
     keys = runner.key_ring.find(cid)
     assert keys == runner.request_keys and challenge == keys.client_challenge
+    digest_key = task_digest.request_digest_key(keys.client_challenge)
+    assert payload.split(":")[1:] == [runner.script_hash,
+                                      task_digest.request_digest(digest_key, "payload", b"the code").hex()]
+    assert input_string.split(":")[1:] == [runner.file_set_hash,
+                                           task_digest.request_digest(digest_key, "input", b"the input").hex()]
+    assert payload.split(":")[2] != hashlib.sha256(b"the code").hexdigest()
     assert result_key == KEM.result_key_pair(keys.result_key_seed)[1]
     added = kubo.files()
     for object_cid, plaintext in ((runner.script_hash, b"the code"), (runner.file_set_hash, b"the input")):
@@ -70,7 +75,9 @@ def test_a_session_request_names_a_session_by_its_prefix(sealed, monkeypatch):
     runner, sent, _ = _requested(monkeypatch)
     runner._session_request = True
     assert runner.create_task("the code") is True
-    assert sent[0][2] == f"v4s::{ZERO_CHECKSUM}" and suite_of(sent[0][2]) == (2, True)
+    keys = runner.key_ring.find(runner.challenge_ipfs_hash)
+    empty = task_digest.request_digest(task_digest.request_digest_key(keys.client_challenge), "input", b"").hex()
+    assert sent[0][2] == f"v4s::{empty}" and suite_of(sent[0][2]) == (2, True)
 
 
 def test_a_task_created_through_a_storage_of_the_intake_takes_no_file_and_sends_nothing(sealed, monkeypatch):

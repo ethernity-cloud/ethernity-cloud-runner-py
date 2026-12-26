@@ -39,7 +39,7 @@ from chain_standin import Clock
 from ethernity_cloud_runner_py.contract.abi.poxAbi import POX_ABI, REGISTRY_ABI, TOKEN_ABI
 from ethernity_cloud_runner_py.contract.operation.imageRegistryContract import ImageRegistryContract
 from ethernity_cloud_runner_py.contract.operation.protocolContract import protocolContract
-from ethernity_cloud_runner_py.enums import ZERO_CHECKSUM, ECNetwork, ECStatus
+from ethernity_cloud_runner_py.enums import ECNetwork, ECStatus
 from ethernity_cloud_runner_py.ipfs import cidv1_raw
 from ethernity_cloud_runner_py.proof_tags import OrderOf, proof_key, start_tag_message, tag
 from ethernity_cloud_runner_py.request_strings import image_string, input_string
@@ -320,7 +320,7 @@ def in_session(chain, wallet=WALLET, network=AMOY):
                    + tag(proof_key(SESSION_KEYS.client_challenge), start_tag_message(order)))
     order_topic = "0x" + ORDER.to_bytes(32, "big").hex()
     strings = (image_string("QmImage", entry.TRUSTEDZONE_IMAGE, "QmCompose", SESSION_CHALLENGE),
-               f"v4:QmCode:{ZERO_CHECKSUM}", input_string("", ZERO_CHECKSUM, True), "")
+               f"v4:QmCode:{'a' * 64}", input_string("", "b" * 64, True), "")
     logs = {SESSION_STARTED: _log(pox, [SESSION_STARTED, order_topic], encode(["address", "bytes"],
                                                                               [TASK_WALLET, attestation])),
             DOREQUEST_DATA: _log(pox, [DOREQUEST_DATA, "0x" + DO_REQUEST.to_bytes(32, "big").hex()],

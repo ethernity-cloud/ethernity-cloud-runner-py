@@ -14,13 +14,14 @@ from web3 import Web3
 import test_request_flow as flow
 from chain_standin import node_place
 from ethernity_cloud_runner_py import request_terms
-from ethernity_cloud_runner_py.enums import ZERO_CHECKSUM
 from ethernity_cloud_runner_py.ipfs import unixfs_cid
 from ethernity_cloud_runner_py.runner import (GET_LOGS_MAX_BLOCKS, LIST_REQUESTS_EXTRA_HOURS, NOT_CONNECTED,
                                               EthernityCloudRunner)
 from runner_world import POX, WALLET
 
 OTHER = Web3.to_checksum_address("0x" + "44" * 20)
+# The third field of the strings of a request the test adds: 64 hex digits.
+CHECKSUM = "c" * 64
 
 
 @pytest.fixture(autouse=True)
@@ -47,8 +48,8 @@ def _world(monkeypatch):
 
 def _add(w, owner=WALLET, strings=None):
     """A request of `owner` the test adds in the next block, mined."""
-    strings = strings or (f"v3:QmImage:tz:QmCompose:{unixfs_cid(b'other')}:", f"v4::{ZERO_CHECKSUM}",
-                          f"v4::{ZERO_CHECKSUM}", "")
+    strings = strings or (f"v3:QmImage:tz:QmCompose:{unixfs_cid(b'other')}:", f"v4::{CHECKSUM}", f"v4::{CHECKSUM}",
+                          "")
     w.chain.actions.append((POX, owner, "added", (owner, strings)))
     w.chain.mine()
 
@@ -128,8 +129,8 @@ def test_the_default_hours_are_the_longest_order_and_a_day(monkeypatch):
 
 def test_a_sessions_request_is_told_and_one_whose_keys_the_store_does_not_hold_is_told_so(monkeypatch):
     w = _world(monkeypatch)
-    _add(w, strings=(f"v3:QmImage:tz:QmCompose:{unixfs_cid(b'session')}:", f"v4::{ZERO_CHECKSUM}",
-                     f"v4s::{ZERO_CHECKSUM}", ""))
+    _add(w, strings=(f"v3:QmImage:tz:QmCompose:{unixfs_cid(b'session')}:", f"v4::{CHECKSUM}", f"v4s::{CHECKSUM}",
+                     ""))
     _later(w, 60)
     [entry] = _listed(w, hours=1)
     assert (entry["session"], entry["keys_held"]) == (True, False)

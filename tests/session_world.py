@@ -17,7 +17,6 @@ from web3.datastructures import AttributeDict
 
 import ethernity_cloud_runner_py.ipfs as ipfs_module
 from ethernity_cloud_runner_py import proof_tags, session_rows, task_digest
-from ethernity_cloud_runner_py.enums import ZERO_CHECKSUM
 from ethernity_cloud_runner_py.ipfs import cidv1_raw
 from ethernity_cloud_runner_py.request_strings import image_string, input_string
 from ethernity_cloud_runner_py.result_keys import RequestKeys
@@ -66,7 +65,7 @@ def session_world(monkeypatch, sr, key_pem, seed=bytes(32), hours=1, admitted=16
     w.runner.set_log_level("DEBUG")
     now = w.chain.blocks[-1]["timestamp"]
     strings = (image_string(SECURELOCK_TREE, TRUSTEDZONE, COMPOSE, CHALLENGE_CID), f"v4:{CHALLENGE_CID}:{'0' * 64}",
-               input_string("", ZERO_CHECKSUM, True), "")
+               input_string("", "1" * 64, True), "")
     w.chain.actions.append((w.pox_address, "0x" + "00" * 20, "add_request", (WALLET, hours, strings, order_id)))
     for _ in range(order_id):
         w.pox.orders.append({"owner": OTHER, "node": NODE, "request": 0, "status": 2, "placed_at": now,
