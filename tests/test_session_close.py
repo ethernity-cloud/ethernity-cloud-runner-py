@@ -68,6 +68,22 @@ def _closing(monkeypatch, **settings):
     return w
 
 
+def test_runner_terms_rules_close_bills_a_close_by_a_paying_verdict_without_a_bound():
+    """spec/runner-terms.json rules.close at SPEC_COMMIT, read from the suite's copy: what a session's spot order
+    is billed with a close row, with a result and no close row, with neither, and terminated."""
+    close = spec("runner-terms.json")["rules"]["close"]
+    for phrase in ("is billed by a paying verdict without a bound",
+                   "to the latest of the block time of that row, the time of the session's last output row and the "
+                   "time of the order's result",
+                   "in whole hours rounded up, one hour at least and the booked hours at most",
+                   "one that holds a result, no close row and no termination is billed the same to the time of its "
+                   "result",
+                   "and no hours where its session never started",
+                   "one that holds no result, no close row and no termination is billed its booked hours",
+                   "one its data owner terminates is billed to its termination, whatever close row it holds"):
+        assert phrase in close, phrase
+
+
 def test_a_session_of_two_exchanges_and_its_close_the_close_row_the_hours_and_the_summary(monkeypatch):
     w = _closing(monkeypatch, hours=2)
     first = w.session.send_input("one")
