@@ -21,8 +21,8 @@ from ethernity_cloud_runner_py.request_strings import image_string
 from ethernity_cloud_runner_py.result_keys import new_request_keys
 from ethernity_cloud_runner_py.chain_reads import ReadReverted
 from ethernity_cloud_runner_py.runner import (CANCEL_AFTER_SECONDS, EXPIRY_OFF, FILE_NOT_SERVED, KEYS_CANCEL,
-                                              KEYS_NOT_HELD, VALIDATORS_JUDGE, VERDICT_HELD, NoNodeError,
-                                              RequestError)
+                                              KEYS_NOT_HELD, TOO_NEAR_BOOKED, VALIDATORS_JUDGE, VERDICT_HELD,
+                                              NoNodeError, RequestError)
 from result_standin import stored_of
 from runner_world import ADDRESSES, POX, WALLET
 
@@ -399,6 +399,34 @@ def test_attach_task_of_an_order_placed_hours_ago_rejects_it_and_cancels_its_req
         w.runner.attach_task(order_id)
     assert [name for name, _, _ in _sent(w)] == ["rejectOrder", "_cancelDORequest"]
     assert w.pox.requests[request_id]["status"] == 2 and not w.runner.is_running()
+
+
+def test_attach_task_of_an_order_too_near_its_end_whose_request_a_node_books_before_the_cancel_says_so(
+        monkeypatch):
+    """A node places an order on the request in the block of the rejection, after it: the cancel is refused at
+    its estimate and nothing more is sent, and the RequestError says the order was rejected and names the order
+    placed and attach_task, and not that the request was cancelled."""
+    w, _, _, request_id, order_id = _attachable(monkeypatch, placed_ago=3 * 3600)
+    placed = []
+
+    def book(transaction_hash, handed):
+        if not placed and handed == 0:
+            placed.append(transaction_hash)
+            node_place(w.chain, POX, OTHER, request_id)
+
+    w.chain.send_hooks.append(book)
+    with pytest.raises(RequestError) as refused:
+        w.runner.attach_task(order_id)
+    assert not isinstance(refused.value, NoNodeError)
+    booked = len(w.pox.orders) - 1
+    assert str(refused.value) == TOO_NEAR_BOOKED.format(order=order_id, id=request_id, placed=booked,
+                                                        call="attach_task")
+    assert "rejected" in str(refused.value) and f"attach_task({booked})" in str(refused.value)
+    assert "was cancelled" not in str(refused.value) and "balance" not in str(refused.value)
+    assert (refused.value.do_request_id, refused.value.order_id) == (request_id, order_id)
+    assert [name for name, _, _ in _sent(w)] == ["rejectOrder"]
+    assert w.pox.orders[order_id]["outcome"] == 4 and w.pox.requests[request_id]["status"] == 1
+    assert w.pox.orders[booked]["status"] == 0 and not w.runner.is_running()
 
 
 def _as_a_run_left_it(runner):

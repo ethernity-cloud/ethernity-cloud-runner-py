@@ -94,6 +94,26 @@ KEYS_TERMINATE = ", or terminate_order({order})"
 # What attach_session(order_id, approve=False) tells of an OPEN order.
 NOT_APPROVED = ("Order {order} waits for its approval and was not approved: its handle sends nothing until the "
                 "order is approved, which attach_session({order}) does.")
+# What attach_session() and attach_task() raise of an OPEN order whose end
+# lies too near to run (_too_late): the order rejected and its request
+# cancelled, NoNodeError (TOO_NEAR_CANCELLED); the order rejected and a node's
+# order placed on the request before its cancel, RequestError
+# (TOO_NEAR_BOOKED), `call` the call that serves the order placed.
+TOO_NEAR_CANCELLED = ("Order {order} ends too near to run: it is rejected, and request {id} was cancelled; its escrow "
+                      "is in your balance inside the PoX.")
+TOO_NEAR_BOOKED = ("Order {order} ends too near to run: it is rejected, and a node placed order {placed} on request "
+                   "{id} before its cancel: {call}({placed}) serves that order.")
+# What attach_session() raises (RequestError) where the OPEN order it was
+# given ended unapproved: ENDED_UNAPPROVED, then what stands of its request at
+# the block read, by the request's status (ENDED_STANDS).
+ENDED_UNAPPROVED = ("Order {order} ended unapproved: attach_session() approves no other order and makes no handle. At "
+                    "block {block} request {id} ")
+ENDED_STANDS = {
+    request_terms.REQUEST_AVAILABLE: ("is AVAILABLE with its escrow: list_requests() names the order a node places "
+                                      "on it, and cancel_request({id}) returns the escrow."),
+    request_terms.REQUEST_BOOKED: "is booked by order {placed}: attach_session({placed}) approves it and gives its handle.",
+    request_terms.REQUEST_CANCELED: "is canceled: its escrow is in your balance inside the PoX.",
+}
 FILE_NOT_SERVED = ("The file {cid} of request {id} is served by no endpoint (the caller's IPFS API, the network's "
                    "gateway, the public one): nothing is approved. cancel_request({id}) returns its escrow.")
 TERMINATED = ("Order {order} is terminated: its result counts the hours served, at least one once it started, "
@@ -1972,7 +1992,10 @@ class EthernityCloudRunner:
         request AVAILABLE waits for a node (check_order_for_task); an OPEN
         order is approved (approve_task), or, where its end lies too near to
         run (APPROVAL_MARGIN_SECONDS past its start time-out), rejected and
-        its request cancelled (NoNodeError); a PROCESSING or ended order's
+        its request cancelled (NoNodeError, TOO_NEAR_CANCELLED), RequestError
+        (TOO_NEAR_BOOKED) where a node's order booked the request before the
+        cancel, and approve_task() serving the order where the rejection did
+        not stand (_rejected_too_near); a PROCESSING or ended order's
         result is read (get_result_from_order) and answered, and kept as no
         result of the runner's (get_result() answers None). The call holds
         the runner's lock and is its run in progress, as attach_session() is;
@@ -2051,14 +2074,37 @@ class EthernityCloudRunner:
                                                               pox.functions.getOrderStatus(self.order_id)), reads))
         if order_status == request_terms.ORDER_OPEN:
             if self._too_late(reads, self.order_id):
-                self._reject(self.order_id)
-                self._cancel_available(request_id)
-                raise NoNodeError(f"Order {self.order_id} ends too near to run: it is rejected, and request "
-                                  f"{request_id} was cancelled; its escrow is in your balance inside the PoX.",
-                                  request_id, self.order_id)
+                ended = self._rejected_too_near(reads, self.order_id, request_id, "attach_task")
+                if ended is not None:
+                    raise ended
             if not self.approve_task():
                 return None
         return self.get_result_from_order(self.order_id, keys, request)
+
+    def _rejected_too_near(self, reads: ChainReads, order_id: int, request_id: int,
+                           call: str) -> Optional[RequestError]:
+        """The end of attach_session() and attach_task() (`call`, the call
+        that serves another order of the request) over OPEN order `order_id`
+        of request `request_id`, whose end lies too near to run (_too_late):
+        the order is rejected (_reject). Where it is rejected (the rejection
+        stood, or the order's settlementOutcome is OUTCOME_REJECTED at the
+        head read after it) its request is cancelled (_cancel_available), and
+        the end is NoNodeError (TOO_NEAR_CANCELLED), or, where a node's order
+        booked the request before the cancel, RequestError (TOO_NEAR_BOOKED)
+        naming that order, read at the head. None where the order is not
+        rejected (the rejection refused: the order is OPEN no more): nothing
+        is cancelled, and the order's status decides."""
+        pox = self.contract.pox_contract
+        if not self._reject(order_id):
+            outcome = int(self._polled(lambda: reads.call_at(reads.head().number,
+                                                              pox.functions.settlementOutcome(order_id))))
+            if outcome != OUTCOME_REJECTED:
+                return None
+        if self._cancel_available(request_id):
+            return NoNodeError(TOO_NEAR_CANCELLED.format(order=order_id, id=request_id), request_id, order_id)
+        _, placed = self._polled(lambda: reads.call_at(reads.head().number, pox.functions.orderOfDORequest(request_id)))
+        return RequestError(TOO_NEAR_BOOKED.format(order=order_id, id=request_id, placed=int(placed), call=call),
+                            request_id, order_id)
 
     def _keys_not_held(self, reads: ChainReads, block: int, request_id: int,
                        order_id: Optional[int]) -> RequestError:
@@ -2540,11 +2586,12 @@ class EthernityCloudRunner:
         raise RequestError(f"Request {request_id} was booked by a node each of {CANCEL_ATTEMPTS} times it was to "
                            "be cancelled: cancel_request again.", request_id, None)
 
-    def _reject(self, order_id: int) -> None:
+    def _reject(self, order_id: int) -> bool:
         """Rejects the OPEN order `order_id` (rejectOrder, its effect
         settlementOutcome 4): its request is AVAILABLE again with its whole
-        escrow. A rejection refused because the order is no longer OPEN
-        decides nothing: its status is read again by the caller."""
+        escrow. True once the rejection stands; False where it was refused
+        (told at INFO), which decides nothing: the order's status is read
+        again by the caller."""
         pox = self.contract.pox_contract
         reads = self._chain()
         try:
@@ -2553,6 +2600,8 @@ class EthernityCloudRunner:
                 lambda block: int(reads.call_at(block, pox.functions.settlementOutcome(order_id))) == OUTCOME_REJECTED))
         except (SendRefused, SendReverted) as refused:
             self.logger.info(f"The rejection of order {order_id} was refused ({refused.reason}).")
+            return False
+        return True
 
     def _held_to_request(self, reads: ChainReads, block: int) -> bool:
         """Whether the DORequestData of self.do_request, read at `block`,
@@ -3387,9 +3436,14 @@ class EthernityCloudRunner:
         image string is the securelock image's hash, field 2 the
         trustedzone's name, field 4 the challenge's CID; the keys are the key
         ring's under that CID, else RequestError (KEYS_NOT_HELD, naming the
-        call that serves the order). With `approve` an OPEN order is approved
-        as attach_task approves one, or, where its end lies too near to run,
-        rejected and its request cancelled (NoNodeError). With `approve`
+        call that serves the order). With `approve` the order named, OPEN at
+        that block, is approved and no other order (_approve_attached): where
+        it ends unapproved, RequestError (ENDED_UNAPPROVED, what stands of its
+        request) and no handle; where its end lies too near to run, it is
+        rejected and its request cancelled (NoNodeError, TOO_NEAR_CANCELLED),
+        RequestError (TOO_NEAR_BOOKED) where a node's order booked the request
+        before the cancel, and its status decides where the rejection did not
+        stand. With `approve`
         False an OPEN order is neither approved nor rejected and its request
         is not cancelled: NOT_APPROVED is told, and the handle is made as for
         an order of any other status; it sends nothing while the order waits
@@ -3486,16 +3540,68 @@ class EthernityCloudRunner:
         if status == request_terms.ORDER_OPEN and not approve:
             self.logger.warning(NOT_APPROVED.format(order=order_id))
         elif status == request_terms.ORDER_OPEN:
-            if self._too_late(reads, order_id):
-                self._reject(order_id)
-                self._cancel_available(request_id)
-                raise NoNodeError(f"Order {order_id} ends too near to run: it is rejected, and request {request_id} "
-                                  "was cancelled; its escrow is in your balance inside the PoX.", request_id, order_id)
-            if not self.approve_task():
-                raise RuntimeError(f"Order {order_id} was not approved: the runner stopped meanwhile.")
+            self._approve_attached(reads, order_id, request_id)
         return EthernityCloudSession(self, order_id, keys=keys, request={"challenge_cid": challenge},
                                      securelock_hash=fields[1] if len(fields) > 1 else None,
                                      trustedzone=fields[2] if len(fields) > 2 else None)
+
+    def _approve_attached(self, reads: ChainReads, order_id: int, request_id: int) -> None:
+        """attach_session()'s approval of OPEN order `order_id` of request
+        `request_id`, and of no other order: the order's status and
+        orderApprovedAt read at one block every CHAIN_POLL_SECONDS while the
+        run lives. Done once the order is PROCESSING, or OPEN no more and
+        approved; an order OPEN no more and never approved ends the call
+        (_ended_unapproved). An OPEN order whose end lies too near to run
+        (_too_late) is rejected and its request cancelled
+        (_rejected_too_near), and where the rejection does not stand its
+        status decides at the next read; any other OPEN order is approved
+        (_approveOrder, its effect orderApprovedAt not 0), an approval the fee
+        ceiling refuses (FeeCeilingError) told and tried again
+        CHAIN_POLL_SECONDS later. RuntimeError where the run stopped."""
+        pox = self.contract.pox_contract
+        while self.is_running():
+            head = self._polled(reads.head)
+            status, approved_at = self._polled(lambda: (
+                int(reads.call_at(head.number, pox.functions.getOrderStatus(order_id))),
+                int(reads.call_at(head.number, pox.functions.orderApprovedAt(order_id)))), reads)
+            if status == request_terms.ORDER_PROCESSING or (status != request_terms.ORDER_OPEN and approved_at):
+                self.logger.info(f"Order {order_id} is approved.")
+                return
+            if status != request_terms.ORDER_OPEN:
+                raise self._ended_unapproved(reads, head.number, order_id, request_id)
+            if self._too_late(reads, order_id):
+                ended = self._rejected_too_near(reads, order_id, request_id, "attach_session")
+                if ended is not None:
+                    raise ended
+                continue
+            try:
+                self._sends().send(Send(
+                    f"The approval of order {order_id}", lambda: pox.functions._approveOrder(order_id),
+                    lambda block: int(reads.call_at(block, pox.functions.orderApprovedAt(order_id))) != 0))
+            except (SendRefused, SendReverted) as refused:
+                self.logger.info(f"The approval of order {order_id} was refused ({refused.reason}); its status "
+                                 "decides.")
+            except FeeCeilingError as refused:
+                self.logger.warning(f"The approval of order {order_id} was not sent: {refused} It is tried again in "
+                                    f"{CHAIN_POLL_SECONDS} s while the order's end lies far enough ahead.")
+                self._clock.sleep(CHAIN_POLL_SECONDS)
+        raise RuntimeError(f"Order {order_id} was not approved: the runner stopped meanwhile.")
+
+    def _ended_unapproved(self, reads: ChainReads, block: int, order_id: int, request_id: int) -> RequestError:
+        """attach_session()'s RequestError where OPEN order `order_id` of
+        request `request_id` ended unapproved: ENDED_UNAPPROVED and what
+        stands of the request at `block` (ENDED_STANDS by its status:
+        AVAILABLE, BOOKED with the order orderOfDORequest names, or
+        CANCELED)."""
+        pox = self.contract.pox_contract
+
+        def stands() -> str:
+            status = int(reads.call_at(block, pox.functions.getDORequestStamp(request_id))[9])
+            placed = int(reads.call_at(block, pox.functions.orderOfDORequest(request_id))[1])
+            return ENDED_STANDS[status].format(id=request_id, placed=placed)
+
+        return RequestError(ENDED_UNAPPROVED.format(order=order_id, block=block, id=request_id)
+                            + self._polled(stands, reads), request_id, order_id)
 
     def _trustedzone_builds(self, contract: protocolContract, name: str, block: int,
                             seen: set) -> Iterator[Tuple[str, str]]:

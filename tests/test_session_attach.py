@@ -4,8 +4,10 @@ named; its request read from its strings in their block, a session's by
 getDORequestImages; the trustedzone build its start verifies under, the
 newest first and then the name's list from its first, whose key set its
 inputs are sealed to; its handles the order's input rows; an OPEN order
-approved, one too near its end rejected and its request cancelled, or, with
-approve=False, taken up unapproved, its handle sending nothing until the
+approved, and no other order where it ends unapproved, one too near its end
+rejected and its request cancelled (told booked where a node placed an order
+on it first; given its handle where another sender approved it first), or,
+with approve=False, taken up unapproved, its handle sending nothing until the
 order is approved; keys not held refused with the call that serves the
 order; the sessions the wallet's listed requests name. The chain is the stand-in
 (session_world.py), its registry and key store key-set.json's."""
@@ -17,7 +19,9 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from ethernity_cloud_runner_py.chain_reads import ReadReverted
 from ethernity_cloud_runner_py.result_keys import FileKeyStore
-from ethernity_cloud_runner_py.runner import NOT_APPROVED, RECOVER, NoNodeError, RequestError
+from ethernity_cloud_runner_py.request_terms import REQUEST_BOOKED
+from ethernity_cloud_runner_py.runner import (ENDED_STANDS, ENDED_UNAPPROVED, NOT_APPROVED, RECOVER, TOO_NEAR_BOOKED,
+                                              NoNodeError, RequestError)
 from ethernity_cloud_runner_py.session import WAITS_FOR_APPROVAL, SessionError
 from runner_world import COMPOSE, SECURELOCK_TREE, TRUSTEDZONE, TRUSTEDZONE_TREE, WALLET
 from session_world import CHALLENGE_CID, gate, input_rows, session_world
@@ -139,6 +143,96 @@ def test_an_open_order_is_approved_and_one_too_near_its_end_is_rejected_and_its_
     assert str(refused.value) == (f"Order {near.order_id} ends too near to run: it is rejected, and request 0 was "
                                   "cancelled; its escrow is in your balance inside the PoX.")
     assert near.pox.orders[near.order_id]["outcome"] == 4 and near.pox.requests[0]["status"] == 2
+
+
+def _sent(w):
+    """(function name, its first argument) of each transaction the wallet sent."""
+    sent = []
+    for transaction_hash in dict.fromkeys(w.chain.sent):
+        data = bytes(w.chain.transactions[transaction_hash]["data"])
+        sent.append((w.chain.functions[data[:4]]["name"], int.from_bytes(data[4:36], "big")))
+    return sent
+
+
+def _on_first_send(w, action):
+    """`action()` once, when the wallet's first transaction is handed to the node, before the block that takes
+    it."""
+    done = []
+
+    def hook(transaction_hash, handed):
+        if not done and handed == 0:
+            done.append(transaction_hash)
+            action()
+
+    w.chain.send_hooks.append(hook)
+
+
+def test_an_open_order_that_ends_unapproved_is_not_replaced_by_another_nodes_order(monkeypatch, tmp_path):
+    """Order 7 is rejected by its node and another node's order 8 placed on its request as the call's approval
+    is handed over: the approval reverts, order 8 is not approved, no handle is made, and the RequestError names
+    the request and the order placed."""
+    w = _attaching(monkeypatch, tmp_path, status=0)
+    other = "0x" + "66" * 20
+
+    def ended_and_placed():
+        now = w.chain.blocks[-1]["timestamp"]
+        w.pox.orders[w.order_id].update(status=3, outcome=4)
+        w.pox.orders.append({"owner": WALLET, "node": other, "request": 0, "status": 0, "placed_at": now,
+                             "approved_at": 0, "start_timeout": 900, "outcome": 0})
+        w.pox.requests[0].update(status=1, order=len(w.pox.orders) - 1)
+
+    _on_first_send(w, ended_and_placed)
+    with pytest.raises(RequestError) as refused:
+        w.runner.attach_session(w.order_id)
+    placed = w.order_id + 1
+    assert not isinstance(refused.value, NoNodeError)
+    assert (refused.value.do_request_id, refused.value.order_id) == (0, w.order_id)
+    assert str(refused.value) == ENDED_UNAPPROVED.format(order=w.order_id, block=_block_of(refused.value),
+                                                         id=0) + ENDED_STANDS[REQUEST_BOOKED].format(id=0, placed=placed)
+    assert f"attach_session({placed})" in str(refused.value)
+    assert _sent(w) == [("_approveOrder", w.order_id)]
+    assert w.pox.orders[placed]["status"] == 0 and w.runner._sessions == [] and not w.runner.is_running()
+
+
+def _block_of(error):
+    return int(str(error).split("At block ")[1].split(" ")[0])
+
+
+def test_an_order_too_near_its_end_whose_request_a_node_books_before_the_cancel_is_told_rejected_and_booked(
+        monkeypatch, tmp_path):
+    """A node places order 8 on the request in the block of the rejection, after it: the cancel is refused at its
+    estimate and nothing more is sent, and the RequestError says the order was rejected and names the order
+    placed, and not that the request was cancelled."""
+    w = _attaching(monkeypatch, tmp_path, status=0)
+    w.mine(2600)
+    other = "0x" + "66" * 20
+    _on_first_send(w, lambda: w.chain.actions.append((w.pox_address, other, "place", (other, 0))))
+    with pytest.raises(RequestError) as refused:
+        w.runner.attach_session(w.order_id)
+    placed = w.order_id + 1
+    assert not isinstance(refused.value, NoNodeError)
+    assert str(refused.value) == TOO_NEAR_BOOKED.format(order=w.order_id, id=0, placed=placed,
+                                                        call="attach_session")
+    assert "rejected" in str(refused.value) and f"attach_session({placed})" in str(refused.value)
+    assert "was cancelled" not in str(refused.value) and "balance" not in str(refused.value)
+    assert (refused.value.do_request_id, refused.value.order_id) == (0, w.order_id)
+    assert w.pox.orders[w.order_id]["outcome"] == 4 and w.pox.requests[0]["status"] == 1
+    assert _sent(w) == [("rejectOrder", w.order_id)]
+    assert w.pox.orders[placed]["status"] == 0 and w.runner._sessions == []
+
+
+def test_an_order_too_near_its_end_another_sender_approves_before_the_rejection_gets_its_handle(monkeypatch,
+                                                                                                tmp_path):
+    """Order 7 is approved by another sender as the rejection is handed over: the rejection reverts, nothing is
+    cancelled, the handle is made, and no line says the order was rejected."""
+    w = _attaching(monkeypatch, tmp_path, status=0)
+    w.mine(2600)
+    _on_first_send(w, lambda: w.pox.orders[w.order_id].update(status=1, approved_at=w.chain.blocks[-1]["timestamp"]))
+    session = w.runner.attach_session(w.order_id)
+    assert session.order_id == w.order_id and session in w.runner._sessions
+    assert [name for name, _ in _sent(w)] == ["rejectOrder"]
+    assert w.pox.requests[0]["status"] == 1 and w.pox.orders[w.order_id]["outcome"] == 0
+    assert "is rejected" not in w.logged.texts() and "was cancelled" not in w.logged.texts()
 
 
 def test_attach_session_without_approving_takes_an_open_order_up_and_its_handle_sends_once_it_is_approved(
